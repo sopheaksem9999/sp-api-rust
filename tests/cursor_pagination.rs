@@ -834,10 +834,7 @@ fn missing_boundary_rows_is_an_error_not_a_silent_null() {
     let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
     let rows = simulate_fetch(&five_rows(), &q, &sort, "id");
     let err = CursorPaginator::paginate_rows(rows.clone(), None, &q, &schema, Some(5)).unwrap_err();
-    assert_eq!(
-        err.to_json_body("r")["error_code"],
-        json!("internal_server_error")
-    );
+    assert_eq!(err.to_json_body("r")["error_code"], json!(10010));
     // Not needed when total unknown or fits one page.
     assert!(CursorPaginator::paginate_rows(rows.clone(), None, &q, &schema, None).is_ok());
     assert!(CursorPaginator::paginate_rows(rows, None, &q, &schema, Some(2)).is_ok());
