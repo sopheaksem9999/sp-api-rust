@@ -283,20 +283,60 @@ async fn bulk_update_missing_record_fails_whole_batch_with_item_error() {
 // ---------------------------------------------------------------------------
 
 fn test_app(bulk_operations: bool, bulk_max: u32) -> Application {
+    test_app_with(bulk_operations, bulk_max, None)
+}
+
+/// Header read by [`TestAuthMiddleware`]; stands in for a real auth layer.
+const TEST_PRINCIPAL_HEADER: &str = "x-test-principal";
+
+/// Simulates an auth layer: puts an [`AuthenticatedPrincipal`] in the request
+/// extensions when the test sends `X-Test-Principal`.
+struct TestAuthMiddleware;
+
+impl laravel::http::Middleware for TestAuthMiddleware {
+    async fn handle(
+        &self,
+        mut request: laravel::http::Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        use sp_api_rust::http::handlers::records::AuthenticatedPrincipal;
+        if let Some(id) = request.header(TEST_PRINCIPAL_HEADER).map(str::to_owned) {
+            request
+                .extensions_mut()
+                .insert(AuthenticatedPrincipal { id });
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+/// Like [`test_app`], optionally replacing the provider's `RecordService` (e.g. to add
+/// a `WriteAuthorizer`).
+fn test_app_with(
+    bulk_operations: bool,
+    bulk_max: u32,
+    service: Option<RecordService<InMemoryRecordStore>>,
+) -> Application {
     use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
     use sp_api_rust::http::middleware::RequestIdMiddleware;
     use sp_api_rust::http::router::register_api_routes;
     use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
 
-    Application::configure()
+    let mut builder = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
             providers.add(SpApiRustServiceProvider::new(|reg| {
                 reg.register_table(posts_schema());
             }));
-        })
+        });
+    if let Some(service) = service {
+        builder = builder.with_services(move |app| {
+            app.instance(service);
+        });
+    }
+    builder
         .with_middleware(|middleware, _| {
             middleware.append(RequestIdMiddleware);
+            middleware.append(TestAuthMiddleware);
             middleware.append(PackageEnvelopeErrorMiddleware);
         })
         .with_routing(move |routing, config| {
@@ -308,6 +348,17 @@ fn test_app(bulk_operations: bool, bulk_max: u32) -> Application {
             });
         })
         .create()
+}
+
+/// Reads the committed row straight from the app's `RecordService` (unsanitized).
+async fn stored_row(app: &Application, tenant: &str, id: i64) -> Option<Value> {
+    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    let opts = WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some(tenant.to_owned()),
+        ..Default::default()
+    };
+    service.show("posts", &json!(id), &opts, true).await.ok()
 }
 
 #[laravel::test]
@@ -428,7 +479,6 @@ async fn http_bulk_create_update_delete_happy_paths() {
     assert_eq!(body["data"][0]["tenant_id"], "t-1");
     assert!(body["data"][0].get("secret_note").is_none());
     assert!(body["data"][0].get("deleted_at").is_none());
-    assert!(body["data"][0].get("created_by").is_none());
 
     let wrapped = app
         .post("/api/v1/posts/bulk/create")
@@ -619,4 +669,218 @@ async fn http_bulk_mixed_happy_path() {
         .await;
     empty.assert_status(422);
     assert_eq!(empty.json()["message"], "Data array required");
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: tenant isolation, userstamps, OCC, authorization, empty upsert
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn http_bulk_cannot_reach_another_tenants_rows() {
+    let app = test_app(true, 1000);
+    app.post("/api/v1/posts/bulk/create")
+        .header("X-Tenant-ID", "t-1")
+        .json(json!([{"code": "A", "title": "t1 A"}, {"code": "B", "title": "t1 B"}]))
+        .await
+        .assert_ok();
+    let own = app
+        .post("/api/v1/posts/bulk/create")
+        .header("X-Tenant-ID", "t-2")
+        .json(json!([{"code": "Z", "title": "t2 Z"}]))
+        .await;
+    own.assert_ok();
+    assert_eq!(own.json()["data"][0]["id"], 3);
+
+    // update: t-1's row is "not found" for t-2, and t-2's own earlier item rolls back.
+    let res = app
+        .post("/api/v1/posts/bulk/update")
+        .header("X-Tenant-ID", "t-2")
+        .json(json!([
+            {"id": 3, "title": "t2 changed"},
+            {"id": 1, "title": "hijacked"}
+        ]))
+        .await;
+    res.assert_status(422);
+    assert_eq!(
+        res.json()["errors"]["items.1.id"][0],
+        "Record with id '1' not found or no changes detected"
+    );
+    assert_eq!(stored_row(&app, "t-2", 3).await.unwrap()["title"], "t2 Z");
+
+    // delete: t-1 ids are skipped, nothing deleted.
+    let res = app
+        .post("/api/v1/posts/bulk/delete")
+        .header("X-Tenant-ID", "t-2")
+        .json(json!([1, 2]))
+        .await;
+    res.assert_ok();
+    assert_eq!(res.json()["meta"]["affected"], 0);
+    assert_eq!(res.json()["data"], json!([]));
+
+    // mixed: update/delete of t-1 rows are skipped.
+    let res = app
+        .post("/api/v1/posts/bulk")
+        .header("X-Tenant-ID", "t-2")
+        .json(json!([
+            {"id": 1, "operation": "delete"},
+            {"id": 2, "title": "hijacked", "operation": "update"}
+        ]))
+        .await;
+    res.assert_ok();
+    assert_eq!(res.json()["meta"]["affected"], 0);
+
+    // upsert: matching on `code` must not see t-1's "A"; a body tenant_id is overridden.
+    let res = app
+        .post("/api/v1/posts/bulk/upsert?match_on=code")
+        .header("X-Tenant-ID", "t-2")
+        .json(json!([{"code": "A", "title": "t2 A", "tenant_id": "t-1"}]))
+        .await;
+    res.assert_ok();
+    assert_eq!(res.json()["data"]["count"], 1);
+    let inserted = stored_row(&app, "t-2", 4)
+        .await
+        .expect("upsert inserted a t-2 row");
+    assert_eq!(inserted["tenant_id"], "t-2");
+    assert_eq!(inserted["code"], "A");
+
+    // t-1's rows are untouched by everything above.
+    let a = stored_row(&app, "t-1", 1).await.expect("t-1 row 1 alive");
+    let b = stored_row(&app, "t-1", 2).await.expect("t-1 row 2 alive");
+    assert_eq!(a["title"], "t1 A");
+    assert_eq!(b["title"], "t1 B");
+    assert!(a["deleted_at"].is_null());
+    assert!(b["deleted_at"].is_null());
+    assert_eq!(a["version"], 1);
+    assert!(stored_row(&app, "t-1", 4).await.is_none());
+}
+
+#[laravel::test]
+async fn http_bulk_userstamps_come_from_principal_never_x_actor_id() {
+    let app = test_app(true, 1000);
+
+    // Authenticated: stamps carry the principal id even when X-Actor-Id is spoofed.
+    app.post("/api/v1/posts/bulk/create")
+        .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "user-7")
+        .header("X-Actor-Id", "spoofed")
+        .json(json!([{"title": "A"}]))
+        .await
+        .assert_ok();
+    let row = stored_row(&app, "t-1", 1).await.unwrap();
+    assert_eq!(row["created_by"], "user-7");
+    assert_eq!(row["updated_by"], "user-7");
+
+    app.post("/api/v1/posts/bulk")
+        .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "user-8")
+        .header("X-Actor-Id", "spoofed")
+        .json(json!([{"id": 1, "title": "A2", "operation": "update"}]))
+        .await
+        .assert_ok();
+    let row = stored_row(&app, "t-1", 1).await.unwrap();
+    assert_eq!(row["created_by"], "user-7");
+    assert_eq!(row["updated_by"], "user-8");
+
+    // Unauthenticated: the spoofed header never becomes a stamp.
+    app.post("/api/v1/posts/bulk/create")
+        .header("X-Tenant-ID", "t-1")
+        .header("X-Actor-Id", "spoofed")
+        .json(json!([{"title": "B"}]))
+        .await
+        .assert_ok();
+    app.post("/api/v1/posts/bulk/upsert?match_on=title")
+        .header("X-Tenant-ID", "t-1")
+        .header("X-Actor-Id", "spoofed")
+        .json(json!([{"title": "C"}]))
+        .await
+        .assert_ok();
+    for id in [2, 3] {
+        let row = stored_row(&app, "t-1", id).await.unwrap();
+        assert!(row.get("created_by").is_none(), "{row}");
+        assert!(row.get("updated_by").is_none(), "{row}");
+    }
+}
+
+#[laravel::test]
+async fn http_bulk_update_stale_expected_version_aborts_with_409() {
+    let app = test_app(true, 1000);
+    app.post("/api/v1/posts/bulk/create")
+        .header("X-Tenant-ID", "t-1")
+        .json(json!([
+            {"title": "A", "secret_note": "s1"},
+            {"title": "B", "secret_note": "s2"}
+        ]))
+        .await
+        .assert_ok();
+
+    let res = app
+        .post("/api/v1/posts/bulk/update")
+        .header("X-Tenant-ID", "t-1")
+        .json(json!([
+            {"id": 1, "title": "A2", "expected_version": 1},
+            {"id": 2, "title": "B2", "expected_version": 5}
+        ]))
+        .await;
+    res.assert_status(409);
+    let body = res.json();
+    assert_eq!(body["success"], false);
+    assert_eq!(body["error_code"], 10016);
+    let current = &body["errors"]["current_record"];
+    assert_eq!(current["id"], 2);
+    assert_eq!(current["title"], "B");
+    assert_eq!(current["version"], 1);
+    assert!(current.get("secret_note").is_none());
+    assert!(current.get("deleted_at").is_none());
+
+    // The first item's matching-version update was rolled back too.
+    let a = stored_row(&app, "t-1", 1).await.unwrap();
+    assert_eq!(a["title"], "A");
+    assert_eq!(a["version"], 1);
+    assert_eq!(stored_row(&app, "t-1", 2).await.unwrap()["title"], "B");
+}
+
+#[laravel::test]
+async fn http_bulk_denying_write_authorizer_returns_403_and_writes_nothing() {
+    let mut registry = TableRegistry::default();
+    registry.register_table(posts_schema());
+    let denying = RecordService::new(InMemoryRecordStore::new(), registry)
+        .with_authorizer(Arc::new(|table: &str, _: &WriteOptions| table != "posts"));
+    let app = test_app_with(true, 1000, Some(denying));
+
+    for (path, body) in [
+        ("/api/v1/posts/bulk/create", json!([{"title": "A"}])),
+        ("/api/v1/posts/bulk", json!([{"title": "A"}])),
+        (
+            "/api/v1/posts/bulk/upsert?match_on=title",
+            json!([{"title": "A"}]),
+        ),
+    ] {
+        let res = app.post(path).header("X-Tenant-ID", "t-1").json(body).await;
+        res.assert_status(403);
+        let json = res.json();
+        assert_eq!(json["success"], false, "{path}");
+        assert_eq!(json["error_code"], 10008, "{path}");
+    }
+
+    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    assert_eq!(service.store().count("posts").await, 0);
+}
+
+#[laravel::test]
+async fn http_bulk_upsert_empty_payload_is_refused() {
+    let app = test_app(true, 1000);
+    for body in [json!([]), json!({}), json!({"data": []})] {
+        let res = app
+            .post("/api/v1/posts/bulk/upsert?match_on=code")
+            .header("X-Tenant-ID", "t-1")
+            .json(body.clone())
+            .await;
+        res.assert_status(422);
+        let json = res.json();
+        assert_eq!(json["error_code"], 10004, "{body}");
+        assert_eq!(
+            json["errors"]["items"][0], "Payload must be an array",
+            "{body}"
+        );
+    }
 }

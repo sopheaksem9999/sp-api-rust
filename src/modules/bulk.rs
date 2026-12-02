@@ -238,6 +238,12 @@ impl<'a, S: RecordStore> BulkService<'a, S> {
         }
 
         let items = normalize_items(unwrap_envelope(payload, schema, BULK_ENVELOPE_KEYS));
+        // PHP `bulkUpsertRecord` returns `['count' => 0]` without a `data` key for an
+        // empty list, and the controller's `$result['data']` then fails with a 500. Refuse
+        // it the way the other bulk routes refuse an empty list instead.
+        if items.is_empty() {
+            return Err(item_error("items", "Payload must be an array"));
+        }
         if items.len() > self.bulk_max {
             return Err(SpApiError::new(
                 422,
