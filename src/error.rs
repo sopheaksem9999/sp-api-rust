@@ -53,6 +53,7 @@ pub struct SpApiError {
     current_record: Option<Value>,
     retry_after_seconds: Option<u64>,
     request_id: Option<String>,
+    allow: Option<String>,
 }
 
 impl SpApiError {
@@ -65,6 +66,7 @@ impl SpApiError {
             current_record: None,
             retry_after_seconds: None,
             request_id: None,
+            allow: None,
         }
     }
 
@@ -90,6 +92,16 @@ impl SpApiError {
         let mut err = Self::new(429, HttpErrorCode::GeneralError, "Too Many Requests");
         err.retry_after_seconds = Some(retry_after_seconds);
         err
+    }
+
+    /// Methods listed in the `Allow` header of a `405` response, e.g. `"GET, HEAD, POST"`.
+    pub fn with_allow(mut self, methods: impl Into<String>) -> Self {
+        self.allow = Some(methods.into());
+        self
+    }
+
+    pub fn allow(&self) -> Option<&str> {
+        self.allow.as_deref()
     }
 
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
@@ -146,6 +158,9 @@ impl IntoResponse for SpApiError {
         let mut response = Json(body).with_status(self.status);
         if let Some(secs) = self.retry_after_seconds {
             response = response.with_header(header::RETRY_AFTER, secs.to_string());
+        }
+        if let Some(allow) = self.allow {
+            response = response.with_header(header::ALLOW, allow);
         }
         response
     }

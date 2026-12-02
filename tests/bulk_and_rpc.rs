@@ -966,6 +966,12 @@ mod rpc {
                     );
                     reg.register_table_fn(
                         "posts",
+                        "stats",
+                        RpcFunction::new(|ctx: RpcContext| async move { Ok(describe(&ctx)) })
+                            .public(true),
+                    );
+                    reg.register_table_fn(
+                        "posts",
                         "fail",
                         RpcFunction::new(|_ctx: RpcContext| async move {
                             Err(SpApiError::new(
@@ -1371,5 +1377,82 @@ mod rpc {
             .json(json!([{"title": "B1"}]))
             .await
             .assert_ok();
+    }
+
+    #[laravel::test]
+    async fn unauthenticated_callers_cannot_probe_tables_or_functions() {
+        let app = rpc_app("rpc");
+        // Protected function on an existing table, a missing table, an unknown function,
+        // and a tenant table without the tenant header: all the same 401, so an
+        // unauthenticated caller cannot tell which tables or functions exist.
+        let mut bodies = Vec::new();
+        for (path, tenant) in [
+            ("/api/v1/posts/rpc/export", Some("t-1")),
+            ("/api/v1/ghosts/rpc/export", Some("t-1")),
+            ("/api/v1/posts/rpc/nope", Some("t-1")),
+            ("/api/v1/posts/rpc/export", None),
+            ("/api/v1/posts/1/rpc/approve", Some("t-1")),
+            ("/api/v1/ghosts/1/rpc/approve", None),
+            ("/api/v1/rpc/nope", None),
+        ] {
+            let mut req = app.post(path).json(json!({}));
+            if let Some(t) = tenant {
+                req = req.header("X-Tenant-ID", t);
+            }
+            let res = req.await;
+            assert_envelope_error(&res, 401, 10002);
+            let body = res.json();
+            assert_eq!(body["message"], "Authentication required", "{path}");
+            bodies.push((body["message"].clone(), body["errors"].clone()));
+        }
+        assert!(bodies.windows(2).all(|w| w[0] == w[1]), "{bodies:?}");
+
+        // A public table function still runs unauthenticated, under the PHP order
+        // (tenant context first).
+        let res = app
+            .get("/api/v1/posts/rpc/stats")
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["user"], Value::Null);
+        assert_eq!(res.json()["data"]["tenant"], "t-1");
+        let res = app.get("/api/v1/posts/rpc/stats").await;
+        assert_envelope_error(&res, 422, 10001);
+    }
+
+    #[laravel::test]
+    async fn method_not_allowed_responses_carry_an_allow_header() {
+        let app = rpc_app("rpc");
+        let res = app
+            .delete("/api/v1/rpc/summary")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 405, 10000);
+        res.assert_header("allow", "GET, HEAD, POST");
+
+        let id = seed_post(&app, "t-1", "draft").await;
+        let res = app
+            .get(format!("/api/v1/posts/{id}/rpc/approve"))
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 405, 10000);
+        res.assert_header("allow", "POST");
+
+        // Bare mode: the shared `/{table}` and `/{table}/{id}` handlers.
+        let app = rpc_app("");
+        let res = app
+            .delete("/api/v1/posts")
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        assert_envelope_error(&res, 405, 10000);
+        res.assert_header("allow", "GET, HEAD, POST");
+        let res = app
+            .post("/api/v1/posts/1")
+            .header("X-Tenant-ID", "t-1")
+            .json(json!({}))
+            .await;
+        assert_envelope_error(&res, 405, 10000);
+        res.assert_header("allow", "GET, HEAD, PUT, PATCH, DELETE");
     }
 }

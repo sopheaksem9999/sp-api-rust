@@ -8,15 +8,19 @@
 //! - record: `ANY /{api}/{table}/{id}/{rpc_prefix}/{function}`.
 //!
 //! Dispatch follows PHP `HasFunctionOperations` / `RecordService::executeTableFunction`,
-//! `executeGlobalFunction` and `executeCustomFunction`:
+//! `executeGlobalFunction` and `executeCustomFunction`, except that authentication comes
+//! first (as it does in PHP hosts that set `middleware_map.function = ['auth:sanctum']`):
 //!
-//! 1. table scopes resolve the table (`404`) and its tenant context (`422` / `10001` when
+//! 1. a caller without an authenticated principal gets `401` / `10002` "Authentication
+//!    required" unless the call names a public function of an existing table (or a public
+//!    global function), so unknown tables, tenant-scoped tables and unknown functions all
+//!    look the same to it;
+//! 2. table scopes resolve the table (`404`) and its tenant context (`422` / `10001` when
 //!    tenancy is on and the tenant header is missing);
-//! 2. the function is looked up by exact name, then by `{param}` pattern in registration
+//! 3. the function is looked up by exact name, then by `{param}` pattern in registration
 //!    order (`404` / `10009` "Function 'x' not found[ for table 't']");
-//! 3. non-public functions need an authenticated principal (`401` / `10002`
-//!    "Authentication required");
-//! 4. the request method must be one the function allows (`405` / `10000`);
+//! 4. the request method must be one the function allows (`405` / `10000`, with an `Allow`
+//!    header);
 //! 5. the handler's `Ok(value)` is wrapped in the standard envelope as `data`; an `Err` is
 //!    rendered as its own envelope.
 //!
@@ -262,6 +266,20 @@ impl RpcFunction {
         self.description.as_deref()
     }
 
+    /// `Allow` header value: the accepted methods, with `HEAD` after `GET`.
+    pub fn allow_header(&self) -> String {
+        let mut methods: Vec<&str> = Vec::new();
+        for method in &self.methods {
+            if !methods.contains(&method.as_str()) {
+                methods.push(method.as_str());
+            }
+            if method == Method::GET && !self.methods.contains(&Method::HEAD) {
+                methods.push("HEAD");
+            }
+        }
+        methods.join(", ")
+    }
+
     fn allows(&self, method: &Method) -> bool {
         let method = if method == Method::HEAD {
             &Method::GET
@@ -349,7 +367,7 @@ fn upsert_entry(entries: &mut Vec<(String, RpcFunction)>, name: String, function
 }
 
 fn resolve(entries: &[(String, RpcFunction)], requested: &str) -> Option<ResolvedFunction> {
-    if requested.is_empty() {
+    if requested.is_empty() || requested.len() > MAX_FUNCTION_NAME_LEN {
         return None;
     }
     if let Some((_, function)) = entries.iter().find(|(name, _)| name == requested) {
@@ -368,6 +386,9 @@ fn resolve(entries: &[(String, RpcFunction)], requested: &str) -> Option<Resolve
             })
         })
 }
+
+/// Longest function name (in bytes) the registry will try to match.
+pub const MAX_FUNCTION_NAME_LEN: usize = 1024;
 
 enum Token<'a> {
     Literal(&'a str),
@@ -400,35 +421,68 @@ fn tokenize(pattern: &str) -> Vec<Token<'_>> {
 }
 
 /// Matches `requested` against a `{param}` pattern the way PHP's
-/// `extractRouteParamsFromFunctionPattern` regex does (`{x}` is `([^/]+)`, anchored).
+/// `extractRouteParamsFromFunctionPattern` regex does (`{x}` is a greedy `([^/]+)`, anchored).
+///
+/// Runs in `O(tokens × len)` with no backtracking: a backward pass marks, for every token
+/// and position, whether the rest of the pattern can match the rest of the name; captures
+/// are then read off front to back, each `{param}` taking the longest run that still lets
+/// the rest match (the regex's greedy choice). Names over [`MAX_FUNCTION_NAME_LEN`] bytes
+/// never match.
 fn match_pattern(pattern: &str, requested: &str) -> Option<BTreeMap<String, String>> {
-    fn go<'a>(tokens: &[Token<'a>], s: &str, out: &mut Vec<(&'a str, String)>) -> bool {
-        match tokens.split_first() {
-            None => s.is_empty(),
-            Some((Token::Literal(lit), rest)) => s
-                .strip_prefix(lit)
-                .is_some_and(|remaining| go(rest, remaining, out)),
-            Some((Token::Param(name), rest)) => {
-                let max = s.find('/').unwrap_or(s.len());
-                for end in (1..=max).rev().filter(|end| s.is_char_boundary(*end)) {
-                    out.push((name, s[..end].to_owned()));
-                    if go(rest, &s[end..], out) {
-                        return true;
-                    }
-                    out.pop();
+    if requested.len() > MAX_FUNCTION_NAME_LEN {
+        return None;
+    }
+    let tokens = tokenize(pattern);
+    let literals: Vec<Option<Vec<char>>> = tokens
+        .iter()
+        .map(|token| match token {
+            Token::Literal(lit) => Some(lit.chars().collect()),
+            Token::Param(_) => None,
+        })
+        .collect();
+    let s: Vec<char> = requested.chars().collect();
+    let n = s.len();
+
+    // fin[t][p]: tokens[t..] match s[p..] exactly.
+    let mut fin = vec![vec![false; n + 1]; tokens.len() + 1];
+    fin[tokens.len()][n] = true;
+    for t in (0..tokens.len()).rev() {
+        match &literals[t] {
+            Some(lit) => {
+                for p in 0..=n {
+                    let end = p + lit.len();
+                    fin[t][p] = end <= n && s[p..end] == lit[..] && fin[t + 1][end];
                 }
-                false
+            }
+            None => {
+                // A param at `p` matches s[p..e] for any e in (p, next '/' or n]. Walking
+                // right to left, `reach` is "some such e leaves a matchable rest".
+                let mut reach = false;
+                for p in (0..n).rev() {
+                    reach = s[p] != '/' && (fin[t + 1][p + 1] || reach);
+                    fin[t][p] = reach;
+                }
             }
         }
     }
+    if !fin[0][0] {
+        return None;
+    }
 
-    let tokens = tokenize(pattern);
-    let mut out = Vec::new();
-    go(&tokens, requested, &mut out).then(|| {
-        out.into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect()
-    })
+    let mut params = BTreeMap::new();
+    let mut p = 0;
+    for (t, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Literal(_) => p += literals[t].as_ref().map_or(0, Vec::len),
+            Token::Param(name) => {
+                let limit = s[p..].iter().position(|c| *c == '/').map_or(n, |i| p + i);
+                let end = (p + 1..=limit).rev().find(|&e| fin[t + 1][e])?;
+                params.insert((*name).to_owned(), s[p..end].iter().collect());
+                p = end;
+            }
+        }
+    }
+    Some(params)
 }
 
 // ---------------------------------------------------------------------------
@@ -448,8 +502,15 @@ fn unauthenticated(request_id: String) -> SpApiError {
         .with_request_id(request_id)
 }
 
-fn method_not_allowed(request_id: &str) -> SpApiError {
-    SpApiError::from_package_status(405, request_id.to_owned()).expect("405 is mapped")
+/// Methods the bare `/{table}` handler serves itself.
+const BARE_ROOT_ALLOW: &str = "GET, HEAD, POST";
+/// Methods the bare `/{table}/{id}` handler serves itself.
+const BARE_TABLE_ALLOW: &str = "GET, HEAD, PUT, PATCH, DELETE";
+
+fn method_not_allowed(request_id: &str, allow: &str) -> SpApiError {
+    SpApiError::from_package_status(405, request_id.to_owned())
+        .expect("405 is mapped")
+        .with_allow(allow)
 }
 
 fn function_not_found(function: &str, table: Option<&str>, request_id: &str) -> SpApiError {
@@ -500,44 +561,57 @@ async fn dispatch(
     let tenant = TenantId(header_str(request.headers(), &config.tenant_header).map(str::to_owned));
     let tenant_enabled = config.enable_tenant_id || tenant.is_some();
 
-    // 1. Table scopes: the table must exist and its tenant context must resolve.
     let table = match scope {
         Scope::Global => None,
         Scope::Table(table) | Scope::Record(table, _) => Some(table),
     };
-    let schema = match table {
-        Some(table) => {
-            guard_reserved(table, config, &request_id)?;
-            let schema = service
-                .registry()
-                .get(table)
-                .map_err(|e| e.with_request_id(request_id.clone()))?
-                .clone();
-            if tenant_enabled && schema.tenant_column.is_some() && !tenant.is_some() {
-                return Err(SpApiError::new(
-                    422,
-                    HttpErrorCode::InvalidTenantId,
-                    "Tenant ID is required for tenant-scoped operation",
-                )
-                .with_request_id(request_id));
-            }
-            Some(schema)
-        }
-        None => None,
+    if let Some(table) = table {
+        guard_reserved(table, config, &request_id)?;
+    }
+    let schema = table.and_then(|table| service.registry().get(table).ok().cloned());
+    let resolved = match table {
+        Some(table) if schema.is_some() => rpc.find_table(table, requested),
+        Some(_) => None,
+        None => rpc.find_global(requested),
     };
 
-    // 2. The function itself.
-    let resolved = match table {
-        Some(table) => rpc.find_table(table, requested),
-        None => rpc.find_global(requested),
-    }
-    .ok_or_else(|| function_not_found(requested, table, &request_id))?;
-
-    // 3. Authentication, 4. method.
+    // 1. Authentication first. PHP's controller checks the table, tenant and function
+    //    before `executeCustomFunction` authenticates, relying on the host's
+    //    `middleware_map` (`'function' => ['auth:sanctum']`) to authenticate earlier.
+    //    Without that, an unauthenticated caller could tell existing tables, tenant-scoped
+    //    tables and registered functions apart. So unless the call names a public function
+    //    of an existing table (or a public global function), it gets the same 401.
     let user = principal.map(|p| AuthUser { id: p.id });
-    if !resolved.function.public && user.is_none() {
+    if user.is_none() && !resolved.as_ref().is_some_and(|r| r.function.public) {
         return Err(unauthenticated(request_id));
     }
+
+    // 2. Then PHP's order: table (404), tenant context (422 / 10001), function (404).
+    let schema = match (table, schema) {
+        (Some(table), None) => {
+            return Err(service
+                .registry()
+                .get(table)
+                .expect_err("schema lookup already failed")
+                .with_request_id(request_id));
+        }
+        (_, schema) => schema,
+    };
+    if let Some(schema) = &schema
+        && tenant_enabled
+        && schema.tenant_column.is_some()
+        && !tenant.is_some()
+    {
+        return Err(SpApiError::new(
+            422,
+            HttpErrorCode::InvalidTenantId,
+            "Tenant ID is required for tenant-scoped operation",
+        )
+        .with_request_id(request_id));
+    }
+    let resolved = resolved.ok_or_else(|| function_not_found(requested, table, &request_id))?;
+
+    // 3. Method.
     let method = request.method().clone();
     if !resolved.function.allows(&method) {
         return Err(SpApiError::new(
@@ -545,6 +619,7 @@ async fn dispatch(
             HttpErrorCode::GeneralError,
             format!("Method '{method}' not allowed for this function"),
         )
+        .with_allow(resolved.function.allow_header())
         .with_request_id(request_id));
     }
 
@@ -751,7 +826,7 @@ pub async fn bare_root(
             )
             .await
         }
-        _ => Err(method_not_allowed(&request_id)),
+        _ => Err(method_not_allowed(&request_id, BARE_ROOT_ALLOW)),
     }
 }
 
@@ -823,7 +898,7 @@ pub async fn bare_table(
         Method::DELETE => {
             records::delete(params, service, meta, headers, req_id, principal, config).await
         }
-        _ => Err(method_not_allowed(&request_id)),
+        _ => Err(method_not_allowed(&request_id, BARE_TABLE_ALLOW)),
     }
 }
 
@@ -911,6 +986,56 @@ mod tests {
         assert!(match_pattern("reports/{year}", "reports/2026/q1").is_none());
         assert!(match_pattern("reports/{year}", "reports/").is_none());
         assert!(match_pattern("reports", "reports/2026").is_none());
+    }
+
+    #[test]
+    fn patterns_capture_greedily_like_the_php_regex() {
+        // `([^/]+)-([^/]+)` on `a-b-c`: the first group is greedy, so it takes `a-b`.
+        assert_eq!(
+            names(match_pattern("{x}-{y}", "a-b-c")),
+            Some(vec![("x".into(), "a-b".into()), ("y".into(), "c".into())])
+        );
+        assert_eq!(
+            names(match_pattern("{a}-{b}-{c}-{d}!", "w-x-y-z!")),
+            Some(vec![
+                ("a".into(), "w".into()),
+                ("b".into(), "x".into()),
+                ("c".into(), "y".into()),
+                ("d".into(), "z".into()),
+            ])
+        );
+        // Multi-byte characters are captured whole.
+        assert_eq!(
+            names(match_pattern("r/{name}", "r/café")),
+            Some(vec![("name".into(), "café".into())])
+        );
+    }
+
+    #[test]
+    fn adversarial_names_do_not_backtrack_super_linearly() {
+        // Four params separated only by literals, and a final literal that never matches:
+        // a backtracking matcher tries O(n^4) splits of the name.
+        let pattern = "{a}-{b}-{c}-{d}!";
+        let name = "a-".repeat(MAX_FUNCTION_NAME_LEN / 2);
+        assert!(name.len() <= MAX_FUNCTION_NAME_LEN);
+        let started = std::time::Instant::now();
+        assert!(match_pattern(pattern, &name).is_none());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "match took {elapsed:?}"
+        );
+
+        // Over-long names are never matched (or scanned).
+        let too_long = format!("{}!", "a-".repeat(MAX_FUNCTION_NAME_LEN));
+        assert!(match_pattern(pattern, &too_long).is_none());
+        let mut reg = RpcRegistry::default();
+        reg.register_global("{x}", RpcFunction::new(|_| async { Ok(Value::Null) }));
+        assert!(reg.find_global("short").is_some());
+        assert!(
+            reg.find_global(&"a".repeat(MAX_FUNCTION_NAME_LEN + 1))
+                .is_none()
+        );
     }
 
     #[test]
