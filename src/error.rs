@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use laravel::http::{IntoResponse, Json, Response, header};
-use serde::Serialize;
+use laravel::time::Timestamp;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum HttpErrorCode {
     Success = 0,
@@ -30,6 +31,15 @@ pub enum HttpErrorCode {
 impl HttpErrorCode {
     pub const fn as_u16(self) -> u16 {
         self as u16
+    }
+}
+
+impl Serialize for HttpErrorCode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u16(self.as_u16())
     }
 }
 
@@ -85,6 +95,17 @@ impl SpApiError {
         self
     }
 
+    /// Map package-route HTTP status codes (`404`, `405`, `429`) to an [`SpApiError`] envelope.
+    pub fn from_package_status(status: u16, request_id: impl Into<String>) -> Option<Self> {
+        let err = match status {
+            404 => Self::new(404, HttpErrorCode::ResourceNotFound, "Not Found"),
+            405 => Self::new(405, HttpErrorCode::GeneralError, "Method Not Allowed"),
+            429 => Self::rate_limited(60),
+            _ => return None,
+        };
+        Some(err.with_request_id(request_id))
+    }
+
     pub const fn status_code(&self) -> u16 {
         self.status
     }
@@ -99,7 +120,10 @@ impl SpApiError {
             "error_code": self.code.as_u16(),
             "message": self.message,
             "errors": self.errors,
-            "meta": { "request_id": request_id },
+            "meta": {
+                "request_id": request_id,
+                "timestamp": Timestamp::now().to_string(),
+            },
         });
         if let Some(ref rec) = self.current_record {
             body["current_record"] = rec.clone();

@@ -6,13 +6,28 @@ use sp_api_rust::error::{HttpErrorCode, SpApiError};
 #[test]
 fn error_codes_match_php_constants() {
     assert_eq!(HttpErrorCode::Success.as_u16(), 0);
+    assert_eq!(HttpErrorCode::GeneralError.as_u16(), 10000);
     assert_eq!(HttpErrorCode::InvalidTenantId.as_u16(), 10001);
     assert_eq!(HttpErrorCode::InvalidAccess.as_u16(), 10002);
+    assert_eq!(HttpErrorCode::InvalidToken.as_u16(), 10003);
     assert_eq!(HttpErrorCode::InvalidRequest.as_u16(), 10004);
+    assert_eq!(HttpErrorCode::InvalidResource.as_u16(), 10005);
+    assert_eq!(HttpErrorCode::InvalidPermission.as_u16(), 10006);
+    assert_eq!(HttpErrorCode::InvalidCredential.as_u16(), 10007);
     assert_eq!(HttpErrorCode::PermissionDenied.as_u16(), 10008);
     assert_eq!(HttpErrorCode::ResourceNotFound.as_u16(), 10009);
     assert_eq!(HttpErrorCode::InternalServerError.as_u16(), 10010);
+    assert_eq!(HttpErrorCode::UnknownError.as_u16(), 10011);
+    assert_eq!(HttpErrorCode::TenantNotFound.as_u16(), 10012);
+    assert_eq!(HttpErrorCode::TenantDisabled.as_u16(), 10013);
+    assert_eq!(HttpErrorCode::NoTenantPmsAccess.as_u16(), 10014);
+    assert_eq!(HttpErrorCode::TokenExpired.as_u16(), 10015);
     assert_eq!(HttpErrorCode::VersionConflict.as_u16(), 10016);
+
+    assert_eq!(
+        serde_json::to_value(HttpErrorCode::InvalidRequest).unwrap(),
+        serde_json::json!(10004)
+    );
 
     let conflict = SpApiError::version_conflict(serde_json::json!({ "id": 1, "version": 2 }));
     assert_eq!(conflict.status_code(), 409);
@@ -32,6 +47,7 @@ fn sp_api_error_into_response_sets_status_headers_and_body() {
     assert_eq!(body["message"], "Validation failed");
     assert_eq!(body["errors"]["email"][0], "The email field is required.");
     assert_eq!(body["meta"]["request_id"], "req-123");
+    assert!(body["meta"]["timestamp"].is_string());
 
     let response = validation.into_response();
     assert_eq!(response.status().as_u16(), 422);
@@ -347,4 +363,55 @@ async fn meta_registry_resolved_from_application_provider() {
     let default_body = default_res.json();
     assert_eq!(default_body["meta"]["request_id"], "req-meta");
     assert!(default_body["meta"].get("service").is_none());
+}
+
+#[laravel::test]
+async fn package_envelope_error_middleware_renders_404_and_405_with_request_id() {
+    use laravel::testing::prelude::*;
+    use sp_api_rust::envelope::ApiResponse;
+    use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+    use sp_api_rust::http::middleware::{REQUEST_ID_HEADER, RequestIdMiddleware};
+
+    async fn list_items() -> ApiResponse<serde_json::Value> {
+        ApiResponse::ok(serde_json::json!([]), "req-list")
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_middleware(|middleware, _| {
+            middleware.append(RequestIdMiddleware);
+            middleware.append(PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/items", list_items);
+            });
+        })
+        .create();
+
+    let res_404 = app
+        .get("/api/missing")
+        .header(REQUEST_ID_HEADER, "req-404")
+        .await;
+    res_404.assert_status(404);
+    res_404.assert_header(REQUEST_ID_HEADER, "req-404");
+    let body_404 = res_404.json();
+    assert_eq!(body_404["success"], false);
+    assert_eq!(body_404["error_code"], 10009);
+    assert_eq!(body_404["message"], "Not Found");
+    assert_eq!(body_404["meta"]["request_id"], "req-404");
+    assert!(body_404["meta"]["timestamp"].is_string());
+
+    let res_405 = app
+        .post("/api/items")
+        .header(REQUEST_ID_HEADER, "req-405")
+        .await;
+    res_405.assert_status(405);
+    res_405.assert_header(REQUEST_ID_HEADER, "req-405");
+    let body_405 = res_405.json();
+    assert_eq!(body_405["success"], false);
+    assert_eq!(body_405["error_code"], 10000);
+    assert_eq!(body_405["message"], "Method Not Allowed");
+    assert_eq!(body_405["meta"]["request_id"], "req-405");
+    assert!(body_405["meta"]["timestamp"].is_string());
 }
