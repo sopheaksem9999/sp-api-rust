@@ -181,6 +181,7 @@ fn sample_registry_and_schema() -> (TableRegistry, TableSchema) {
         .column(ColumnDef::new("notes", ColumnType::Text))
         .column(ColumnDef::new("vendor_id", ColumnType::Integer))
         .column(ColumnDef::new("tags", ColumnType::Json))
+        .column(ColumnDef::new("created_at", ColumnType::DateTime))
         .tenant("tenant_id")
         .filterable([
             "id",
@@ -189,6 +190,7 @@ fn sample_registry_and_schema() -> (TableRegistry, TableSchema) {
             "display_name",
             "notes",
             "tags",
+            "created_at",
         ])
         .relation(RelationDef::new(
             "vendor",
@@ -321,8 +323,7 @@ fn parses_and_compiles_nested_or_and_groups_with_parameterized_sql() {
     let sqlite = compile_where(&expr, &sqlite_ctx).expect("sqlite compile should succeed");
     assert_eq!(
         sqlite.sql,
-        "(balance_due > ? AND id IN (?, ?) OR status = ?)"
-            .replace("AND id IN (?, ?) OR status = ?", "OR (id IN (?, ?) AND status = ?)")
+        "(balance_due > ? OR (id IN (?, ?) AND status = ?))"
     );
     assert_eq!(sqlite.binds, pg.binds);
 }
@@ -454,4 +455,186 @@ fn rejects_unknown_column_with_422_and_handles_empty_by_column_type() {
     let num_compiled = compile_where(&num_empty, &ctx).unwrap();
     assert_eq!(num_compiled.sql, "balance_due IS NOT NULL");
     assert!(num_compiled.binds.is_empty());
+}
+
+fn compile_for_dialect(
+    column: &str,
+    value: &str,
+    dialect: DbDialect,
+) -> (String, Vec<BindValue>) {
+    let (registry, schema) = sample_registry_and_schema();
+    let expr = parse_filter_param(column, value, dialect)
+        .unwrap_or_else(|e| panic!("failed to parse `{column}={value}` on {dialect:?}: {e}"));
+    let ctx = CompileContext {
+        schema: &schema,
+        registry: Some(&registry),
+        dialect,
+        tenant_enabled: false,
+        tenant_id: None,
+        table_alias: None,
+    };
+    let compiled = compile_where(&expr, &ctx)
+        .unwrap_or_else(|e| panic!("failed to compile `{column}={value}` on {dialect:?}: {e}"));
+    (compiled.sql, compiled.binds)
+}
+
+#[test]
+fn compiles_ilike_across_dialects() {
+    let (pg_sql, pg_binds) = compile_for_dialect("display_name", "ilike.*acme*", DbDialect::Postgres);
+    assert_eq!(pg_sql, "display_name ILIKE $1");
+    assert_eq!(pg_binds, vec![BindValue::String("%acme%".to_owned())]);
+
+    for dialect in [DbDialect::Mysql, DbDialect::Sqlite] {
+        let (sql, binds) = compile_for_dialect("display_name", "ilike.*acme*", dialect);
+        assert_eq!(
+            sql,
+            "LOWER(display_name) LIKE LOWER(?)",
+            "for dialect {dialect:?}"
+        );
+        assert_eq!(binds, vec![BindValue::String("%acme%".to_owned())]);
+    }
+}
+
+#[test]
+fn compiles_empty_and_not_empty_by_column_type_across_dialects() {
+    for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+        let (str_empty, b1) = compile_for_dialect("status", "empty", dialect);
+        assert_eq!(str_empty, "(status IS NULL OR status = '')");
+        assert!(b1.is_empty());
+
+        let (text_not_empty, b2) = compile_for_dialect("notes", "not_empty", dialect);
+        assert_eq!(text_not_empty, "(notes IS NOT NULL AND notes <> '')");
+        assert!(b2.is_empty());
+
+        let (int_empty, b3) = compile_for_dialect("id", "empty", dialect);
+        assert_eq!(int_empty, "id IS NULL");
+        assert!(b3.is_empty());
+
+        let (dec_not_empty, b4) = compile_for_dialect("balance_due", "not_empty", dialect);
+        assert_eq!(dec_not_empty, "balance_due IS NOT NULL");
+        assert!(b4.is_empty());
+    }
+}
+
+#[test]
+fn compiles_between_and_not_between_across_dialects() {
+    let (pg_sql, pg_binds) =
+        compile_for_dialect("balance_due", "between.(10.5,99.25)", DbDialect::Postgres);
+    assert_eq!(pg_sql, "balance_due BETWEEN $1 AND $2");
+    assert_eq!(
+        pg_binds,
+        vec![BindValue::Float(10.5), BindValue::Float(99.25)]
+    );
+
+    let (pg_not_sql, pg_not_binds) =
+        compile_for_dialect("id", "not_between.(1,5)", DbDialect::Postgres);
+    assert_eq!(pg_not_sql, "id NOT BETWEEN $1 AND $2");
+    assert_eq!(pg_not_binds, vec![BindValue::Int(1), BindValue::Int(5)]);
+
+    for dialect in [DbDialect::Mysql, DbDialect::Sqlite] {
+        let (sql, binds) = compile_for_dialect("balance_due", "between.(10.5,99.25)", dialect);
+        assert_eq!(sql, "balance_due BETWEEN ? AND ?");
+        assert_eq!(binds, pg_binds);
+
+        let (not_sql, not_binds) = compile_for_dialect("id", "not_between.(1,5)", dialect);
+        assert_eq!(not_sql, "id NOT BETWEEN ? AND ?");
+        assert_eq!(not_binds, pg_not_binds);
+    }
+}
+
+#[test]
+fn compiles_date_operators_and_negation_across_dialects() {
+    let (pg_eq, pg_binds) =
+        compile_for_dialect("created_at", "date_eq.2026-01-15", DbDialect::Postgres);
+    assert_eq!(pg_eq, "DATE(created_at) = DATE($1)");
+    assert_eq!(pg_binds, vec![BindValue::String("2026-01-15".to_owned())]);
+
+    let (pg_gt, _) = compile_for_dialect("created_at", "date_gt.2026-01-15", DbDialect::Postgres);
+    assert_eq!(pg_gt, "DATE(created_at) > DATE($1)");
+
+    let (pg_not_gt, _) =
+        compile_for_dialect("created_at", "not.date_gt.2026-01-15", DbDialect::Postgres);
+    assert_eq!(pg_not_gt, "NOT (DATE(created_at) > DATE($1))");
+
+    for dialect in [DbDialect::Mysql, DbDialect::Sqlite] {
+        let (eq_sql, eq_binds) = compile_for_dialect("created_at", "date_eq.2026-01-15", dialect);
+        assert_eq!(eq_sql, "DATE(created_at) = DATE(?)");
+        assert_eq!(eq_binds, pg_binds);
+
+        let (gt_sql, _) = compile_for_dialect("created_at", "date_gt.2026-01-15", dialect);
+        assert_eq!(gt_sql, "DATE(created_at) > DATE(?)");
+
+        let (not_gt_sql, _) =
+            compile_for_dialect("created_at", "not.date_gt.2026-01-15", dialect);
+        assert_eq!(not_gt_sql, "NOT (DATE(created_at) > DATE(?))");
+    }
+}
+
+#[test]
+fn compiles_regex_match_imatch_on_postgres_and_mysql() {
+    let (pg_regex, pg_b1) = compile_for_dialect("status", "regex.^open$", DbDialect::Postgres);
+    assert_eq!(pg_regex, "status ~ $1");
+    assert_eq!(pg_b1, vec![BindValue::String("^open$".to_owned())]);
+
+    let (pg_match, _) = compile_for_dialect("status", "match.^open$", DbDialect::Postgres);
+    assert_eq!(pg_match, "status ~ $1");
+
+    let (pg_imatch, _) = compile_for_dialect("status", "imatch.^open$", DbDialect::Postgres);
+    assert_eq!(pg_imatch, "status ~* $1");
+
+    let (my_regex, my_b1) = compile_for_dialect("status", "regex.^open$", DbDialect::Mysql);
+    assert_eq!(my_regex, "status REGEXP ?");
+    assert_eq!(my_b1, pg_b1);
+
+    let (my_match, _) = compile_for_dialect("status", "match.^open$", DbDialect::Mysql);
+    assert_eq!(my_match, "status REGEXP ?");
+
+    let (my_imatch, _) = compile_for_dialect("status", "imatch.^open$", DbDialect::Mysql);
+    assert_eq!(my_imatch, "LOWER(status) REGEXP LOWER(?)");
+}
+
+#[test]
+fn compiles_postgres_fts_and_array_range_operators() {
+    let fts_cases = [
+        ("fts", "to_tsquery"),
+        ("plfts", "plainto_tsquery"),
+        ("phfts", "phraseto_tsquery"),
+        ("wfts", "websearch_to_tsquery"),
+    ];
+    for (op, ts_fn) in fts_cases {
+        let (sql, binds) =
+            compile_for_dialect("notes", &format!("{op}.overdue invoice"), DbDialect::Postgres);
+        assert_eq!(sql, format!("to_tsvector(notes) @@ {ts_fn}($1)"));
+        assert_eq!(binds, vec![BindValue::String("overdue invoice".to_owned())]);
+    }
+
+    let infix_cases = [("cs", "@>"), ("ov", "&&"), ("adj", "-|-")];
+    for (op, sql_op) in infix_cases {
+        let (sql, binds) =
+            compile_for_dialect("tags", &format!("{op}.{{vip,b2b}}"), DbDialect::Postgres);
+        assert_eq!(sql, format!("tags {sql_op} $1"));
+        assert_eq!(binds, vec![BindValue::String("vip,b2b".to_owned())]);
+    }
+}
+
+#[test]
+fn rejects_non_finite_float_literals_with_422() {
+    let (registry, schema) = sample_registry_and_schema();
+    let ctx = CompileContext {
+        schema: &schema,
+        registry: Some(&registry),
+        dialect: DbDialect::Postgres,
+        tenant_enabled: false,
+        tenant_id: None,
+        table_alias: None,
+    };
+
+    for raw in ["NaN", "inf", "-inf", "Infinity", "-Infinity"] {
+        let expr = parse_filter_param("balance_due", &format!("gt.{raw}"), DbDialect::Postgres)
+            .expect("parser accepts raw token");
+        let err = compile_where(&expr, &ctx)
+            .expect_err(&format!("non-finite float `{raw}` must fail compilation"));
+        assert_eq!(err.status_code(), 422, "for `{raw}`");
+        assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest, "for `{raw}`");
+    }
 }

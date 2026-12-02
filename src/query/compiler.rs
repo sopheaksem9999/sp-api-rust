@@ -569,10 +569,17 @@ fn coerce_bind_value(raw: &str, col_type: Option<ColumnType>) -> Result<BindValu
             .parse::<i64>()
             .map(BindValue::Int)
             .map_err(|_| invalid_request(format!("Invalid integer filter value `{raw}`"))),
-        Some(ColumnType::Float | ColumnType::Decimal) => raw
-            .parse::<f64>()
-            .map(BindValue::Float)
-            .map_err(|_| invalid_request(format!("Invalid numeric filter value `{raw}`"))),
+        Some(ColumnType::Float | ColumnType::Decimal) => {
+            let v = raw
+                .parse::<f64>()
+                .map_err(|_| invalid_request(format!("Invalid numeric filter value `{raw}`")))?;
+            if !v.is_finite() {
+                return Err(invalid_request(format!(
+                    "Invalid numeric filter value `{raw}`"
+                )));
+            }
+            Ok(BindValue::Float(v))
+        }
         Some(ColumnType::Boolean) => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" => Ok(BindValue::Bool(true)),
             "false" | "0" => Ok(BindValue::Bool(false)),
