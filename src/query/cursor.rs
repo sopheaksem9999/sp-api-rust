@@ -338,7 +338,7 @@ fn last_page_size(query: &CursorQuery, total: Option<u64>) -> Option<u64> {
 }
 
 /// PHP reads backwards only when a cursor is present and `direction=prev`.
-fn reads_backwards(query: &CursorQuery) -> bool {
+pub(crate) fn reads_backwards(query: &CursorQuery) -> bool {
     query.cursor.is_some() && query.direction == CursorDirection::Prev
 }
 
@@ -520,8 +520,12 @@ fn resolve_include_total(
     for &(key, raw) in params {
         let trimmed = raw.trim();
         match key {
-            "total" if !trimmed.is_empty() => {
-                include_total = parse_bool_flag(trimmed, "total")?;
+            // PHP `hasBooleanQueryParameter('total')`: only a boolean-like value is the flag;
+            // anything else (`total=gte.100`) is a filter on a `total` column.
+            "total" => {
+                if let Some(flag) = boolean_like(trimmed) {
+                    include_total = flag;
+                }
             }
             "skip_total" => {
                 include_total = !(trimmed.is_empty() || parse_bool_flag(trimmed, "skip_total")?);
@@ -534,6 +538,15 @@ fn resolve_include_total(
     }
 
     Ok(include_total)
+}
+
+/// PHP `isBooleanLikeValue`: `1/0/true/false/yes/no/on/off` (case-insensitive) as a bool.
+pub(crate) fn boolean_like(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 #[allow(clippy::result_large_err)]

@@ -365,6 +365,11 @@ fn parse_operator_values(
                     operator.as_str()
                 ))
             })?;
+            // PHP parity: `in.()` is an empty list (Laravel `whereIn([])` -> no rows,
+            // `whereNotIn([])` -> every row), not an error. Clients send it for `in: []`.
+            if is_empty_list_literal(v) {
+                return Ok(Vec::new());
+            }
             parse_value_list(v, true)
         }
         FilterOperator::Between | FilterOperator::NotBetween => {
@@ -408,6 +413,14 @@ fn parse_operator_values(
             Ok(vec![parse_single_atom(trimmed)?])
         }
     }
+}
+
+/// `()` or `{}` with only whitespace inside.
+fn is_empty_list_literal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let wrapped = (trimmed.starts_with('(') && trimmed.ends_with(')'))
+        || (trimmed.starts_with('{') && trimmed.ends_with('}'));
+    wrapped && trimmed.len() >= 2 && trimmed[1..trimmed.len() - 1].trim().is_empty()
 }
 
 #[allow(clippy::result_large_err)]

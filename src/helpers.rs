@@ -4,8 +4,10 @@ use crate::query::aggregates::{
 };
 use crate::query::catalog::DbDialect;
 use crate::query::compiler::{BindValue, CompileContext, CompiledWhere, compile_where};
-use crate::query::cursor::{CursorOptions, CursorPaginator, CursorQuery, parse_cursor_params};
-use crate::query::parser::parse_query_filters;
+use crate::query::cursor::{
+    CursorOptions, CursorPaginator, CursorQuery, boolean_like, parse_cursor_params,
+};
+use crate::query::parser::{FilterExpr, parse_query_filters};
 use crate::query::relations::TenantScopedIncludes;
 use crate::query::select::{SelectParser, SelectTree, SortSpec, parse_sort};
 use crate::schema::{TableRegistry, TableSchema};
@@ -39,6 +41,9 @@ pub struct ParsedListQuery {
     pub distinct: bool,
     pub trashed: TrashedMode,
     pub where_clause: Option<CompiledWhere>,
+    /// The parsed request filter tree (filter params only: no search, tenant or trashed scope),
+    /// kept for stores that cannot run `where_clause` (see [`crate::query::memory_eval`]).
+    pub filter: Option<FilterExpr>,
     pub aggregate: Option<AggregateSpec>,
 }
 
@@ -79,6 +84,11 @@ pub fn apply_request_filters(
             "trashed" => trashed_param = Some(value),
             "aggregate" => aggregate_param = Some(value),
             "group_by" => group_by_param = Some(value),
+            // `total` is the count flag only when boolean-like (PHP parity); otherwise it is
+            // a filter on a `total` column (`total=gte.100`).
+            "total" if !value.trim().is_empty() && boolean_like(value).is_none() => {
+                filter_params.push((raw_key, value));
+            }
             k if RESERVED_QUERY_KEYS.contains(&k) => {}
             _ => filter_params.push((raw_key, value)),
         }
@@ -105,7 +115,8 @@ pub fn apply_request_filters(
     let trashed = parse_trashed(trashed_param, schema)?;
     let aggregate = parse_aggregate(aggregate_param, group_by_param, schema)?;
 
-    let filter_where = match parse_query_filters(&filter_params, dialect)? {
+    let filter = parse_query_filters(&filter_params, dialect)?;
+    let filter_where = match &filter {
         Some(expr) => {
             let ctx = CompileContext {
                 schema,
@@ -115,7 +126,7 @@ pub fn apply_request_filters(
                 tenant_id,
                 table_alias: None,
             };
-            Some(compile_where(&expr, &ctx)?)
+            Some(compile_where(expr, &ctx)?)
         }
         None => None,
     };
@@ -162,6 +173,7 @@ pub fn apply_request_filters(
         distinct,
         trashed,
         where_clause,
+        filter,
         aggregate,
     })
 }

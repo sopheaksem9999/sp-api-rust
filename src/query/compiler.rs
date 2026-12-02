@@ -200,7 +200,7 @@ fn compile_relation_condition(
 }
 
 #[allow(clippy::result_large_err)]
-fn validate_column(schema: &TableSchema, column: &str) -> Result<(), SpApiError> {
+pub(crate) fn validate_column(schema: &TableSchema, column: &str) -> Result<(), SpApiError> {
     let allowed = if !schema.filterable.is_empty() {
         schema.filterable.contains(column)
     } else {
@@ -333,6 +333,10 @@ fn compile_single_op(
                 Ok(format!("{col_ref} IS NOT NULL"))
             }
         }
+        // An empty list (`in.()`) is valid: Laravel compiles `whereIn([])` to `0 = 1` and
+        // `whereNotIn([])` to `1 = 1`.
+        FilterOperator::In if values.is_empty() => Ok("1 = 0".to_owned()),
+        FilterOperator::NotIn if values.is_empty() => Ok("1 = 1".to_owned()),
         FilterOperator::In => {
             let placeholders = push_typed_list(values, col_type, state)?;
             Ok(format!("{col_ref} IN ({})", placeholders.join(", ")))
@@ -452,7 +456,7 @@ fn first_value(values: &[String], operator: FilterOperator) -> Result<&String, S
     })
 }
 
-fn normalize_like_pattern(raw: &str) -> String {
+pub(crate) fn normalize_like_pattern(raw: &str) -> String {
     if raw.contains('*') {
         raw.replace('*', "%")
     } else {
@@ -563,7 +567,10 @@ fn push_typed(
 }
 
 #[allow(clippy::result_large_err)]
-fn coerce_bind_value(raw: &str, col_type: Option<ColumnType>) -> Result<BindValue, SpApiError> {
+pub(crate) fn coerce_bind_value(
+    raw: &str,
+    col_type: Option<ColumnType>,
+) -> Result<BindValue, SpApiError> {
     match col_type {
         Some(ColumnType::Integer | ColumnType::BigInt) => raw
             .parse::<i64>()
