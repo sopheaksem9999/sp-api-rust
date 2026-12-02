@@ -174,3 +174,177 @@ async fn request_id_middleware_propagates_and_generates_ids() {
     assert_ne!(echoed, "bad id with spaces");
     assert_eq!(echoed.len(), 36);
 }
+
+fn is_uuid_v4_like(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+#[laravel::test]
+async fn version_conflict_and_rate_limited_into_response_http_integration() {
+    use laravel::testing::prelude::*;
+
+    let conflict = SpApiError::version_conflict(serde_json::json!({ "id": 1, "version": 2 }));
+    let vc_json = conflict.to_json_body("req-vc");
+    assert_eq!(vc_json["success"], false);
+    assert_eq!(vc_json["error_code"], 10016);
+    assert_eq!(vc_json["current_record"]["id"], 1);
+    assert_eq!(vc_json["current_record"]["version"], 2);
+    assert_eq!(vc_json["meta"]["request_id"], "req-vc");
+
+    async fn conflict_handler() -> SpApiError {
+        SpApiError::version_conflict(serde_json::json!({ "id": 1, "version": 2 }))
+            .with_request_id("req-vc")
+    }
+
+    async fn rate_limit_handler() -> SpApiError {
+        SpApiError::rate_limited(30)
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/conflict", conflict_handler);
+                route.get("/rate-limit", rate_limit_handler);
+            });
+        })
+        .create();
+
+    let vc_res = app.get("/api/conflict").await;
+    vc_res.assert_status(409);
+    let vc_body = vc_res.json();
+    assert_eq!(vc_body["success"], false);
+    assert_eq!(vc_body["error_code"], 10016);
+    assert_eq!(vc_body["current_record"]["id"], 1);
+    assert_eq!(vc_body["current_record"]["version"], 2);
+    assert_eq!(vc_body["meta"]["request_id"], "req-vc");
+
+    let rl_res = app.get("/api/rate-limit").await;
+    rl_res.assert_status(429);
+    rl_res.assert_header("retry-after", "30");
+    let rl_body = rl_res.json();
+    assert_eq!(rl_body["success"], false);
+    assert_eq!(rl_body["errors"]["retry_after_seconds"], 30);
+}
+
+#[laravel::test]
+async fn request_id_middleware_missing_and_overlong_headers() {
+    use laravel::http::Request;
+    use laravel::testing::prelude::*;
+    use sp_api_rust::envelope::ApiResponse;
+    use sp_api_rust::http::middleware::{REQUEST_ID_HEADER, RequestId, RequestIdMiddleware};
+
+    async fn echo_id(request: Request) -> ApiResponse<serde_json::Value> {
+        let id = request
+            .extension::<RequestId>()
+            .map(|r| r.as_str().to_owned())
+            .unwrap_or_default();
+        ApiResponse::ok(serde_json::json!({ "id": id.clone() }), id)
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/ping", echo_id).middleware(RequestIdMiddleware);
+            });
+        })
+        .create();
+
+    // Missing X-Request-ID generates a valid UUID and propagates to meta.request_id + response header
+    let res_missing = app.get("/api/ping").await;
+    res_missing.assert_ok();
+    let generated = res_missing
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(is_uuid_v4_like(&generated), "expected UUID, got {generated}");
+    let body_missing = res_missing.json();
+    assert_eq!(body_missing["data"]["id"], generated);
+    assert_eq!(body_missing["meta"]["request_id"], generated);
+
+    // Over-long (> 128 chars) X-Request-ID is replaced with a valid UUID
+    let overlong = "a".repeat(129);
+    let res_overlong = app
+        .get("/api/ping")
+        .header(REQUEST_ID_HEADER, overlong.as_str())
+        .await;
+    res_overlong.assert_ok();
+    let replaced = res_overlong
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(replaced, overlong);
+    assert!(is_uuid_v4_like(&replaced), "expected UUID, got {replaced}");
+    let body_overlong = res_overlong.json();
+    assert_eq!(body_overlong["data"]["id"], replaced);
+    assert_eq!(body_overlong["meta"]["request_id"], replaced);
+}
+
+#[laravel::test]
+async fn meta_registry_resolved_from_application_provider() {
+    use laravel::container::Inject;
+    use laravel::testing::prelude::*;
+    use sp_api_rust::SpApiRustServiceProvider;
+    use sp_api_rust::envelope::{ApiResponse, MetaRegistry};
+
+    async fn meta_handler(meta: Inject<MetaRegistry>) -> ApiResponse<serde_json::Value> {
+        ApiResponse::ok(serde_json::json!({ "ok": true }), "req-meta").with_meta_registry(&meta)
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::default().with_meta_registry(|meta| {
+                meta.add_meta("service", "sp-api-rust");
+                meta.add_meta_provider(|| {
+                    let mut map = BTreeMap::new();
+                    map.insert("dynamic".to_owned(), serde_json::json!(true));
+                    map
+                });
+            }));
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/meta", meta_handler);
+            });
+        })
+        .create();
+
+    let res = app.get("/api/meta").await;
+    res.assert_ok();
+    let body = res.json();
+    assert_eq!(body["data"]["ok"], true);
+    assert_eq!(body["meta"]["request_id"], "req-meta");
+    assert_eq!(body["meta"]["service"], "sp-api-rust");
+    assert_eq!(body["meta"]["dynamic"], true);
+
+    // Default provider via ::new also binds MetaRegistry
+    let default_app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::new(|_| {}));
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/meta", meta_handler);
+            });
+        })
+        .create();
+
+    let default_res = default_app.get("/api/meta").await;
+    default_res.assert_ok();
+    let default_body = default_res.json();
+    assert_eq!(default_body["meta"]["request_id"], "req-meta");
+    assert!(default_body["meta"].get("service").is_none());
+}

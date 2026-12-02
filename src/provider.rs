@@ -4,6 +4,7 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::config::SpRecordConfig;
+use crate::envelope::MetaRegistry;
 
 #[derive(Default, Clone)]
 pub struct SpApiRegistry {
@@ -24,13 +25,26 @@ impl SpApiRegistry {
 #[derive(Default)]
 pub struct SpApiRustServiceProvider {
     registry: SpApiRegistry,
+    meta_registry: MetaRegistry,
 }
 
 impl SpApiRustServiceProvider {
     pub fn new(configure: impl FnOnce(&mut SpApiRegistry)) -> Self {
         let mut registry = SpApiRegistry::default();
         configure(&mut registry);
-        Self { registry }
+        Self {
+            registry,
+            meta_registry: MetaRegistry::default(),
+        }
+    }
+
+    pub fn meta_registry(&mut self) -> &mut MetaRegistry {
+        &mut self.meta_registry
+    }
+
+    pub fn with_meta_registry(mut self, configure: impl FnOnce(&mut MetaRegistry)) -> Self {
+        configure(&mut self.meta_registry);
+        self
     }
 }
 
@@ -41,6 +55,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.instance(self.registry.clone());
+        app.instance(self.meta_registry.clone());
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
