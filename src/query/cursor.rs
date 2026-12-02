@@ -350,7 +350,7 @@ fn placeholder(dialect: DbDialect, index: usize) -> String {
 }
 
 #[allow(clippy::result_large_err)]
-fn json_to_bind(value: &Value) -> Result<BindValue, SpApiError> {
+pub(crate) fn json_to_bind(value: &Value) -> Result<BindValue, SpApiError> {
     match value {
         Value::Null => Ok(BindValue::Null),
         Value::Bool(b) => Ok(BindValue::Bool(*b)),

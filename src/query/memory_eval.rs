@@ -33,7 +33,9 @@ use crate::query::catalog::FilterOperator;
 use crate::query::compiler::{
     BindValue, coerce_bind_value, normalize_like_pattern, validate_column,
 };
-use crate::query::cursor::{CursorPaginator, CursorQuery, CursorToken, reads_backwards};
+use crate::query::cursor::{
+    CursorPaginator, CursorQuery, CursorToken, json_to_bind, reads_backwards,
+};
 use crate::query::parser::{FilterCondition, FilterExpr, Quantifier};
 use crate::query::select::{SortOrder, SortSpec};
 use crate::schema::{ColumnType, TableSchema};
@@ -445,6 +447,14 @@ fn compare(value: &Value, bind: &BindValue) -> Option<Ordering> {
     }
 }
 
+/// SQL `LIKE` / `ILIKE` of a row value against an already-built pattern.
+///
+/// Assumes PostgreSQL semantics, which is what the compiler's SQL means on Postgres:
+/// - `like` is case-sensitive (MySQL's default collations and SQLite's ASCII `LIKE` are not);
+///   `ilike` (`case_insensitive`) lowercases both sides with Unicode rules.
+/// - `\` is the escape character (Postgres and MySQL default; SQLite has none unless
+///   `ESCAPE` is given, and the compiler does not emit one), so `\%` / `\_` are literals.
+/// - Non-string values are matched on their text (`1234`, `true`); `NULL` is unknown.
 fn like_truth(value: &Value, pattern: &str, case_insensitive: bool) -> Truth {
     let text = match value {
         Value::Null => return None,
@@ -599,9 +609,21 @@ pub fn sort_rows(rows: &mut [Value], sort: &SortSpec, pk: &str) {
 /// backwards (a cursor is present and `direction=prev`); a primary-key cursor whose value is
 /// `null` falls back to the token id. Pass the result to [`CursorPaginator::paginate_rows`].
 ///
-/// `q` must come from `parse_cursor_params`, which rejects a token whose column is not
-/// `q.cursor_column`.
-pub fn apply_keyset(rows: Vec<Value>, q: &CursorQuery, sort: &SortSpec, pk: &str) -> Vec<Value> {
+/// Errors exactly as `compile_keyset` does (422 / `10004`, same message) for a token whose
+/// column is not `q.cursor_column` or whose bound `val`/`id` is not a scalar (a forged token):
+/// with a non-pk cursor column both `val` and `id` are bound; with the pk as cursor column only
+/// `val` (or `id` when `val` is `null`).
+#[allow(clippy::result_large_err)]
+pub fn apply_keyset(
+    rows: Vec<Value>,
+    q: &CursorQuery,
+    sort: &SortSpec,
+    pk: &str,
+) -> Result<Vec<Value>, SpApiError> {
+    if let Some(token) = &q.cursor {
+        validate_keyset_token(token, &q.cursor_column, pk)?;
+    }
+
     let effective_asc = (sort.order == SortOrder::Asc) != reads_backwards(q);
     let mut rows = rows;
 
@@ -626,7 +648,34 @@ pub fn apply_keyset(rows: Vec<Value>, q: &CursorQuery, sort: &SortSpec, pk: &str
     };
     sort_rows(&mut rows, &order, pk);
     rows.truncate((q.per_page as usize).saturating_add(1));
-    rows
+    Ok(rows)
+}
+
+/// The token checks `compile_keyset` performs, with its errors.
+#[allow(clippy::result_large_err)]
+fn validate_keyset_token(
+    token: &CursorToken,
+    cursor_column: &str,
+    pk: &str,
+) -> Result<(), SpApiError> {
+    if token.col != cursor_column {
+        return Err(invalid_request(format!(
+            "Cursor token column `{}` does not match active cursor column `{cursor_column}`",
+            token.col
+        )));
+    }
+    if cursor_column == pk {
+        let pk_val = if token.val.is_null() {
+            &token.id
+        } else {
+            &token.val
+        };
+        json_to_bind(pk_val)?;
+    } else {
+        json_to_bind(&token.val)?;
+        json_to_bind(&token.id)?;
+    }
+    Ok(())
 }
 
 fn cmp_row_to_token(row: &Value, token: &CursorToken, cursor_column: &str, pk: &str) -> Ordering {
@@ -868,7 +917,7 @@ mod tests {
             order: SortOrder::Desc,
         };
         // desc order: (null,3), (null,2), (2,4), (1,1); after (null,3) come the rest.
-        let out = apply_keyset(rows, &q, &sort, "id");
+        let out = apply_keyset(rows, &q, &sort, "id").unwrap();
         let ids: Vec<i64> = out.iter().map(|r| r["id"].as_i64().unwrap()).collect();
         assert_eq!(ids, vec![2, 4, 1]);
     }

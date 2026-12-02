@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use sp_api_rust::error::{HttpErrorCode, SpApiError};
 use sp_api_rust::helpers::{apply_request_filters, paginate_query};
 use sp_api_rust::query::catalog::{DbDialect, FilterOperator};
-use sp_api_rust::query::cursor::{CursorOptions, CursorPaginator, CursorToken};
+use sp_api_rust::query::cursor::{
+    CursorDirection, CursorOptions, CursorPaginator, CursorQuery, CursorToken,
+};
 use sp_api_rust::query::memory_eval::{
     apply_keyset, apply_last_boundary, row_matches, sort_rows, validate_filter,
 };
@@ -545,7 +547,8 @@ fn walk_pages(base: &[(&str, &str)], per_page: &str) -> Vec<Vec<i64>> {
             &plan.cursor_query,
             &plan.list_query.sort,
             &schema.primary_key,
-        );
+        )
+        .unwrap();
         assert!(fetched.len() <= plan.cursor_query.per_page as usize + 1);
         let page =
             CursorPaginator::paginate_rows(fetched, Some(&[]), &plan.cursor_query, &schema, None)
@@ -614,7 +617,7 @@ fn keyset_prev_reads_backwards_from_the_cursor() {
         &CursorOptions::default(),
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id");
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
     // Reading backwards: the rows before id 5 in reverse, per_page + 1 of them.
     assert_eq!(ids(&fetched), vec![4, 3, 2]);
     let page =
@@ -637,7 +640,7 @@ fn keyset_prev_without_cursor_reads_forward() {
         &CursorOptions::default(),
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id");
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
     assert_eq!(ids(&fetched), vec![1, 2, 3]);
 }
 
@@ -662,7 +665,7 @@ fn keyset_pk_cursor_with_null_value_falls_back_to_the_token_id() {
         &CursorOptions::default(),
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id");
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
     assert_eq!(ids(&fetched), vec![4, 5, 6]);
 }
 
@@ -694,7 +697,7 @@ fn keyset_uses_the_explicit_cursor_column_with_pk_tie_break() {
         &opts,
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id");
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
     assert_eq!(ids(&fetched), vec![3, 4, 5, 6]);
 }
 
@@ -725,7 +728,7 @@ fn last_boundary_mirrors_compile_last_boundary() {
     assert_eq!(ids(&boundary), vec![6, 5, 4]);
 
     let page = CursorPaginator::paginate_rows(
-        apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id"),
+        apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap(),
         Some(&boundary),
         &plan.cursor_query,
         &schema,
@@ -788,5 +791,264 @@ fn total_is_the_count_flag_only_when_boolean_like_otherwise_a_column_filter() {
         let p = plan(&[("total", flag)]);
         assert_eq!(p.cursor_query.include_total, expected, "total={flag}");
         assert_eq!(p.list_query.filter, None, "total={flag}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: forged tokens and nullable non-pk cursor columns
+// ---------------------------------------------------------------------------
+
+/// Seed plus a second NULL `total` row, so NULL ties are broken by the pk.
+fn seed_two_nulls() -> Vec<Value> {
+    let mut rows = seed();
+    rows.push(json!({"id": 7, "name": "Stark", "status": "open", "total": null, "notes": null, "active": true, "created_at": null}));
+    rows
+}
+
+fn token(col: &str, val: Value, id: Value) -> String {
+    CursorToken {
+        col: col.to_owned(),
+        val,
+        id,
+    }
+    .encode()
+    .unwrap()
+}
+
+/// Plan for `params` and run the in-memory keyset + page over `rows`.
+fn page_ids(rows: Vec<Value>, params: &[(&str, &str)]) -> Vec<i64> {
+    let schema = customers_schema();
+    let plan = paginate_query(
+        params,
+        &schema,
+        None,
+        DbDialect::Sqlite,
+        3,
+        false,
+        None,
+        &CursorOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{params:?} should plan: {e}"));
+    let fetched = apply_keyset(rows, &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
+    let page =
+        CursorPaginator::paginate_rows(fetched, Some(&[]), &plan.cursor_query, &schema, None)
+            .unwrap();
+    ids(&page.rows)
+}
+
+#[test]
+fn forged_non_scalar_cursor_tokens_return_the_same_422_as_compile_keyset() {
+    let schema = customers_schema();
+    let sort_total = SortSpec {
+        column: "total".to_owned(),
+        order: SortOrder::Asc,
+    };
+    let sort_id = SortSpec {
+        column: "id".to_owned(),
+        order: SortOrder::Asc,
+    };
+    let cases = [
+        // non-pk cursor column: both val and id are bound
+        ("total", json!({"a": 1}), json!(1), &sort_total),
+        ("total", json!([1, 2]), json!(1), &sort_total),
+        ("total", json!(100), json!({"id": 1}), &sort_total),
+        ("total", json!(100), json!([1]), &sort_total),
+        // pk cursor column: the val (or the id when val is null) is bound
+        ("id", json!({"a": 1}), json!(1), &sort_id),
+        ("id", Value::Null, json!([3]), &sort_id),
+    ];
+    for (col, val, id, sort) in cases {
+        for direction in [CursorDirection::Next, CursorDirection::Prev] {
+            let q = CursorQuery {
+                cursor: Some(CursorToken {
+                    col: col.to_owned(),
+                    val: val.clone(),
+                    id: id.clone(),
+                }),
+                direction,
+                cursor_column: col.to_owned(),
+                per_page: 2,
+                include_total: false,
+            };
+            let sql_err =
+                CursorPaginator::compile_keyset(&q, sort, &schema, DbDialect::Sqlite).unwrap_err();
+            let mem_err = apply_keyset(seed(), &q, sort, "id").unwrap_err();
+            assert_eq!(mem_err.status_code(), 422, "{col} {val} {id}");
+            assert_eq!(mem_err.error_code(), sql_err.error_code());
+            assert_eq!(mem_err.to_string(), sql_err.to_string());
+            assert_422(&mem_err, "cursor value must be a scalar");
+        }
+    }
+
+    // A token for another column is rejected as compile_keyset does.
+    let q = CursorQuery {
+        cursor: Some(CursorToken {
+            col: "name".to_owned(),
+            val: json!("x"),
+            id: json!(1),
+        }),
+        direction: CursorDirection::Next,
+        cursor_column: "total".to_owned(),
+        per_page: 2,
+        include_total: false,
+    };
+    let sql_err =
+        CursorPaginator::compile_keyset(&q, &sort_total, &schema, DbDialect::Sqlite).unwrap_err();
+    let mem_err = apply_keyset(seed(), &q, &sort_total, "id").unwrap_err();
+    assert_eq!(mem_err.to_string(), sql_err.to_string());
+    assert_eq!(mem_err.status_code(), 422);
+}
+
+#[test]
+fn null_valued_cursor_token_ascending_continues_with_the_null_pk_tie_break() {
+    // total asc: 50(2) 100(3) 250(1) 499.5(5) 500(4) NULL(6) NULL(7)
+    let after_6 = token("total", Value::Null, json!(6));
+    assert_eq!(
+        page_ids(
+            seed_two_nulls(),
+            &[("sortby", "total"), ("per_page", "2"), ("cursor", &after_6)]
+        ),
+        vec![7]
+    );
+    let after_7 = token("total", Value::Null, json!(7));
+    assert_eq!(
+        page_ids(
+            seed_two_nulls(),
+            &[("sortby", "total"), ("per_page", "2"), ("cursor", &after_7)]
+        ),
+        Vec::<i64>::new()
+    );
+    // A non-null token still reaches the NULL rows ascending.
+    let after_4 = token("total", json!(500), json!(4));
+    assert_eq!(
+        page_ids(
+            seed_two_nulls(),
+            &[("sortby", "total"), ("per_page", "5"), ("cursor", &after_4)]
+        ),
+        vec![6, 7]
+    );
+}
+
+#[test]
+fn prev_on_a_nullable_non_pk_cursor_column() {
+    // asc order: 2 3 1 5 4 6 7 — the two rows before (NULL, 7) are 4 and 6.
+    let at_7 = token("total", Value::Null, json!(7));
+    assert_eq!(
+        page_ids(
+            seed_two_nulls(),
+            &[
+                ("sortby", "total"),
+                ("per_page", "2"),
+                ("cursor", &at_7),
+                ("direction", "prev")
+            ]
+        ),
+        vec![4, 6]
+    );
+    // Before (NULL, 6): 5 and 4.
+    let at_6 = token("total", Value::Null, json!(6));
+    assert_eq!(
+        page_ids(
+            seed_two_nulls(),
+            &[
+                ("sortby", "total"),
+                ("per_page", "2"),
+                ("cursor", &at_6),
+                ("direction", "prev")
+            ]
+        ),
+        vec![5, 4]
+    );
+    // desc order: 7 6 4 5 1 3 2 — before (500, 4) come the NULL rows 7, 6.
+    let at_4 = token("total", json!(500), json!(4));
+    assert_eq!(
+        page_ids(
+            seed_two_nulls(),
+            &[
+                ("sortby", "total"),
+                ("order", "desc"),
+                ("per_page", "3"),
+                ("cursor", &at_4),
+                ("direction", "prev")
+            ]
+        ),
+        vec![7, 6]
+    );
+    // Before (NULL, 6) descending: only 7.
+    assert_eq!(
+        page_ids(
+            seed_two_nulls(),
+            &[
+                ("sortby", "total"),
+                ("order", "desc"),
+                ("per_page", "3"),
+                ("cursor", &at_6),
+                ("direction", "prev")
+            ]
+        ),
+        vec![7]
+    );
+}
+
+#[test]
+fn last_boundary_on_a_nullable_non_pk_cursor_column_opens_the_last_page() {
+    let schema = customers_schema();
+    for (order, expected_boundary, expected_last_page) in [
+        // asc 2 3 1 5 4 6 7, per_page 4 -> last page 4 6 7, boundary read from the end.
+        ("asc", vec![7, 6, 4, 5], vec![4, 6, 7]),
+        // desc 7 6 4 5 1 3 2 -> last page 1 3 2.
+        ("desc", vec![2, 3, 1, 5], vec![1, 3, 2]),
+    ] {
+        let plan = paginate_query(
+            &[("sortby", "total"), ("order", order), ("per_page", "4")],
+            &schema,
+            None,
+            DbDialect::Sqlite,
+            3,
+            false,
+            None,
+            &CursorOptions::default(),
+        )
+        .unwrap();
+        let rows = seed_two_nulls();
+        let boundary = apply_last_boundary(
+            &rows,
+            &plan.cursor_query,
+            &plan.list_query.sort,
+            &schema,
+            Some(7),
+        )
+        .unwrap()
+        .expect("total 7 > per_page 4 needs a boundary read");
+        assert_eq!(ids(&boundary), expected_boundary, "order {order}");
+
+        let first = CursorPaginator::paginate_rows(
+            apply_keyset(
+                rows.clone(),
+                &plan.cursor_query,
+                &plan.list_query.sort,
+                "id",
+            )
+            .unwrap(),
+            Some(&boundary),
+            &plan.cursor_query,
+            &schema,
+            Some(7),
+        )
+        .unwrap();
+        let last_cursor = first.meta.last_cursor.expect("last_cursor is set");
+        assert_eq!(
+            page_ids(
+                rows,
+                &[
+                    ("sortby", "total"),
+                    ("order", order),
+                    ("per_page", "4"),
+                    ("cursor", &last_cursor),
+                ]
+            ),
+            expected_last_page,
+            "cursor=<last_cursor> opens the last page ({order})"
+        );
     }
 }
