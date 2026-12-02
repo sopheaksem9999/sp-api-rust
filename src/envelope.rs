@@ -1,0 +1,141 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use laravel::http::{IntoResponse, Json, Response};
+use laravel::time::Timestamp;
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+/// Recursively strip `deleted_at` and any field in `hidden` from JSON objects and arrays.
+pub fn strip_fields(value: Value, hidden: &[&str]) -> Value {
+    match value {
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(|v| strip_fields(v, hidden)).collect())
+        }
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k == "deleted_at" || hidden.contains(&k.as_str()) {
+                    continue;
+                }
+                out.insert(k, strip_fields(v, hidden));
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+/// Dynamic metadata provider callback for enriching `ApiResponse.meta`.
+pub type MetaProvider = Arc<dyn Fn() -> BTreeMap<String, Value> + Send + Sync>;
+
+/// Registry for static and dynamic extra metadata fields merged into `ApiResponse.meta`.
+#[derive(Default, Clone)]
+pub struct MetaRegistry {
+    static_meta: BTreeMap<String, Value>,
+    providers: Vec<MetaProvider>,
+}
+
+impl MetaRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_meta(&mut self, key: impl Into<String>, value: impl Into<Value>) -> &mut Self {
+        self.static_meta.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn add_meta_provider<F>(&mut self, provider: F) -> &mut Self
+    where
+        F: Fn() -> BTreeMap<String, Value> + Send + Sync + 'static,
+    {
+        self.providers.push(Arc::new(provider));
+        self
+    }
+
+    pub fn resolve(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        for (k, v) in &self.static_meta {
+            out.insert(k.clone(), v.clone());
+        }
+        for provider in &self.providers {
+            for (k, v) in provider() {
+                out.insert(k, v);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiResponse<T: Serialize> {
+    pub success: bool,
+    pub error_code: u16,
+    pub message: String,
+    pub data: T,
+    pub meta: Value,
+    #[serde(skip)]
+    status: u16,
+}
+
+impl<T: Serialize> ApiResponse<T> {
+    pub fn ok(data: T, request_id: impl Into<String>) -> Self {
+        Self {
+            success: true,
+            error_code: 0,
+            message: "Success".to_owned(),
+            data,
+            meta: serde_json::json!({
+                "request_id": request_id.into(),
+                "timestamp": Timestamp::now().to_string(),
+            }),
+            status: 200,
+        }
+    }
+
+    pub fn created(data: T, request_id: impl Into<String>) -> Self {
+        Self::ok(data, request_id).with_status(201)
+    }
+
+    pub const fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    pub fn with_meta(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        if let Some(map) = self.meta.as_object_mut() {
+            map.insert(key.into(), value.into());
+        }
+        self
+    }
+
+    pub fn with_meta_registry(mut self, registry: &MetaRegistry) -> Self {
+        if let Some(map) = self.meta.as_object_mut() {
+            for (k, v) in registry.resolve() {
+                map.insert(k, v);
+            }
+        }
+        self
+    }
+
+    pub fn with_debug(self, debug: impl Into<Value>) -> Self {
+        self.with_meta("debug", debug)
+    }
+
+    pub const fn status_code(&self) -> u16 {
+        self.status
+    }
+}
+
+impl<T: Serialize> IntoResponse for ApiResponse<T> {
+    fn into_response(self) -> Response {
+        let status = self.status;
+        Json(self).with_status(status)
+    }
+}
