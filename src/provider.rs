@@ -5,10 +5,12 @@ use laravel::foundation::ServiceProvider;
 
 use crate::config::SpRecordConfig;
 use crate::envelope::MetaRegistry;
+use crate::schema::{SpModelSchema, TableRegistry, TableSchema};
 
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct SpApiRegistry {
     tables: Vec<String>,
+    table_registry: TableRegistry,
 }
 
 impl SpApiRegistry {
@@ -19,6 +21,26 @@ impl SpApiRegistry {
 
     pub fn table_names(&self) -> &[String] {
         &self.tables
+    }
+
+    pub fn register_table(&mut self, schema: TableSchema) -> &mut Self {
+        if !self.tables.iter().any(|name| name == &schema.name) {
+            self.tables.push(schema.name.clone());
+        }
+        self.table_registry.register_table(schema);
+        self
+    }
+
+    pub fn register_model<M: SpModelSchema>(
+        &mut self,
+        configure: impl FnOnce(TableSchema) -> TableSchema,
+    ) -> &mut Self {
+        let schema = configure(M::base_schema());
+        self.register_table(schema)
+    }
+
+    pub fn table_registry(&self) -> &TableRegistry {
+        &self.table_registry
     }
 }
 
@@ -55,6 +77,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.instance(self.registry.clone());
+        app.instance(self.registry.table_registry().clone());
         app.instance(self.meta_registry.clone());
     }
 
