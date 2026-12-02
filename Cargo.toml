@@ -22,6 +22,9 @@ openapi = []
 mcp = []
 ai = ["mcp"]
 exporters = ["openapi"]
+# Contract/test harness (`sp_api_rust::testing`); enabled for the crate's own tests and
+# examples by the self dev-dependency below. Not for production builds.
+testing = []
 full = [
     "sqlite",
     "postgres",
@@ -45,3 +48,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+sp-api-rust = { path = ".", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

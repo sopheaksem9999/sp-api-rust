@@ -2209,3 +2209,133 @@ mod http_list {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 4: the contract harness (`examples/contract_server.rs`) app builder
+// ---------------------------------------------------------------------------
+
+mod contract_harness {
+    use laravel::testing::prelude::*;
+    use serde_json::{Value, json};
+    use sp_api_rust::testing::{CONTRACT_SEED, contract_app, seed_contract_data};
+
+    const BEARER: &str = "Bearer test";
+
+    fn names(body: &Value) -> Vec<String> {
+        body["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("data must be an array: {body}"))
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn seed_satisfies_the_core_contract_suite_preconditions() {
+        // contract/seed/README.md: > 2 rows (so paging with perPage=2 spans pages), < 1000,
+        // an `Acme, Inc.` row, totals both inside and outside [100, 500).
+        assert!(CONTRACT_SEED.len() >= 6);
+        assert!(CONTRACT_SEED.iter().any(|(n, _)| *n == "Acme, Inc."));
+        assert!(CONTRACT_SEED.iter().any(|(_, t)| (100..500).contains(t)));
+        assert!(CONTRACT_SEED.iter().any(|(_, t)| !(100..500).contains(t)));
+    }
+
+    #[laravel::test]
+    async fn lists_the_seed_at_the_root_prefix() {
+        let app = contract_app();
+        seed_contract_data(&app).await;
+
+        let res = app
+            .get("/customers?per_page=1000")
+            .header("Authorization", BEARER)
+            .await;
+        res.assert_ok();
+        let body = res.json();
+        assert_eq!(body["success"], true, "{body}");
+        let mut got = names(&body);
+        got.sort();
+        let mut want: Vec<String> = CONTRACT_SEED.iter().map(|(n, _)| (*n).to_owned()).collect();
+        want.sort();
+        assert_eq!(got, want);
+        // Totals are JSON numbers (the JS suite compares them with toBeGreaterThanOrEqual).
+        for row in body["data"].as_array().unwrap() {
+            assert!(row["total"].is_number(), "{row}");
+        }
+
+        // The JS suite's filters, through the same router.
+        let filtered = app
+            .get("/customers?per_page=1000&and=(total.gte.100,total.lt.500)")
+            .header("Authorization", BEARER)
+            .await;
+        filtered.assert_ok();
+        let in_range = CONTRACT_SEED
+            .iter()
+            .filter(|(_, t)| (100..500).contains(t))
+            .count();
+        assert_eq!(names(&filtered.json()).len(), in_range);
+
+        let acme = app
+            .get("/customers?per_page=5&name=eq.%22Acme%2C%20Inc.%22")
+            .header("Authorization", BEARER)
+            .await;
+        acme.assert_ok();
+        assert_eq!(names(&acme.json()), vec!["Acme, Inc."]);
+
+        // Paging with per_page=2 from cursor=0 spans more than one page.
+        let first = app
+            .get("/customers?per_page=2&cursor=0")
+            .header("Authorization", BEARER)
+            .await;
+        first.assert_ok();
+        let first = first.json();
+        assert_eq!(names(&first).len(), 2);
+        assert!(first["meta"]["next_cursor"].is_string(), "{first}");
+    }
+
+    #[laravel::test]
+    async fn creates_then_gets_a_row() {
+        let app = contract_app();
+        seed_contract_data(&app).await;
+
+        let created = app
+            .post("/customers")
+            .header("Authorization", BEARER)
+            .json(json!({ "name": "Contract Co" }))
+            .await;
+        created.assert_status(201);
+        let id = created.json()["data"]["id"].clone();
+        assert!(id.is_number(), "{}", created.json());
+
+        let got = app
+            .get(format!("/customers/{id}"))
+            .header("Authorization", BEARER)
+            .await;
+        got.assert_ok();
+        let got = got.json();
+        assert_eq!(got["data"]["id"], id);
+        assert_eq!(got["data"]["name"], "Contract Co");
+    }
+
+    #[laravel::test]
+    async fn any_bearer_token_is_a_signed_in_principal() {
+        let app = contract_app();
+        seed_contract_data(&app).await;
+
+        // RPC is auth-first: without a principal it answers 401 before the function lookup.
+        app.post("/rpc/nope")
+            .json(json!({}))
+            .await
+            .assert_status(401);
+        app.post("/rpc/nope")
+            .header("Authorization", "Bearer ")
+            .json(json!({}))
+            .await
+            .assert_status(401);
+        // With any bearer token the caller is signed in, so the unknown function is a 404.
+        app.post("/rpc/nope")
+            .header("Authorization", BEARER)
+            .json(json!({}))
+            .await
+            .assert_status(404);
+    }
+}

@@ -11,6 +11,8 @@ pub mod modules;
 pub mod provider;
 pub mod query;
 pub mod schema;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod triggers;
 
 pub use config::{
