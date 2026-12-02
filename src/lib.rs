@@ -7,6 +7,7 @@ pub mod envelope;
 pub mod error;
 pub mod helpers;
 pub mod http;
+pub mod modules;
 pub mod provider;
 pub mod query;
 pub mod schema;

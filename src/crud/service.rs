@@ -178,6 +178,37 @@ pub struct UpsertResult {
     pub updated_count: usize,
 }
 
+/// One write executed by [`RecordService::batch`] inside the shared transaction.
+#[derive(Debug, Clone)]
+pub enum BatchOp {
+    /// Insert `payload` (nested children allowed), like [`RecordService::create`].
+    Create(Value),
+    /// Partially update the record `id` with `payload`, like [`RecordService::patch`].
+    /// A body `expected_version` is honoured; no `If-Match` applies to a batch item.
+    Patch { id: Value, payload: Value },
+    /// Delete (soft when the table soft-deletes) the record `id`, like [`RecordService::delete`].
+    Delete { id: Value },
+    /// Insert or update `payload` matched on `conflict_keys` (primary key when empty).
+    Upsert {
+        payload: Value,
+        conflict_keys: Vec<String>,
+    },
+}
+
+/// Result of one [`BatchOp`], in the order the operations were given.
+#[derive(Debug, Clone)]
+pub enum BatchOutcome {
+    Created(Value),
+    Updated(Value),
+    Deleted(Value),
+    Upserted {
+        record: Value,
+        created: bool,
+    },
+    /// A `Patch` or `Delete` target did not exist and the missing-record policy skipped it.
+    Skipped,
+}
+
 /// Transactional persistence abstraction for [`RecordService`].
 pub trait RecordStore: Send + Sync {
     type Tx: Send;
@@ -782,72 +813,207 @@ impl<S: RecordStore> RecordService<S> {
         let expected_version = resolve_expected_version(&schema, None, if_match)?;
 
         let mut tx = self.store.begin_tx().await?;
-        let res: Result<(Value, RecordEvent), SpApiError> = async {
-            let current = self
-                .store
-                .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), false)
-                .await?
-                .ok_or_else(|| not_found_error(&schema.name, id))?;
+        let mut pending_events = Vec::new();
+        let res = self
+            .delete_in_tx(
+                &mut tx,
+                &schema,
+                id,
+                opts,
+                expected_version.as_ref(),
+                &mut pending_events,
+            )
+            .await
+            .and_then(|found| found.ok_or_else(|| not_found_error(&schema.name, id)));
+        self.finish_tx(tx, res, pending_events).await
+    }
 
-            if let Some(ref expected) = expected_version {
-                ensure_version_matches(&current, &schema, expected)?;
+    /// Runs `ops` against `table` inside **one** transaction, reusing the single-write
+    /// pipeline per item (tenant injection, payload extraction, validation, optimistic
+    /// concurrency, nested children, triggers). Any failing item rolls back every item;
+    /// events are emitted only after the commit.
+    ///
+    /// `on_missing(index, id)` decides what happens when a `Patch`/`Delete` target does
+    /// not exist: `None` skips the item ([`BatchOutcome::Skipped`]), `Some(err)` aborts
+    /// the batch with `err`.
+    pub async fn batch<F>(
+        &self,
+        table: &str,
+        ops: Vec<BatchOp>,
+        opts: &WriteOptions,
+        on_missing: F,
+    ) -> Result<Vec<BatchOutcome>, SpApiError>
+    where
+        F: Fn(usize, &Value) -> Option<SpApiError> + Send + Sync,
+    {
+        let schema = self.registry.get(table)?.clone();
+        self.ensure_tenant_if_required(&schema, opts)?;
+        self.check_table_write_auth(&schema, opts)?;
+
+        let mut tx = self.store.begin_tx().await?;
+        let mut pending_events = Vec::new();
+        let mut outcomes = Vec::with_capacity(ops.len());
+        let res: Result<(), SpApiError> = async {
+            for (index, op) in ops.into_iter().enumerate() {
+                let outcome = match op {
+                    BatchOp::Create(payload) => {
+                        NestedWriteAuthorizer::authorize(
+                            &schema,
+                            &payload,
+                            &self.registry,
+                            opts,
+                            self.authorizer.as_ref(),
+                        )?;
+                        let created = self
+                            .create_in_tx(&mut tx, &schema, payload, opts, &mut pending_events)
+                            .await?;
+                        BatchOutcome::Created(created)
+                    }
+                    BatchOp::Patch { id, payload } => {
+                        let updated = self
+                            .modify_in_tx(
+                                &mut tx,
+                                &schema,
+                                &id,
+                                payload,
+                                WriteAction::Patch,
+                                opts,
+                                None,
+                                &mut pending_events,
+                            )
+                            .await?;
+                        match updated {
+                            Some(record) => BatchOutcome::Updated(record),
+                            None => match on_missing(index, &id) {
+                                Some(err) => return Err(err),
+                                None => BatchOutcome::Skipped,
+                            },
+                        }
+                    }
+                    BatchOp::Delete { id } => {
+                        let deleted = self
+                            .delete_in_tx(&mut tx, &schema, &id, opts, None, &mut pending_events)
+                            .await?;
+                        match deleted {
+                            Some(record) => BatchOutcome::Deleted(record),
+                            None => match on_missing(index, &id) {
+                                Some(err) => return Err(err),
+                                None => BatchOutcome::Skipped,
+                            },
+                        }
+                    }
+                    BatchOp::Upsert {
+                        payload,
+                        conflict_keys,
+                    } => {
+                        validate_conflict_keys(&schema, &conflict_keys)?;
+                        let (record, created) = self
+                            .upsert_item_in_tx(
+                                &mut tx,
+                                &schema,
+                                payload,
+                                &conflict_keys,
+                                opts,
+                                &mut pending_events,
+                            )
+                            .await?;
+                        BatchOutcome::Upserted { record, created }
+                    }
+                };
+                outcomes.push(outcome);
             }
-
-            let force = !schema.soft_deletes;
-            for trigger in self.triggers.for_table(&schema.name) {
-                trigger.before_delete(&schema.name, id, force).await?;
-            }
-
-            let deleted = self
-                .store
-                .soft_delete(
-                    &mut tx,
-                    &schema,
-                    id,
-                    opts.actor_id.as_deref(),
-                    opts.tenant_id.as_deref(),
-                )
-                .await?
-                .ok_or_else(|| not_found_error(&schema.name, id))?;
-
-            for trigger in self.triggers.for_table(&schema.name) {
-                trigger.after_delete(&schema.name, &deleted, force).await?;
-            }
-
-            let pk = deleted
-                .get(&schema.primary_key)
-                .cloned()
-                .unwrap_or_else(|| id.clone());
-            let event = if force {
-                RecordEvent::RecordForceDeleted {
-                    table: schema.name.clone(),
-                    id: pk,
-                    record: deleted.clone(),
-                    tenant_id: opts.tenant_id.clone(),
-                }
-            } else {
-                RecordEvent::RecordDeleted {
-                    table: schema.name.clone(),
-                    id: pk,
-                    record: deleted.clone(),
-                    tenant_id: opts.tenant_id.clone(),
-                }
-            };
-            Ok((deleted, event))
+            Ok(())
         }
         .await;
 
+        self.finish_tx(tx, res, pending_events).await?;
+        Ok(outcomes)
+    }
+
+    /// Commits `tx` and emits `events` when `res` is `Ok`; otherwise rolls back and
+    /// discards the events.
+    async fn finish_tx<T>(
+        &self,
+        tx: S::Tx,
+        res: Result<T, SpApiError>,
+        events: Vec<RecordEvent>,
+    ) -> Result<T, SpApiError> {
         match res {
-            Ok((record, event)) => {
+            Ok(value) => {
                 self.store.commit(tx).await?;
-                self.emit_events(vec![event]);
-                Ok(record)
+                self.emit_events(events);
+                Ok(value)
             }
             Err(err) => {
                 let _ = self.store.rollback(tx).await;
                 Err(err)
             }
         }
+    }
+
+    /// Deletes `id` inside `tx`. Returns `Ok(None)` when no live record matches.
+    async fn delete_in_tx(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        id: &Value,
+        opts: &WriteOptions,
+        expected_version: Option<&Value>,
+        pending_events: &mut Vec<RecordEvent>,
+    ) -> Result<Option<Value>, SpApiError> {
+        let Some(current) = self
+            .store
+            .find_by_id(tx, schema, id, opts.tenant_id.as_deref(), false)
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        if let Some(expected) = expected_version {
+            ensure_version_matches(&current, schema, expected)?;
+        }
+
+        let force = !schema.soft_deletes;
+        for trigger in self.triggers.for_table(&schema.name) {
+            trigger.before_delete(&schema.name, id, force).await?;
+        }
+
+        let deleted = self
+            .store
+            .soft_delete(
+                tx,
+                schema,
+                id,
+                opts.actor_id.as_deref(),
+                opts.tenant_id.as_deref(),
+            )
+            .await?
+            .ok_or_else(|| not_found_error(&schema.name, id))?;
+
+        for trigger in self.triggers.for_table(&schema.name) {
+            trigger.after_delete(&schema.name, &deleted, force).await?;
+        }
+
+        let pk = deleted
+            .get(&schema.primary_key)
+            .cloned()
+            .unwrap_or_else(|| id.clone());
+        pending_events.push(if force {
+            RecordEvent::RecordForceDeleted {
+                table: schema.name.clone(),
+                id: pk,
+                record: deleted.clone(),
+                tenant_id: opts.tenant_id.clone(),
+            }
+        } else {
+            RecordEvent::RecordDeleted {
+                table: schema.name.clone(),
+                id: pk,
+                record: deleted.clone(),
+                tenant_id: opts.tenant_id.clone(),
+            }
+        });
+        Ok(Some(deleted))
     }
 
     pub async fn restore(
@@ -999,22 +1165,7 @@ impl<S: RecordStore> RecordService<S> {
         self.ensure_tenant_if_required(&schema, opts)?;
         self.check_table_write_auth(&schema, opts)?;
 
-        for key in conflict_keys {
-            let usable = schema
-                .columns
-                .get(key)
-                .is_some_and(|c| !c.hidden && !schema.hidden.contains(key));
-            if !usable {
-                return Err(SpApiError::new(
-                    422,
-                    HttpErrorCode::InvalidRequest,
-                    format!(
-                        "Invalid upsert conflict key [{key}] for table [{}].",
-                        schema.name
-                    ),
-                ));
-            }
-        }
+        validate_conflict_keys(&schema, conflict_keys)?;
 
         let items = match payload {
             Value::Array(arr) => arr,
@@ -1036,79 +1187,13 @@ impl<S: RecordStore> RecordService<S> {
 
         let res: Result<(), SpApiError> = async {
             for item in items {
-                let mut data =
-                    RecordPayloadExtractor::extract(item, &schema, WriteAction::Upsert, opts)?;
-                self.validator
-                    .validate(&data, &schema, WriteAction::Upsert)?;
-
-                let existing = self
-                    .store
-                    .find_by_keys(
-                        &mut tx,
-                        &schema,
-                        &data,
-                        conflict_keys,
-                        opts.tenant_id.as_deref(),
-                    )
+                let (record, created) = self
+                    .upsert_item_in_tx(&mut tx, &schema, item, conflict_keys, opts, &mut events)
                     .await?;
-
-                let (record, created) = if let Some(existing_row) = existing {
-                    let existing_id = existing_row
-                        .get(&schema.primary_key)
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    data.remove("created_by");
-                    for trigger in self.triggers.for_table(&schema.name) {
-                        trigger
-                            .before_update(&schema.name, &existing_id, &mut data)
-                            .await?;
-                    }
-                    let updated = self
-                        .store
-                        .update(
-                            &mut tx,
-                            &schema,
-                            &existing_id,
-                            data,
-                            opts.tenant_id.as_deref(),
-                        )
-                        .await?
-                        .ok_or_else(|| not_found_error(&schema.name, &existing_id))?;
-                    for trigger in self.triggers.for_table(&schema.name) {
-                        trigger.after_update(&schema.name, &updated).await?;
-                    }
-                    (updated, false)
-                } else {
-                    for trigger in self.triggers.for_table(&schema.name) {
-                        trigger.before_create(&schema.name, &mut data).await?;
-                    }
-                    let inserted = self.store.insert(&mut tx, &schema, data).await?;
-                    for trigger in self.triggers.for_table(&schema.name) {
-                        trigger.after_create(&schema.name, &inserted).await?;
-                    }
-                    (inserted, true)
-                };
-
-                let pk = record
-                    .get(&schema.primary_key)
-                    .cloned()
-                    .unwrap_or(Value::Null);
                 if created {
                     created_count += 1;
-                    events.push(RecordEvent::RecordCreated {
-                        table: schema.name.clone(),
-                        id: pk,
-                        record: record.clone(),
-                        tenant_id: opts.tenant_id.clone(),
-                    });
                 } else {
                     updated_count += 1;
-                    events.push(RecordEvent::RecordUpdated {
-                        table: schema.name.clone(),
-                        id: pk,
-                        record: record.clone(),
-                        tenant_id: opts.tenant_id.clone(),
-                    });
                 }
                 records.push(record);
             }
@@ -1116,21 +1201,84 @@ impl<S: RecordStore> RecordService<S> {
         }
         .await;
 
-        match res {
-            Ok(()) => {
-                self.store.commit(tx).await?;
-                self.emit_events(events);
-                Ok(UpsertResult {
-                    records,
-                    created_count,
-                    updated_count,
-                })
+        self.finish_tx(tx, res, events).await?;
+        Ok(UpsertResult {
+            records,
+            created_count,
+            updated_count,
+        })
+    }
+
+    /// Upserts one item inside `tx`, returning the stored row and whether it was created.
+    async fn upsert_item_in_tx(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        item: Value,
+        conflict_keys: &[String],
+        opts: &WriteOptions,
+        pending_events: &mut Vec<RecordEvent>,
+    ) -> Result<(Value, bool), SpApiError> {
+        let mut data = RecordPayloadExtractor::extract(item, schema, WriteAction::Upsert, opts)?;
+        self.validator
+            .validate(&data, schema, WriteAction::Upsert)?;
+
+        let existing = self
+            .store
+            .find_by_keys(tx, schema, &data, conflict_keys, opts.tenant_id.as_deref())
+            .await?;
+
+        let (record, created) = if let Some(existing_row) = existing {
+            let existing_id = existing_row
+                .get(&schema.primary_key)
+                .cloned()
+                .unwrap_or(Value::Null);
+            data.remove("created_by");
+            for trigger in self.triggers.for_table(&schema.name) {
+                trigger
+                    .before_update(&schema.name, &existing_id, &mut data)
+                    .await?;
             }
-            Err(err) => {
-                let _ = self.store.rollback(tx).await;
-                Err(err)
+            let updated = self
+                .store
+                .update(tx, schema, &existing_id, data, opts.tenant_id.as_deref())
+                .await?
+                .ok_or_else(|| not_found_error(&schema.name, &existing_id))?;
+            for trigger in self.triggers.for_table(&schema.name) {
+                trigger.after_update(&schema.name, &updated).await?;
             }
-        }
+            (updated, false)
+        } else {
+            for trigger in self.triggers.for_table(&schema.name) {
+                trigger.before_create(&schema.name, &mut data).await?;
+            }
+            let inserted = self.store.insert(tx, schema, data).await?;
+            for trigger in self.triggers.for_table(&schema.name) {
+                trigger.after_create(&schema.name, &inserted).await?;
+            }
+            (inserted, true)
+        };
+
+        let pk = record
+            .get(&schema.primary_key)
+            .cloned()
+            .unwrap_or(Value::Null);
+        pending_events.push(if created {
+            RecordEvent::RecordCreated {
+                table: schema.name.clone(),
+                id: pk,
+                record: record.clone(),
+                tenant_id: opts.tenant_id.clone(),
+            }
+        } else {
+            RecordEvent::RecordUpdated {
+                table: schema.name.clone(),
+                id: pk,
+                record: record.clone(),
+                tenant_id: opts.tenant_id.clone(),
+            }
+        });
+        Ok((record, created))
     }
 
     async fn modify(
@@ -1145,8 +1293,42 @@ impl<S: RecordStore> RecordService<S> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
         self.check_table_write_auth(&schema, opts)?;
+
+        let mut tx = self.store.begin_tx().await?;
+        let mut pending_events = Vec::new();
+        let res = self
+            .modify_in_tx(
+                &mut tx,
+                &schema,
+                id,
+                payload,
+                action,
+                opts,
+                if_match,
+                &mut pending_events,
+            )
+            .await
+            .and_then(|found| found.ok_or_else(|| not_found_error(&schema.name, id)));
+        self.finish_tx(tx, res, pending_events).await
+    }
+
+    /// Updates `id` inside `tx` (nested authorization, optimistic concurrency, payload
+    /// extraction and validation, triggers, nested children). Returns `Ok(None)` when no
+    /// live record matches `id`.
+    #[allow(clippy::too_many_arguments)]
+    async fn modify_in_tx(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        id: &Value,
+        payload: Value,
+        action: WriteAction,
+        opts: &WriteOptions,
+        if_match: Option<&str>,
+        pending_events: &mut Vec<RecordEvent>,
+    ) -> Result<Option<Value>, SpApiError> {
         NestedWriteAuthorizer::authorize(
-            &schema,
+            schema,
             &payload,
             &self.registry,
             opts,
@@ -1154,81 +1336,66 @@ impl<S: RecordStore> RecordService<S> {
         )?;
 
         let expected_version = resolve_expected_version(
-            &schema,
+            schema,
             RecordPayloadExtractor::extract_expected_version(&payload).as_ref(),
             if_match,
         )?;
         let NestedWritePlan {
             parent_payload,
             children,
-        } = NestedWritePlan::extract(payload, &schema)?;
-        let mut data = RecordPayloadExtractor::extract(parent_payload, &schema, action, opts)?;
-        self.validator.validate(&data, &schema, action)?;
+        } = NestedWritePlan::extract(payload, schema)?;
+        let mut data = RecordPayloadExtractor::extract(parent_payload, schema, action, opts)?;
+        self.validator.validate(&data, schema, action)?;
 
-        let mut tx = self.store.begin_tx().await?;
-        let mut pending_events = Vec::new();
-        let res: Result<Value, SpApiError> = async {
-            let current = self
-                .store
-                .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), false)
-                .await?
-                .ok_or_else(|| not_found_error(&schema.name, id))?;
+        let Some(current) = self
+            .store
+            .find_by_id(tx, schema, id, opts.tenant_id.as_deref(), false)
+            .await?
+        else {
+            return Ok(None);
+        };
 
-            if let Some(ref expected) = expected_version {
-                ensure_version_matches(&current, &schema, expected)?;
-            }
-
-            for trigger in self.triggers.for_table(&schema.name) {
-                trigger.before_update(&schema.name, id, &mut data).await?;
-            }
-
-            let mut updated = self
-                .store
-                .update(&mut tx, &schema, id, data, opts.tenant_id.as_deref())
-                .await?
-                .ok_or_else(|| not_found_error(&schema.name, id))?;
-
-            let updated_snapshot = updated.clone();
-            self.apply_nested_children(
-                &mut tx,
-                &updated_snapshot,
-                &children,
-                opts,
-                &mut pending_events,
-                &mut updated,
-            )
-            .await?;
-
-            for trigger in self.triggers.for_table(&schema.name) {
-                trigger.after_update(&schema.name, &updated).await?;
-            }
-
-            let pk = updated
-                .get(&schema.primary_key)
-                .cloned()
-                .unwrap_or_else(|| id.clone());
-            pending_events.push(RecordEvent::RecordUpdated {
-                table: schema.name.clone(),
-                id: pk,
-                record: updated.clone(),
-                tenant_id: opts.tenant_id.clone(),
-            });
-
-            Ok(updated)
+        if let Some(ref expected) = expected_version {
+            ensure_version_matches(&current, schema, expected)?;
         }
-        .await;
 
-        match res {
-            Ok(record) => {
-                self.store.commit(tx).await?;
-                self.emit_events(pending_events);
-                Ok(record)
-            }
-            Err(err) => {
-                let _ = self.store.rollback(tx).await;
-                Err(err)
-            }
+        for trigger in self.triggers.for_table(&schema.name) {
+            trigger.before_update(&schema.name, id, &mut data).await?;
         }
+
+        let mut updated = self
+            .store
+            .update(tx, schema, id, data, opts.tenant_id.as_deref())
+            .await?
+            .ok_or_else(|| not_found_error(&schema.name, id))?;
+
+        let updated_snapshot = updated.clone();
+        self.apply_nested_children(
+            tx,
+            &updated_snapshot,
+            &children,
+            opts,
+            pending_events,
+            &mut updated,
+        )
+        .await?;
+
+        for trigger in self.triggers.for_table(&schema.name) {
+            trigger.after_update(&schema.name, &updated).await?;
+        }
+
+        let pk = updated
+            .get(&schema.primary_key)
+            .cloned()
+            .unwrap_or_else(|| id.clone());
+        pending_events.push(RecordEvent::RecordUpdated {
+            table: schema.name.clone(),
+            id: pk,
+            record: updated.clone(),
+            tenant_id: opts.tenant_id.clone(),
+        });
+
+        Ok(Some(updated))
     }
 
     fn create_in_tx<'a>(
@@ -1412,6 +1579,31 @@ impl<S: RecordStore> RecordService<S> {
             }
         }
     }
+}
+
+/// Upsert conflict keys must be declared, visible columns of `schema`.
+#[allow(clippy::result_large_err)]
+fn validate_conflict_keys(
+    schema: &TableSchema,
+    conflict_keys: &[String],
+) -> Result<(), SpApiError> {
+    for key in conflict_keys {
+        let usable = schema
+            .columns
+            .get(key)
+            .is_some_and(|c| !c.hidden && !schema.hidden.contains(key));
+        if !usable {
+            return Err(SpApiError::new(
+                422,
+                HttpErrorCode::InvalidRequest,
+                format!(
+                    "Invalid upsert conflict key [{key}] for table [{}].",
+                    schema.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn require_soft_deletes(schema: &TableSchema) -> Result<(), SpApiError> {

@@ -17,12 +17,12 @@ use crate::http::middleware::RequestId;
 use crate::http::router::is_reserved;
 use crate::schema::{IdType, TableRegistry, TableSchema};
 
-fn request_id_from_ext(ext: Option<Extension<RequestId>>) -> String {
+pub(crate) fn request_id_from_ext(ext: Option<Extension<RequestId>>) -> String {
     ext.map(|Extension(id)| id.as_str().to_owned())
         .unwrap_or_default()
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(name.to_ascii_lowercase().as_str())
         .or_else(|| headers.get(name))
@@ -38,11 +38,11 @@ pub struct AuthenticatedPrincipal {
     pub id: String,
 }
 
-fn actor_from_ext(ext: Option<Extension<AuthenticatedPrincipal>>) -> Option<String> {
+pub(crate) fn actor_from_ext(ext: Option<Extension<AuthenticatedPrincipal>>) -> Option<String> {
     ext.map(|Extension(p)| p.id)
 }
 
-fn write_options_from_headers(
+pub(crate) fn write_options_from_headers(
     headers: &HeaderMap,
     config: &SpRecordConfig,
     actor_id: Option<String>,
@@ -74,9 +74,9 @@ fn sanitize_record(record: Value, schema: &TableSchema, registry: &TableRegistry
 /// JSON body extractor result: a malformed body or a missing/incorrect `Content-Type`
 /// is rendered inside the envelope as `422` / `10004` (PHP treats an unreadable body as
 /// a validation failure) instead of axum's plain-text rejection.
-type JsonBody = Result<Json<Value>, JsonRejection>;
+pub(crate) type JsonBody = Result<Json<Value>, JsonRejection>;
 
-fn json_payload(body: JsonBody, request_id: &str) -> Result<Value, SpApiError> {
+pub(crate) fn json_payload(body: JsonBody, request_id: &str) -> Result<Value, SpApiError> {
     body.map(|Json(payload)| payload).map_err(|rejection| {
         let reason = match rejection {
             JsonRejection::MissingJsonContentType(_) => {
@@ -89,7 +89,7 @@ fn json_payload(body: JsonBody, request_id: &str) -> Result<Value, SpApiError> {
     })
 }
 
-fn guard_reserved(
+pub(crate) fn guard_reserved(
     table: &str,
     config: &SpRecordConfig,
     request_id: &str,

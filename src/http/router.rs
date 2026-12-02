@@ -131,6 +131,8 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
                 }
             },
         );
+        #[cfg(feature = "bulk")]
+        register_bulk_routes(route, &shared_cfg);
         let cfg = shared_cfg.clone();
         route.get(
             "/{table}/{id}",
@@ -199,6 +201,39 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
 
         route.fallback(fallback_not_found);
     });
+}
+
+/// Mounts `POST /{table}/bulk` and `/{table}/bulk/{create,update,delete,upsert}`.
+///
+/// The routes are always mounted; with `bulk_operations = false` they answer the
+/// package `404` envelope (rather than a `405` from the neighbouring `/{table}/{id}`
+/// routes), matching PHP where the routes are simply not registered.
+#[cfg(feature = "bulk")]
+fn register_bulk_routes(route: &mut Router, config: &SpRecordConfig) {
+    use crate::modules::bulk::{self, BulkAction};
+
+    for (path, action) in [
+        ("/{table}/bulk", BulkAction::Mixed),
+        ("/{table}/bulk/create", BulkAction::Create),
+        ("/{table}/bulk/update", BulkAction::Update),
+        ("/{table}/bulk/delete", BulkAction::Delete),
+        ("/{table}/bulk/upsert", BulkAction::Upsert),
+    ] {
+        let cfg = config.clone();
+        route.post(
+            path,
+            move |params, service, meta, headers, req_id, principal, query, payload| {
+                let cfg = cfg.clone();
+                async move {
+                    bulk::handle(
+                        action, params, service, meta, headers, req_id, principal, query, payload,
+                        &cfg,
+                    )
+                    .await
+                }
+            },
+        );
+    }
 }
 
 #[allow(clippy::result_large_err)]
