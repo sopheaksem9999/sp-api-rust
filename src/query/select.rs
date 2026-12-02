@@ -308,17 +308,23 @@ fn insert_with_path(
         return;
     };
 
-    let entry = relations
-        .entry((*first).to_owned())
-        .or_insert_with(|| SelectTree {
-            include_all: true,
-            columns: Vec::new(),
-            relations: BTreeMap::new(),
-        });
-
     if rest.is_empty() {
-        entry.merge(leaf_tree);
+        match relations.entry((*first).to_owned()) {
+            std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                occupied.get_mut().merge(leaf_tree);
+            }
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                vacant.insert(leaf_tree);
+            }
+        }
     } else {
+        let entry = relations
+            .entry((*first).to_owned())
+            .or_insert_with(|| SelectTree {
+                include_all: true,
+                columns: Vec::new(),
+                relations: BTreeMap::new(),
+            });
         insert_with_path(&mut entry.relations, rest, leaf_tree);
     }
 }

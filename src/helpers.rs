@@ -84,6 +84,17 @@ pub fn apply_request_filters(
     }
 
     let select = SelectParser::parse(select_param, with_param, max_depth)?;
+    if !schema.columns.is_empty() {
+        for col in &select.columns {
+            if !schema.columns.contains_key(col) {
+                return Err(SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidRequest,
+                    format!("Unknown column `{col}` on table `{}`", schema.name),
+                ));
+            }
+        }
+    }
     if let Some(reg) = registry {
         TenantScopedIncludes::validate(&select, schema, reg, tenant_enabled, tenant_id)?;
     }

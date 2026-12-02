@@ -467,3 +467,32 @@ fn apply_request_filters_extracts_reserved_keys_merges_where_and_handles_distinc
     assert_eq!(parsed_with.trashed, TrashedMode::With);
     assert!(parsed_with.where_clause.is_none());
 }
+
+#[test]
+fn with_relation_column_selection_preserves_include_all_false() {
+    let tree = SelectParser::parse(None, Some("customer(name)"), 10)
+        .expect("valid with=customer(name)");
+    let customer = tree.relations.get("customer").expect("customer relation");
+    assert!(!customer.include_all);
+    assert_eq!(customer.columns, vec!["name".to_owned()]);
+}
+
+#[test]
+fn apply_request_filters_rejects_unknown_root_select_column_with_422() {
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+    let params = [("select", "nonexistent_col")];
+
+    let err = apply_request_filters(
+        &params,
+        orders,
+        Some(&registry),
+        DbDialect::Postgres,
+        5,
+        false,
+        None,
+    )
+    .expect_err("unknown root select column should fail with 422");
+    assert_eq!(err.status_code(), 422);
+    assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+}
