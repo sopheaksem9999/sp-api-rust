@@ -6,6 +6,7 @@ pub mod envelope;
 pub mod error;
 pub mod http;
 pub mod provider;
+pub mod schema;
 
 pub use config::{
     SpAttachmentsConfig, SpAuditConfig, SpMcpConfig, SpPermissionsConfig, SpRecordConfig,
