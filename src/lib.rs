@@ -2,6 +2,7 @@
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod config;
+pub mod error;
 pub mod provider;
 
 pub use config::{
