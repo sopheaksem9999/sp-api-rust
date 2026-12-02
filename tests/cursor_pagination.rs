@@ -253,9 +253,11 @@ fn simulate_fetch(
     sort: &SortSpec,
     pk: &str,
 ) -> Vec<serde_json::Value> {
+    // PHP reads backwards only when a cursor is present and direction=prev.
+    let backwards = query.cursor.is_some() && query.direction == CursorDirection::Prev;
     let want_asc = matches!(
-        (sort.order, query.direction),
-        (SortOrder::Asc, CursorDirection::Next) | (SortOrder::Desc, CursorDirection::Prev)
+        (sort.order, backwards),
+        (SortOrder::Asc, false) | (SortOrder::Desc, true)
     );
 
     let mut filtered: Vec<serde_json::Value> = dataset
@@ -297,6 +299,43 @@ fn five_rows() -> Vec<serde_json::Value> {
     ]
 }
 
+/// Full list flow: list fetch, boundary plan + fetch (reversed order, same dataset), paginate.
+fn page_of(
+    dataset: &[serde_json::Value],
+    q: &sp_api_rust::query::cursor::CursorQuery,
+    sort: &SortSpec,
+    schema: &TableSchema,
+    total: u64,
+) -> sp_api_rust::query::cursor::CursorPage {
+    let boundary_rows = CursorPaginator::compile_last_boundary(q, sort, schema, Some(total))
+        .unwrap()
+        .map(|plan| {
+            let mut bq = q.clone();
+            bq.cursor = None;
+            bq.direction = CursorDirection::Next;
+            bq.per_page = plan.limit;
+            let rev = SortSpec {
+                column: sort.column.clone(),
+                order: if sort.order == SortOrder::Asc {
+                    SortOrder::Desc
+                } else {
+                    SortOrder::Asc
+                },
+            };
+            let mut rows = simulate_fetch(dataset, &bq, &rev, &schema.primary_key);
+            rows.truncate(plan.limit as usize);
+            rows
+        });
+    CursorPaginator::paginate_rows(
+        simulate_fetch(dataset, q, sort, &schema.primary_key),
+        boundary_rows.as_deref(),
+        q,
+        schema,
+        Some(total),
+    )
+    .unwrap()
+}
+
 #[test]
 fn cursor_meta_php_parity_keys_and_last_cursor_opens_last_page() {
     let schema = sample_schema();
@@ -321,9 +360,9 @@ fn cursor_meta_php_parity_keys_and_last_cursor_opens_last_page() {
     let mut boundary_rows = simulate_fetch(&dataset, &bq, &rev_sort, "id");
     boundary_rows.truncate(boundary_plan.limit as usize);
 
-    let page1 = CursorPaginator::paginate_rows_with_boundary(
+    let page1 = CursorPaginator::paginate_rows(
         simulate_fetch(&dataset, &q1, &sort, "id"),
-        &boundary_rows,
+        Some(&boundary_rows),
         &q1,
         &schema,
         Some(5),
@@ -345,13 +384,7 @@ fn cursor_meta_php_parity_keys_and_last_cursor_opens_last_page() {
         &opts,
     )
     .unwrap();
-    let pagel = CursorPaginator::paginate_rows(
-        simulate_fetch(&dataset, &ql, &sort, "id"),
-        &ql,
-        &schema,
-        Some(5),
-    )
-    .unwrap();
+    let pagel = page_of(&dataset, &ql, &sort, &schema, 5);
     let ids: Vec<i64> = pagel
         .rows
         .iter()
@@ -421,7 +454,7 @@ fn empty_page_has_null_cursors_and_empty_x_cursor() {
     let sort = default_sort();
     let opts = CursorOptions::default();
     let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
-    let page = CursorPaginator::paginate_rows(vec![], &q, &schema, Some(0)).unwrap();
+    let page = CursorPaginator::paginate_rows(vec![], None, &q, &schema, Some(0)).unwrap();
     assert_eq!(page.meta.cursor, None);
     assert_eq!(page.meta.next_cursor, None);
     assert_eq!(page.meta.prev_cursor, None);
@@ -447,7 +480,7 @@ fn prev_without_cursor_reads_forward_like_php() {
     let plan = CursorPaginator::compile_keyset(&q, &sort, &schema, DbDialect::Sqlite).unwrap();
     assert_eq!(plan.order_by, "created_at DESC, id DESC");
     let dataset = five_rows();
-    let page = CursorPaginator::paginate_rows(dataset[..3].to_vec(), &q, &schema, Some(5)).unwrap();
+    let page = page_of(&dataset, &q, &sort, &schema, 5);
     let ids: Vec<i64> = page
         .rows
         .iter()
@@ -479,13 +512,7 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
     assert_eq!(plan1.order_by, "created_at DESC, id DESC");
     assert_eq!(plan1.limit, 3);
 
-    let page1 = CursorPaginator::paginate_rows(
-        simulate_fetch(&dataset, &q1, &sort, "id"),
-        &q1,
-        &schema,
-        Some(5),
-    )
-    .unwrap();
+    let page1 = page_of(&dataset, &q1, &sort, &schema, 5);
     let p1_ids: Vec<i64> = page1
         .rows
         .iter()
@@ -514,13 +541,7 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
         ]
     );
 
-    let page2 = CursorPaginator::paginate_rows(
-        simulate_fetch(&dataset, &q2, &sort, "id"),
-        &q2,
-        &schema,
-        Some(5),
-    )
-    .unwrap();
+    let page2 = page_of(&dataset, &q2, &sort, &schema, 5);
     let p2_ids: Vec<i64> = page2
         .rows
         .iter()
@@ -533,13 +554,7 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
     let c2 = page2.meta.cursor.as_deref().unwrap();
     let q3 =
         parse_cursor_params(&[("per_page", "2"), ("cursor", c2)], &sort, &schema, &opts).unwrap();
-    let page3 = CursorPaginator::paginate_rows(
-        simulate_fetch(&dataset, &q3, &sort, "id"),
-        &q3,
-        &schema,
-        Some(5),
-    )
-    .unwrap();
+    let page3 = page_of(&dataset, &q3, &sort, &schema, 5);
     let p3_ids: Vec<i64> = page3
         .rows
         .iter()
@@ -576,13 +591,7 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
         "(created_at > ? OR (created_at = ? AND id > ?))"
     );
 
-    let page_prev = CursorPaginator::paginate_rows(
-        simulate_fetch(&dataset, &q_prev, &sort, "id"),
-        &q_prev,
-        &schema,
-        Some(5),
-    )
-    .unwrap();
+    let page_prev = page_of(&dataset, &q_prev, &sort, &schema, 5);
     let prev_ids: Vec<i64> = page_prev
         .rows
         .iter()
@@ -612,7 +621,8 @@ fn cursor_meta_total_visibility_and_serialized_keys() {
     // total=false omits meta.total and total_count_header
     let q_no_total = parse_cursor_params(&[("total", "false")], &sort, &schema, &opts).unwrap();
     let page_no_total =
-        CursorPaginator::paginate_rows(rows.clone(), &q_no_total, &schema, Some(42)).unwrap();
+        CursorPaginator::paginate_rows(rows.clone(), Some(&[]), &q_no_total, &schema, Some(42))
+            .unwrap();
     assert_eq!(page_no_total.meta.total, None);
     assert_eq!(page_no_total.total_count_header, None);
 
@@ -627,14 +637,15 @@ fn cursor_meta_total_visibility_and_serialized_keys() {
     // skip_total=true also omits meta.total and total_count_header
     let q_skip = parse_cursor_params(&[("skip_total", "true")], &sort, &schema, &opts).unwrap();
     let page_skip =
-        CursorPaginator::paginate_rows(rows.clone(), &q_skip, &schema, Some(42)).unwrap();
+        CursorPaginator::paginate_rows(rows.clone(), Some(&[]), &q_skip, &schema, Some(42))
+            .unwrap();
     assert_eq!(page_skip.meta.total, None);
     assert_eq!(page_skip.total_count_header, None);
 
     // total=true includes both
     let q_with_total = parse_cursor_params(&[("total", "true")], &sort, &schema, &opts).unwrap();
     let page_with_total =
-        CursorPaginator::paginate_rows(rows, &q_with_total, &schema, Some(42)).unwrap();
+        CursorPaginator::paginate_rows(rows, Some(&[]), &q_with_total, &schema, Some(42)).unwrap();
     assert_eq!(page_with_total.meta.total, Some(42));
     assert_eq!(page_with_total.total_count_header, Some(42));
     let serialized_with_total: serde_json::Value =
@@ -691,4 +702,143 @@ fn paginate_query_combines_filters_and_keyset_with_postgres_reindexing() {
             BindValue::Int(15),
         ]
     );
+}
+
+fn ids_of(page: &sp_api_rust::query::cursor::CursorPage) -> Vec<i64> {
+    page.rows
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[test]
+fn boundary_for_asc_sort_opens_last_page() {
+    let schema = sample_schema();
+    let sort = SortSpec {
+        column: "created_at".to_owned(),
+        order: SortOrder::Asc,
+    };
+    let opts = CursorOptions::default();
+    let dataset = five_rows();
+    let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
+    let plan = CursorPaginator::compile_last_boundary(&q, &sort, &schema, Some(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.order_by, "created_at DESC, id DESC");
+    assert_eq!(plan.limit, 2);
+
+    let page1 = page_of(&dataset, &q, &sort, &schema, 5);
+    assert_eq!(ids_of(&page1), vec![1, 2]);
+    // ASC list: 1,2,3,4,5; last page = [5]; row before it = 4.
+    assert_eq!(page1.meta.last_cursor.as_deref().map(decode_id), Some(4));
+    let last = page1.meta.last_cursor.as_deref().unwrap();
+    let ql = parse_cursor_params(
+        &[("per_page", "2"), ("cursor", last)],
+        &sort,
+        &schema,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(ids_of(&page_of(&dataset, &ql, &sort, &schema, 5)), vec![5]);
+}
+
+#[test]
+fn boundary_with_cursor_column_equal_to_primary_key() {
+    let schema = sample_schema();
+    let sort = SortSpec {
+        column: "id".to_owned(),
+        order: SortOrder::Desc,
+    };
+    let opts = CursorOptions::default();
+    let dataset = five_rows();
+    let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
+    assert_eq!(q.cursor_column, "id");
+    let plan = CursorPaginator::compile_last_boundary(&q, &sort, &schema, Some(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.order_by, "id ASC");
+
+    let page1 = page_of(&dataset, &q, &sort, &schema, 5);
+    assert_eq!(ids_of(&page1), vec![5, 4]);
+    assert_eq!(page1.meta.last_cursor.as_deref().map(decode_id), Some(2));
+    let last = page1.meta.last_cursor.as_deref().unwrap();
+    let ql = parse_cursor_params(
+        &[("per_page", "2"), ("cursor", last)],
+        &sort,
+        &schema,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(ids_of(&page_of(&dataset, &ql, &sort, &schema, 5)), vec![1]);
+}
+
+#[test]
+fn divisible_total_last_cursor_opens_full_last_page() {
+    let schema = sample_schema();
+    let sort = default_sort();
+    let opts = CursorOptions::default();
+    let dataset = five_rows()[1..].to_vec(); // ids 4,3,2,1
+    let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
+    let page1 = page_of(&dataset, &q, &sort, &schema, 4);
+    assert_eq!(ids_of(&page1), vec![4, 3]);
+    // last page is [2, 1]; the row before it is 3.
+    assert_eq!(page1.meta.last_cursor.as_deref().map(decode_id), Some(3));
+    let last = page1.meta.last_cursor.as_deref().unwrap();
+    let ql = parse_cursor_params(
+        &[("per_page", "2"), ("cursor", last)],
+        &sort,
+        &schema,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        ids_of(&page_of(&dataset, &ql, &sort, &schema, 4)),
+        vec![2, 1]
+    );
+}
+
+#[test]
+fn prev_page_also_computes_last_cursor() {
+    let schema = sample_schema();
+    let sort = default_sort();
+    let opts = CursorOptions::default();
+    let dataset = five_rows();
+    // Rows before id=3 in DESC list order are [5, 4].
+    let tok = CursorToken {
+        col: "created_at".to_owned(),
+        val: json!("2026-02-01T12:00:00Z"),
+        id: json!(3),
+    }
+    .encode()
+    .unwrap();
+    let q = parse_cursor_params(
+        &[("per_page", "2"), ("cursor", &tok), ("direction", "prev")],
+        &sort,
+        &schema,
+        &opts,
+    )
+    .unwrap();
+    let page = page_of(&dataset, &q, &sort, &schema, 5);
+    assert_eq!(ids_of(&page), vec![5, 4]);
+    assert_eq!(page.meta.direction, CursorDirection::Prev);
+    assert_eq!(page.meta.next_cursor.as_deref().map(decode_id), Some(4));
+    assert_eq!(page.meta.prev_cursor.as_deref().map(decode_id), Some(5));
+    assert_eq!(page.meta.last_cursor.as_deref().map(decode_id), Some(2));
+}
+
+#[test]
+fn missing_boundary_rows_is_an_error_not_a_silent_null() {
+    let schema = sample_schema();
+    let sort = default_sort();
+    let opts = CursorOptions::default();
+    let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
+    let rows = simulate_fetch(&five_rows(), &q, &sort, "id");
+    let err = CursorPaginator::paginate_rows(rows.clone(), None, &q, &schema, Some(5)).unwrap_err();
+    assert_eq!(
+        err.to_json_body("r")["error_code"],
+        json!("internal_server_error")
+    );
+    // Not needed when total unknown or fits one page.
+    assert!(CursorPaginator::paginate_rows(rows.clone(), None, &q, &schema, None).is_ok());
+    assert!(CursorPaginator::paginate_rows(rows, None, &q, &schema, Some(2)).is_ok());
 }

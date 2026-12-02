@@ -212,9 +212,20 @@ impl CursorPaginator {
     }
 
     /// Compile the read that finds the row just before the last page (PHP `last_cursor`):
-    /// the list read from its end, `last_page_size + 1` rows. Returns `None` when the total is
-    /// unknown/not requested or fits on one page. The caller passes the fetched rows to
-    /// [`Self::paginate_rows_with_boundary`].
+    /// the list read from its end, `last_page_size + 1` rows (`last_page_size` is
+    /// `total % per_page`, or `per_page` when divisible), no cursor `WHERE`.
+    ///
+    /// Returns `None` (no boundary read needed) when `query.include_total` is false, when
+    /// `total` is `None` (including `include_total == true && total == None`: without a count
+    /// there is no `last_cursor`), or when `total <= per_page`.
+    ///
+    /// Caller contract (violating it leaks data or yields a wrong `last_cursor`):
+    /// - `total` must be the *filtered* count of the same base query the list uses.
+    /// - The boundary read must run over that SAME base query as the list: same filters,
+    ///   tenant scope, soft-delete/trashed mode and RLS. A boundary read over an unscoped
+    ///   table would leak another tenant's cursor into `meta.last_cursor`.
+    /// - It must select at least the cursor column and the primary key.
+    /// - Pass the rows (in this plan's order) to [`Self::paginate_rows`] as `boundary_rows`.
     #[allow(clippy::result_large_err)]
     pub fn compile_last_boundary(
         query: &CursorQuery,
@@ -222,15 +233,9 @@ impl CursorPaginator {
         schema: &TableSchema,
         total: Option<u64>,
     ) -> Result<Option<CursorSqlPlan>, SpApiError> {
-        let Some(total) = total.filter(|_| query.include_total) else {
+        let Some(last_page_size) = last_page_size(query, total) else {
             return Ok(None);
         };
-        let per_page = u64::from(query.per_page);
-        if per_page == 0 || total <= per_page {
-            return Ok(None);
-        }
-        let rem = total % per_page;
-        let last_page_size = if rem == 0 { per_page } else { rem };
 
         let dir_sql = if sort.order == SortOrder::Asc {
             "DESC"
@@ -252,28 +257,30 @@ impl CursorPaginator {
         }))
     }
 
-    /// Slice `fetched_rows` (fetched with `per_page + 1`), reverse if reading backwards, and build [`CursorPage`].
-    /// `last_cursor` is `None`; use [`Self::paginate_rows_with_boundary`] to supply it.
+    /// Slice `fetched_rows` (fetched with `per_page + 1`), reverse if reading backwards, and
+    /// build the [`CursorPage`]. This is the entry point for list handlers.
+    ///
+    /// `boundary_rows` are the rows from the [`Self::compile_last_boundary`] read, in its order
+    /// (the last one yields `meta.last_cursor`). It must be `Some` (possibly empty) whenever
+    /// `compile_last_boundary` returns a plan for `query`/`total`; otherwise this returns a 500
+    /// error rather than silently emitting `last_cursor: null`. Pass `None` only when no
+    /// boundary read is needed (no total requested, or the result fits one page).
     #[allow(clippy::result_large_err)]
     pub fn paginate_rows(
-        fetched_rows: Vec<Value>,
-        query: &CursorQuery,
-        schema: &TableSchema,
-        total: Option<u64>,
-    ) -> Result<CursorPage, SpApiError> {
-        Self::paginate_rows_with_boundary(fetched_rows, &[], query, schema, total)
-    }
-
-    /// Like [`Self::paginate_rows`], with the rows fetched by [`Self::compile_last_boundary`]
-    /// (in that plan's order); the last of them yields `meta.last_cursor`.
-    #[allow(clippy::result_large_err)]
-    pub fn paginate_rows_with_boundary(
         mut fetched_rows: Vec<Value>,
-        boundary_rows: &[Value],
+        boundary_rows: Option<&[Value]>,
         query: &CursorQuery,
         schema: &TableSchema,
         total: Option<u64>,
     ) -> Result<CursorPage, SpApiError> {
+        if boundary_rows.is_none() && last_page_size(query, total).is_some() {
+            return Err(SpApiError::new(
+                500,
+                HttpErrorCode::InternalServerError,
+                "Cursor boundary rows are required when total exceeds per_page; run compile_last_boundary",
+            ));
+        }
+        let boundary_rows = boundary_rows.unwrap_or(&[]);
         fetched_rows.truncate(query.per_page as usize);
 
         if reads_backwards(query) {
@@ -317,6 +324,17 @@ impl CursorPaginator {
             x_cursor,
         })
     }
+}
+
+/// Size of the last page when a boundary read is needed (total requested, known and > per_page).
+fn last_page_size(query: &CursorQuery, total: Option<u64>) -> Option<u64> {
+    let total = total.filter(|_| query.include_total)?;
+    let per_page = u64::from(query.per_page);
+    if per_page == 0 || total <= per_page {
+        return None;
+    }
+    let rem = total % per_page;
+    Some(if rem == 0 { per_page } else { rem })
 }
 
 /// PHP reads backwards only when a cursor is present and `direction=prev`.
