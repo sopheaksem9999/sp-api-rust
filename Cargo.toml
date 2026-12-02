@@ -1,0 +1,46 @@
+[package]
+name = "sp-api-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Config-driven dynamic CRUD, envelope, tenancy, and built-in API modules for Laravel Rust."
+
+[features]
+default = ["crud", "bulk", "openapi"]
+crud = []
+bulk = []
+permissions = []
+audit = []
+webhooks = ["dep:hmac", "dep:sha2", "dep:reqwest"]
+attachments = ["dep:image", "dep:aws-sdk-s3"]
+realtime = []
+openapi = []
+mcp = []
+ai = ["mcp"]
+exporters = ["openapi"]
+full = [
+    "crud",
+    "bulk",
+    "permissions",
+    "audit",
+    "webhooks",
+    "attachments",
+    "realtime",
+    "openapi",
+    "mcp",
+    "ai",
+    "exporters",
+]
+
+[dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["database"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+image = { version = "0.25", optional = true }
+aws-sdk-s3 = { version = "1", optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
