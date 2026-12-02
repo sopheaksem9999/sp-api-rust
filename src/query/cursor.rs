@@ -112,13 +112,19 @@ pub struct CursorQuery {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CursorMeta {
+    /// Token of the last row on the page (alias of `next_cursor`); `null` only on an empty page.
     pub cursor: Option<String>,
+    pub next_cursor: Option<String>,
+    /// Token of the first row on the page.
+    pub prev_cursor: Option<String>,
     pub direction: CursorDirection,
     pub cursor_column: String,
-    pub first_cursor: Option<String>,
-    pub last_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// Always `null` (kept for PHP wire parity).
+    pub first_cursor: Option<String>,
+    /// The row just before the last page: `cursor=<last_cursor>&direction=next` opens the last page.
+    pub last_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +139,8 @@ pub struct CursorPage {
     pub rows: Vec<Value>,
     pub meta: CursorMeta,
     pub total_count_header: Option<u64>,
+    /// Value of the `X-Cursor` header: the next cursor, or `""` when there is none.
+    pub x_cursor: String,
 }
 
 /// Composite keyset SQL compiler and page builder for cursor pagination.
@@ -148,8 +156,8 @@ impl CursorPaginator {
         dialect: DbDialect,
     ) -> Result<CursorSqlPlan, SpApiError> {
         let effective_asc = matches!(
-            (sort.order, query.direction),
-            (SortOrder::Asc, CursorDirection::Next) | (SortOrder::Desc, CursorDirection::Prev)
+            (sort.order, reads_backwards(query)),
+            (SortOrder::Asc, false) | (SortOrder::Desc, true)
         );
         let op = if effective_asc { ">" } else { "<" };
         let dir_sql = if effective_asc { "ASC" } else { "DESC" };
@@ -203,55 +211,117 @@ impl CursorPaginator {
         })
     }
 
-    /// Slice `fetched_rows` (fetched with `per_page + 1`), reverse if `Prev`, and build [`CursorPage`].
+    /// Compile the read that finds the row just before the last page (PHP `last_cursor`):
+    /// the list read from its end, `last_page_size + 1` rows. Returns `None` when the total is
+    /// unknown/not requested or fits on one page. The caller passes the fetched rows to
+    /// [`Self::paginate_rows_with_boundary`].
+    #[allow(clippy::result_large_err)]
+    pub fn compile_last_boundary(
+        query: &CursorQuery,
+        sort: &SortSpec,
+        schema: &TableSchema,
+        total: Option<u64>,
+    ) -> Result<Option<CursorSqlPlan>, SpApiError> {
+        let Some(total) = total.filter(|_| query.include_total) else {
+            return Ok(None);
+        };
+        let per_page = u64::from(query.per_page);
+        if per_page == 0 || total <= per_page {
+            return Ok(None);
+        }
+        let rem = total % per_page;
+        let last_page_size = if rem == 0 { per_page } else { rem };
+
+        let dir_sql = if sort.order == SortOrder::Asc {
+            "DESC"
+        } else {
+            "ASC"
+        };
+        let cursor_col = &query.cursor_column;
+        let pk = &schema.primary_key;
+        let order_by = if cursor_col == pk {
+            format!("{pk} {dir_sql}")
+        } else {
+            format!("{cursor_col} {dir_sql}, {pk} {dir_sql}")
+        };
+        let limit = u32::try_from(last_page_size.saturating_add(1)).unwrap_or(u32::MAX);
+        Ok(Some(CursorSqlPlan {
+            where_clause: None,
+            order_by,
+            limit,
+        }))
+    }
+
+    /// Slice `fetched_rows` (fetched with `per_page + 1`), reverse if reading backwards, and build [`CursorPage`].
+    /// `last_cursor` is `None`; use [`Self::paginate_rows_with_boundary`] to supply it.
     #[allow(clippy::result_large_err)]
     pub fn paginate_rows(
-        mut fetched_rows: Vec<Value>,
+        fetched_rows: Vec<Value>,
         query: &CursorQuery,
         schema: &TableSchema,
         total: Option<u64>,
     ) -> Result<CursorPage, SpApiError> {
-        let limit = query.per_page as usize;
-        let has_more = fetched_rows.len() > limit;
-        fetched_rows.truncate(limit);
+        Self::paginate_rows_with_boundary(fetched_rows, &[], query, schema, total)
+    }
 
-        if query.direction == CursorDirection::Prev {
+    /// Like [`Self::paginate_rows`], with the rows fetched by [`Self::compile_last_boundary`]
+    /// (in that plan's order); the last of them yields `meta.last_cursor`.
+    #[allow(clippy::result_large_err)]
+    pub fn paginate_rows_with_boundary(
+        mut fetched_rows: Vec<Value>,
+        boundary_rows: &[Value],
+        query: &CursorQuery,
+        schema: &TableSchema,
+        total: Option<u64>,
+    ) -> Result<CursorPage, SpApiError> {
+        fetched_rows.truncate(query.per_page as usize);
+
+        if reads_backwards(query) {
             fetched_rows.reverse();
         }
 
-        let first_cursor = fetched_rows
-            .first()
-            .map(|row| encode_row_cursor(row, &query.cursor_column, &schema.primary_key))
-            .transpose()?;
-        let last_cursor = fetched_rows
+        // PHP sets next/prev on every non-empty page: next = last row, prev = first row.
+        let next_cursor = fetched_rows
             .last()
             .map(|row| encode_row_cursor(row, &query.cursor_column, &schema.primary_key))
             .transpose()?;
-
-        let cursor = if has_more {
-            match query.direction {
-                CursorDirection::Next => last_cursor.clone(),
-                CursorDirection::Prev => first_cursor.clone(),
-            }
+        let prev_cursor = fetched_rows
+            .first()
+            .map(|row| encode_row_cursor(row, &query.cursor_column, &schema.primary_key))
+            .transpose()?;
+        let last_cursor = if query.include_total {
+            boundary_rows
+                .last()
+                .map(|row| encode_row_cursor(row, &query.cursor_column, &schema.primary_key))
+                .transpose()?
         } else {
             None
         };
 
         let resolved_total = if query.include_total { total } else { None };
+        let x_cursor = next_cursor.clone().unwrap_or_default();
 
         Ok(CursorPage {
             rows: fetched_rows,
             meta: CursorMeta {
-                cursor,
+                cursor: next_cursor.clone(),
+                next_cursor,
+                prev_cursor,
                 direction: query.direction,
                 cursor_column: query.cursor_column.clone(),
-                first_cursor,
-                last_cursor,
                 total: resolved_total,
+                first_cursor: None,
+                last_cursor,
             },
             total_count_header: resolved_total,
+            x_cursor,
         })
     }
+}
+
+/// PHP reads backwards only when a cursor is present and `direction=prev`.
+fn reads_backwards(query: &CursorQuery) -> bool {
+    query.cursor.is_some() && query.direction == CursorDirection::Prev
 }
 
 fn placeholder(dialect: DbDialect, index: usize) -> String {
