@@ -1,0 +1,72 @@
+// projects/sp-api-rust/src/config.rs
+use laravel::config::Section;
+
+#[derive(Debug, Clone, Section)]
+pub struct SpRecordConfig {
+    #[env("SP_API_PREFIX", default = "api/v1")]
+    pub api_prefix: String,
+    #[env("SP_RPC_PREFIX", default = "rpc")]
+    pub rpc_prefix: String,
+    #[env("SP_ENABLE_TENANT_ID", default = false)]
+    pub enable_tenant_id: bool,
+    #[env("SP_TENANT_COLUMN", default = "tenant_id")]
+    pub tenant_column: String,
+    #[env("SP_TENANT_HEADER", default = "X-Tenant-ID")]
+    pub tenant_header: String,
+    #[env("SP_ID_TYPE", default = "integer")]
+    pub id_type: String,
+    #[env("SP_DEFAULT_PER_PAGE", default = 25)]
+    pub default_per_page: u32,
+    #[env("SP_PER_PAGE_MAX", default = 10_000)]
+    pub per_page_max: u32,
+    #[env("SP_BULK_OPERATIONS", default = true)]
+    pub bulk_operations: bool,
+    #[env("SP_BULK_MAX", default = 1_000)]
+    pub bulk_max: u32,
+    #[env("SP_MAX_DEPTH", default = 10)]
+    pub max_depth: u32,
+    #[env("SP_PAGINATION_SKIP_TOTAL", default = false)]
+    pub skip_total_default: bool,
+    #[env("SP_BROADCAST_EVENTS", default = false)]
+    pub broadcast_events: bool,
+    #[env("SP_LARAVEL_API_DOCS_PRIVATE", default = false)]
+    pub docs_private: bool,
+}
+
+#[derive(Debug, Clone, Section)]
+pub struct SpAttachmentsConfig {
+    #[env("SP_ATTACHMENTS_MAX_UPLOAD_KB", default = 10_240)]
+    pub max_upload_kb: u64,
+    #[env("SP_ATTACHMENTS_DEFAULT_TEMP_VISIBILITY", default = "temp_private")]
+    pub default_temp_visibility: String,
+    #[env("SP_ATTACHMENTS_MAX_TEMP_TIMEOUT_MINUTES", default = 43_200)]
+    pub max_temp_timeout_minutes: u64,
+}
+
+#[derive(Debug, Clone, Section)]
+pub struct SpAuditConfig {
+    #[env("SP_AUDIT_ENABLED", default = true)]
+    pub enabled: bool,
+    #[env("SP_AUDIT_TABLE", default = "sp_audit_logs")]
+    pub table: String,
+}
+
+#[derive(Debug, Clone, Section)]
+pub struct SpWebhooksConfig {
+    #[env("SP_WEBHOOKS_ENABLED", default = true)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Section)]
+pub struct SpPermissionsConfig {
+    #[env("SP_PERMISSIONS_ENABLED", default = true)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Section)]
+pub struct SpMcpConfig {
+    #[env("SP_API_MCP_ENABLED", default = false)]
+    pub schema_enabled: bool,
+    #[env("SP_RECORD_MCP_ENABLED", default = false)]
+    pub data_enabled: bool,
+}
