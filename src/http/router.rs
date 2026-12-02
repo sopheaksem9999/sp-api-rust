@@ -1,15 +1,17 @@
+use laravel::axum::extract::Extension;
 use laravel::container::Inject;
 use laravel::http::Request;
 use laravel::routing::{Params, Router};
 use serde_json::json;
 
 use crate::config::SpRecordConfig;
+use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::{ApiResponse, MetaRegistry};
 use crate::error::SpApiError;
-use crate::http::handlers::records;
+use crate::http::handlers::records::{self, request_id_from_ext};
 use crate::http::middleware::RequestId;
 use crate::http::package_error::fallback_not_found;
-use crate::schema::TableRegistry;
+use crate::modules::rpc;
 
 /// Returns `true` when `segment` is a reserved package route prefix (`docs`, `mcp`, or `rpc_prefix`).
 pub fn is_reserved(segment: &str, rpc_prefix: &str) -> bool {
@@ -71,53 +73,62 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
         );
 
         if !rpc_prefix.is_empty() {
-            let rpc_path = format!("/{rpc_prefix}/{{function}}");
+            // Global RPC: literal prefix, so it is matched before `{table}` routes.
+            let cfg = shared_cfg.clone();
             route.any(
-                &rpc_path,
-                |Params(function): Params<String>,
-                 meta: Inject<MetaRegistry>,
-                 request: Request| async move {
-                    let request_id = request_id_from_request(&request);
-                    ApiResponse::ok(json!({ "function": function }), request_id)
-                        .with_meta_registry(&meta)
+                &format!("/{rpc_prefix}/{{*function}}"),
+                move |params, rpc, service, meta, req_id, principal, request| {
+                    let cfg = cfg.clone();
+                    async move {
+                        rpc::global(params, rpc, service, meta, req_id, principal, request, &cfg)
+                            .await
+                    }
                 },
             );
         }
 
-        // 2. Wildcard `{table}` route after literal reserved routes.
-        let rpc_guard = rpc_prefix.clone();
-        route.get(
-            "/{table}",
-            move |Params(table): Params<String>,
-                  registry: Inject<TableRegistry>,
-                  meta: Inject<MetaRegistry>,
-                  request: Request| async move {
-                let request_id = request_id_from_request(&request);
-                if is_reserved(&table, &rpc_guard) {
-                    return Err(
-                        SpApiError::from_package_status(404, request_id).expect("404 is mapped")
-                    );
-                }
-                let schema = registry
-                    .get(&table)
-                    .map_err(|err| err.with_request_id(request_id.clone()))?;
-                Ok(ApiResponse::ok(json!({ "table": schema.name }), request_id)
-                    .with_meta_registry(&meta))
-            },
-        );
-        let cfg = shared_cfg.clone();
-        route.post(
-            "/{table}",
-            move |params, service, meta, headers, req_id, principal, payload| {
-                let cfg = cfg.clone();
-                async move {
-                    records::create(
-                        params, service, meta, headers, req_id, principal, payload, &cfg,
-                    )
-                    .await
-                }
-            },
-        );
+        // 2. Wildcard `{table}` routes after literal reserved routes.
+        if rpc_prefix.is_empty() {
+            // Functions share `/{x}` and `/{table}/{x}` with CRUD: one handler decides.
+            let cfg = shared_cfg.clone();
+            route.any(
+                "/{table}",
+                move |params, rpc, service, meta, req_id, principal, request| {
+                    let cfg = cfg.clone();
+                    async move {
+                        rpc::bare_root(params, rpc, service, meta, req_id, principal, request, &cfg)
+                            .await
+                    }
+                },
+            );
+        } else {
+            let cfg = shared_cfg.clone();
+            route.get(
+                "/{table}",
+                move |Params(table): Params<String>,
+                      service: Inject<RecordService<InMemoryRecordStore>>,
+                      meta: Inject<MetaRegistry>,
+                      req_id: Option<Extension<RequestId>>| {
+                    let cfg = cfg.clone();
+                    async move {
+                        records::index(&table, &service, &meta, request_id_from_ext(req_id), &cfg)
+                    }
+                },
+            );
+            let cfg = shared_cfg.clone();
+            route.post(
+                "/{table}",
+                move |params, service, meta, headers, req_id, principal, payload| {
+                    let cfg = cfg.clone();
+                    async move {
+                        records::create(
+                            params, service, meta, headers, req_id, principal, payload, &cfg,
+                        )
+                        .await
+                    }
+                },
+            );
+        }
         let cfg = shared_cfg.clone();
         route.post(
             "/{table}/upsert",
@@ -133,50 +144,103 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
         );
         #[cfg(feature = "bulk")]
         register_bulk_routes(route, &shared_cfg);
-        let cfg = shared_cfg.clone();
-        route.get(
-            "/{table}/{id}",
-            move |params, service, meta, headers, req_id| {
-                let cfg = cfg.clone();
-                async move { records::show(params, service, meta, headers, req_id, &cfg).await }
-            },
-        );
-        let cfg = shared_cfg.clone();
-        route.put(
-            "/{table}/{id}",
-            move |params, service, meta, headers, req_id, principal, payload| {
-                let cfg = cfg.clone();
-                async move {
-                    records::update(
-                        params, service, meta, headers, req_id, principal, payload, &cfg,
-                    )
-                    .await
-                }
-            },
-        );
-        let cfg = shared_cfg.clone();
-        route.patch(
-            "/{table}/{id}",
-            move |params, service, meta, headers, req_id, principal, payload| {
-                let cfg = cfg.clone();
-                async move {
-                    records::patch(
-                        params, service, meta, headers, req_id, principal, payload, &cfg,
-                    )
-                    .await
-                }
-            },
-        );
-        let cfg = shared_cfg.clone();
-        route.delete(
-            "/{table}/{id}",
-            move |params, service, meta, headers, req_id, principal| {
-                let cfg = cfg.clone();
-                async move {
-                    records::delete(params, service, meta, headers, req_id, principal, &cfg).await
-                }
-            },
-        );
+        if rpc_prefix.is_empty() {
+            let cfg = shared_cfg.clone();
+            route.any(
+                "/{table}/{id}",
+                move |params, rpc, service, meta, req_id, principal, request| {
+                    let cfg = cfg.clone();
+                    async move {
+                        rpc::bare_table(
+                            params, rpc, service, meta, req_id, principal, request, &cfg,
+                        )
+                        .await
+                    }
+                },
+            );
+            let cfg = shared_cfg.clone();
+            route.any(
+                "/{table}/{id}/{*function}",
+                move |params, rpc, service, meta, req_id, principal, request| {
+                    let cfg = cfg.clone();
+                    async move {
+                        rpc::bare_record(
+                            params, rpc, service, meta, req_id, principal, request, &cfg,
+                        )
+                        .await
+                    }
+                },
+            );
+        } else {
+            // Table and record RPC: the literal `rpc_prefix` segment outranks `{id}`.
+            let cfg = shared_cfg.clone();
+            route.any(
+                &format!("/{{table}}/{rpc_prefix}/{{*function}}"),
+                move |params, rpc, service, meta, req_id, principal, request| {
+                    let cfg = cfg.clone();
+                    async move {
+                        rpc::table(params, rpc, service, meta, req_id, principal, request, &cfg)
+                            .await
+                    }
+                },
+            );
+            let cfg = shared_cfg.clone();
+            route.any(
+                &format!("/{{table}}/{{id}}/{rpc_prefix}/{{*function}}"),
+                move |params, rpc, service, meta, req_id, principal, request| {
+                    let cfg = cfg.clone();
+                    async move {
+                        rpc::record(params, rpc, service, meta, req_id, principal, request, &cfg)
+                            .await
+                    }
+                },
+            );
+            let cfg = shared_cfg.clone();
+            route.get(
+                "/{table}/{id}",
+                move |params, service, meta, headers, req_id| {
+                    let cfg = cfg.clone();
+                    async move { records::show(params, service, meta, headers, req_id, &cfg).await }
+                },
+            );
+            let cfg = shared_cfg.clone();
+            route.put(
+                "/{table}/{id}",
+                move |params, service, meta, headers, req_id, principal, payload| {
+                    let cfg = cfg.clone();
+                    async move {
+                        records::update(
+                            params, service, meta, headers, req_id, principal, payload, &cfg,
+                        )
+                        .await
+                    }
+                },
+            );
+            let cfg = shared_cfg.clone();
+            route.patch(
+                "/{table}/{id}",
+                move |params, service, meta, headers, req_id, principal, payload| {
+                    let cfg = cfg.clone();
+                    async move {
+                        records::patch(
+                            params, service, meta, headers, req_id, principal, payload, &cfg,
+                        )
+                        .await
+                    }
+                },
+            );
+            let cfg = shared_cfg.clone();
+            route.delete(
+                "/{table}/{id}",
+                move |params, service, meta, headers, req_id, principal| {
+                    let cfg = cfg.clone();
+                    async move {
+                        records::delete(params, service, meta, headers, req_id, principal, &cfg)
+                            .await
+                    }
+                },
+            );
+        }
         let cfg = shared_cfg.clone();
         route.post(
             "/{table}/{id}/restore",

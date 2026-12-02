@@ -884,3 +884,492 @@ async fn http_bulk_upsert_empty_payload_is_refused() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// RPC: global `/{api}/{rpc}/{fn}`, table `/{api}/{table}/{rpc}/{fn}` and
+// record `/{api}/{table}/{id}/{rpc}/{fn}`
+// ---------------------------------------------------------------------------
+
+mod rpc {
+    use super::*;
+    use laravel::axum::http::Method;
+    use sp_api_rust::modules::rpc::{RpcContext, RpcFunction};
+
+    fn describe(ctx: &RpcContext) -> Value {
+        json!({
+            "function": ctx.function,
+            "params": ctx.params,
+            "table": ctx.table,
+            "id": ctx.id,
+            "method": ctx.method.as_str(),
+            "tenant": ctx.tenant.as_deref(),
+            "user": ctx.user.as_ref().map(|u| u.id.clone()),
+            "query": ctx.query,
+            "body": ctx.body,
+        })
+    }
+
+    /// App with RPC functions registered, `rpc_prefix` configurable.
+    pub(super) fn rpc_app(rpc_prefix: &str) -> Application {
+        use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+        use sp_api_rust::http::middleware::RequestIdMiddleware;
+        use sp_api_rust::http::router::register_api_routes;
+        use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
+
+        let rpc_prefix = rpc_prefix.to_owned();
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(SpApiRustServiceProvider::new(|reg| {
+                    reg.register_table(posts_schema());
+                    reg.register_global_fn(
+                        "summary",
+                        RpcFunction::new(|ctx: RpcContext| async move { Ok(describe(&ctx)) })
+                            .methods([Method::GET, Method::POST]),
+                    );
+                    reg.register_global_fn(
+                        "ping",
+                        RpcFunction::new(|_ctx: RpcContext| async move { Ok(json!("pong")) })
+                            .public(true),
+                    );
+                    reg.register_global_fn(
+                        "reports/{year}",
+                        RpcFunction::new(|ctx: RpcContext| async move { Ok(describe(&ctx)) }),
+                    );
+                    reg.register_table_fn(
+                        "posts",
+                        "export",
+                        RpcFunction::new(|ctx: RpcContext| async move { Ok(describe(&ctx)) }),
+                    );
+                    reg.register_table_fn(
+                        "posts",
+                        "approve",
+                        RpcFunction::new(|ctx: RpcContext| async move {
+                            let id = ctx.id.clone().expect("record-scoped call carries the id");
+                            let table = ctx.table.clone().expect("table-scoped call");
+                            let updated = ctx
+                                .records()
+                                .patch(
+                                    &table,
+                                    &id,
+                                    json!({"title": "approved"}),
+                                    &ctx.write_options(),
+                                    None,
+                                )
+                                .await?;
+                            let mut out = describe(&ctx);
+                            out["record"] = ctx.record.clone().unwrap_or(Value::Null);
+                            out["approved_title"] = updated["title"].clone();
+                            Ok(out)
+                        })
+                        .methods([Method::POST]),
+                    );
+                    reg.register_table_fn(
+                        "posts",
+                        "fail",
+                        RpcFunction::new(|_ctx: RpcContext| async move {
+                            Err(SpApiError::new(
+                                422,
+                                HttpErrorCode::InvalidRequest,
+                                "handler refused",
+                            ))
+                        }),
+                    );
+                }));
+            })
+            .with_middleware(|middleware, _| {
+                middleware.append(RequestIdMiddleware);
+                middleware.append(TestAuthMiddleware);
+                middleware.append(PackageEnvelopeErrorMiddleware);
+            })
+            .with_routing(move |routing, config| {
+                let mut sp_cfg = config.section::<SpRecordConfig>().clone();
+                sp_cfg.rpc_prefix = rpc_prefix.clone();
+                sp_cfg.enable_tenant_id = true;
+                routing.routes(move |route| {
+                    register_api_routes(route, &sp_cfg);
+                });
+            })
+            .create()
+    }
+
+    fn assert_envelope_error(res: &laravel::testing::TestResponse, status: u16, code: u64) {
+        res.assert_status(status);
+        let body = res.json();
+        assert_eq!(body["success"], false, "{body}");
+        assert_eq!(body["error_code"], code, "{body}");
+        assert!(body["meta"]["request_id"].is_string(), "{body}");
+    }
+
+    async fn seed_post(app: &Application, tenant: &str, title: &str) -> i64 {
+        let res = app
+            .post("/api/v1/posts")
+            .header("X-Tenant-ID", tenant)
+            .header("X-Test-Principal", "seeder")
+            .json(json!({"title": title, "secret_note": "hidden"}))
+            .await;
+        assert!(res.status().as_u16() < 300, "seed failed: {}", res.json());
+        res.json()["data"]["id"].as_i64().unwrap()
+    }
+
+    #[laravel::test]
+    async fn global_rpc_dispatches_with_tenant_and_auth_user() {
+        let app = rpc_app("rpc");
+        let res = app
+            .get("/api/v1/rpc/summary?period=month")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .header("X-Actor-Id", "spoofed")
+            .await;
+        res.assert_ok();
+        let body = res.json();
+        assert_eq!(body["success"], true);
+        assert_eq!(body["error_code"], 0);
+        assert!(body["meta"]["request_id"].is_string());
+        let data = &body["data"];
+        assert_eq!(data["function"], "summary");
+        assert_eq!(data["table"], Value::Null);
+        assert_eq!(data["tenant"], "t-1");
+        assert_eq!(data["user"], "u-1");
+        assert_eq!(data["method"], "GET");
+        assert_eq!(data["query"]["period"], "month");
+
+        // POST body is handed over, but the tenant never comes from it.
+        let res = app
+            .post("/api/v1/rpc/summary")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .json(json!({"tenant_id": "t-9", "x": 1}))
+            .await;
+        res.assert_ok();
+        let data = res.json()["data"].clone();
+        assert_eq!(data["tenant"], "t-1");
+        assert_eq!(data["body"]["x"], 1);
+
+        // Pattern functions bind their `{param}` segments.
+        let res = app
+            .get("/api/v1/rpc/reports/2026")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["function"], "reports/2026");
+        assert_eq!(res.json()["data"]["params"]["year"], "2026");
+    }
+
+    #[laravel::test]
+    async fn rpc_auth_method_and_unknown_function_errors_are_envelopes() {
+        let app = rpc_app("rpc");
+
+        // Non-public functions need an authenticated principal (X-Actor-Id is not one).
+        let res = app
+            .get("/api/v1/rpc/summary")
+            .header("X-Actor-Id", "u-1")
+            .await;
+        assert_envelope_error(&res, 401, 10002);
+        assert_eq!(res.json()["message"], "Authentication required");
+
+        // Public functions run without one.
+        let res = app.get("/api/v1/rpc/ping").await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"], "pong");
+
+        // Methods outside the function's list are refused.
+        let res = app
+            .delete("/api/v1/rpc/summary")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 405, 10000);
+        assert_eq!(
+            res.json()["message"],
+            "Method 'DELETE' not allowed for this function"
+        );
+
+        // Unknown functions and tables answer the 404 envelope.
+        let res = app
+            .get("/api/v1/rpc/nope")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+        assert_eq!(res.json()["message"], "Function 'nope' not found");
+        let res = app
+            .get("/api/v1/posts/rpc/nope")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+        assert_eq!(
+            res.json()["message"],
+            "Function 'nope' not found for table 'posts'"
+        );
+        let id = seed_post(&app, "t-1", "A").await;
+        let res = app
+            .post(format!("/api/v1/posts/{id}/rpc/nope"))
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .json(json!({}))
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+        let res = app
+            .get("/api/v1/ghosts/rpc/export")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+
+        // A handler error keeps its status and code.
+        let res = app
+            .get("/api/v1/posts/rpc/fail")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 422, 10004);
+        assert_eq!(res.json()["message"], "handler refused");
+
+        // A malformed JSON body is a 422 envelope, not a plain-text rejection.
+        let res = app
+            .post("/api/v1/rpc/summary")
+            .header("X-Test-Principal", "u-1")
+            .header("Content-Type", "application/json")
+            .body("{not json")
+            .await;
+        assert_envelope_error(&res, 422, 10004);
+    }
+
+    #[laravel::test]
+    async fn table_rpc_dispatches_with_tenant_and_auth_user() {
+        let app = rpc_app("rpc");
+        let res = app
+            .get("/api/v1/posts/rpc/export?format=csv")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        let data = res.json()["data"].clone();
+        assert_eq!(data["function"], "export");
+        assert_eq!(data["table"], "posts");
+        assert_eq!(data["id"], Value::Null);
+        assert_eq!(data["tenant"], "t-1");
+        assert_eq!(data["user"], "u-1");
+        assert_eq!(data["query"]["format"], "csv");
+    }
+
+    #[laravel::test]
+    async fn record_rpc_dispatches_with_record_tenant_and_auth_user() {
+        let app = rpc_app("rpc");
+        let id = seed_post(&app, "t-1", "draft").await;
+
+        let res = app
+            .post(format!("/api/v1/posts/{id}/rpc/approve"))
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .header("X-Actor-Id", "spoofed")
+            .json(json!({}))
+            .await;
+        res.assert_ok();
+        let data = res.json()["data"].clone();
+        assert_eq!(data["function"], "approve");
+        assert_eq!(data["table"], "posts");
+        assert_eq!(data["id"], id);
+        assert_eq!(data["tenant"], "t-1");
+        assert_eq!(data["user"], "u-1");
+        assert_eq!(data["approved_title"], "approved");
+        // The pre-loaded record is the tenant's row, with hidden columns stripped.
+        assert_eq!(data["record"]["id"], id);
+        assert_eq!(data["record"]["title"], "draft");
+        assert!(data["record"].get("secret_note").is_none(), "{data}");
+        assert!(data["record"].get("deleted_at").is_none(), "{data}");
+
+        let row = stored_row(&app, "t-1", id).await.unwrap();
+        assert_eq!(row["title"], "approved");
+        assert_eq!(row["updated_by"], "u-1");
+
+        // Method list is enforced on record functions too.
+        let res = app
+            .get(format!("/api/v1/posts/{id}/rpc/approve"))
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 405, 10000);
+    }
+
+    #[laravel::test]
+    async fn record_rpc_cannot_reach_another_tenants_record() {
+        let app = rpc_app("rpc");
+        let id = seed_post(&app, "t-1", "draft").await;
+
+        // A t-2 caller cannot approve the t-1 record, even naming t-1 in the body.
+        let res = app
+            .post(format!("/api/v1/posts/{id}/rpc/approve"))
+            .header("X-Tenant-ID", "t-2")
+            .header("X-Test-Principal", "intruder")
+            .json(json!({"tenant_id": "t-1"}))
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+        let row = stored_row(&app, "t-1", id).await.unwrap();
+        assert_eq!(row["title"], "draft");
+        assert_ne!(row["updated_by"], "intruder");
+
+        // With tenancy on, a missing tenant header on a tenant table is refused (the body's
+        // `tenant_id` is never a fallback), so the call is never unscoped.
+        let res = app
+            .post(format!("/api/v1/posts/{id}/rpc/approve"))
+            .header("X-Test-Principal", "intruder")
+            .json(json!({"tenant_id": "t-1"}))
+            .await;
+        assert_envelope_error(&res, 422, 10001);
+        let res = app
+            .get("/api/v1/posts/rpc/export")
+            .header("X-Test-Principal", "intruder")
+            .await;
+        assert_envelope_error(&res, 422, 10001);
+        let row = stored_row(&app, "t-1", id).await.unwrap();
+        assert_eq!(row["title"], "draft");
+    }
+
+    #[laravel::test]
+    async fn empty_rpc_prefix_dispatches_functions_without_shadowing_builtin_routes() {
+        let app = rpc_app("");
+
+        // Functions answer at the bare paths.
+        let res = app
+            .get("/api/v1/summary")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["function"], "summary");
+        assert_eq!(res.json()["data"]["tenant"], "t-1");
+        let res = app
+            .get("/api/v1/reports/2026")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["params"]["year"], "2026");
+        let res = app
+            .get("/api/v1/posts/export")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["table"], "posts");
+        assert_eq!(res.json()["data"]["function"], "export");
+
+        // CRUD still works next to them.
+        let id = seed_post(&app, "t-1", "draft").await;
+        let res = app
+            .get(format!("/api/v1/posts/{id}"))
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["title"], "draft");
+        assert!(res.json()["data"].get("secret_note").is_none());
+        let res = app
+            .patch(format!("/api/v1/posts/{id}"))
+            .header("X-Tenant-ID", "t-1")
+            .json(json!({"views": 3}))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["views"], 3);
+        app.get("/api/v1/posts")
+            .header("X-Tenant-ID", "t-1")
+            .await
+            .assert_ok();
+
+        // Record function at `/{table}/{id}/{fn}`.
+        let res = app
+            .post(format!("/api/v1/posts/{id}/approve"))
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .json(json!({}))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["id"], id);
+        assert_eq!(res.json()["data"]["approved_title"], "approved");
+
+        // Tenant isolation holds on the bare record path too.
+        let res = app
+            .post(format!("/api/v1/posts/{id}/approve"))
+            .header("X-Tenant-ID", "t-2")
+            .header("X-Test-Principal", "intruder")
+            .json(json!({}))
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+
+        // upsert / bulk / restore / force keep their built-in meaning.
+        let res = app
+            .post("/api/v1/posts/upsert")
+            .header("X-Tenant-ID", "t-1")
+            .json(json!({"id": id, "title": "upserted"}))
+            .await;
+        assert!(res.status().as_u16() < 300, "upsert: {}", res.json());
+        assert_eq!(
+            stored_row(&app, "t-1", id).await.unwrap()["title"],
+            "upserted"
+        );
+
+        let res = app
+            .post("/api/v1/posts/bulk/create")
+            .header("X-Tenant-ID", "t-1")
+            .json(json!([{"title": "B1"}, {"title": "B2"}]))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["meta"]["affected"], 2);
+        let res = app
+            .post("/api/v1/posts/bulk")
+            .header("X-Tenant-ID", "t-1")
+            .json(json!([{"title": "B3"}]))
+            .await;
+        res.assert_ok();
+
+        app.delete(format!("/api/v1/posts/{id}"))
+            .header("X-Tenant-ID", "t-1")
+            .await
+            .assert_ok();
+        let res = app
+            .post(format!("/api/v1/posts/{id}/restore"))
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["id"], id);
+        let res = app
+            .delete(format!("/api/v1/posts/{id}/force"))
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        res.assert_ok();
+        assert!(stored_row(&app, "t-1", id).await.is_none());
+
+        // Unknown names under the bare paths are 404 envelopes, not shadowed CRUD.
+        let res = app
+            .get("/api/v1/posts/7/nope")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+        // Unsupported verbs on `/{table}` are a 405 envelope.
+        let res = app
+            .delete("/api/v1/posts")
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        assert_envelope_error(&res, 405, 10000);
+    }
+
+    #[laravel::test]
+    async fn rpc_prefix_paths_do_not_collide_with_builtin_routes() {
+        let app = rpc_app("rpc");
+        // With a prefix, `/{table}/export` is not a function: it is a show of id `export`.
+        let res = app
+            .get("/api/v1/posts/export")
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_envelope_error(&res, 404, 10009);
+        // `rpc` is reserved: never a table.
+        let res = app.get("/api/v1/rpc").header("X-Tenant-ID", "t-1").await;
+        res.assert_status(404);
+        // Bulk still routes.
+        app.post("/api/v1/posts/bulk/create")
+            .header("X-Tenant-ID", "t-1")
+            .json(json!([{"title": "B1"}]))
+            .await
+            .assert_ok();
+    }
+}

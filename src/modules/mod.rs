@@ -2,3 +2,4 @@
 
 #[cfg(feature = "bulk")]
 pub mod bulk;
+pub mod rpc;

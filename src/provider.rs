@@ -6,12 +6,14 @@ use laravel::foundation::ServiceProvider;
 use crate::config::SpRecordConfig;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::MetaRegistry;
+use crate::modules::rpc::{RpcFunction, RpcRegistry};
 use crate::schema::{SpModelSchema, TableRegistry, TableSchema};
 
 #[derive(Debug, Default, Clone)]
 pub struct SpApiRegistry {
     tables: Vec<String>,
     table_registry: TableRegistry,
+    rpc: RpcRegistry,
 }
 
 impl SpApiRegistry {
@@ -42,6 +44,33 @@ impl SpApiRegistry {
 
     pub fn table_registry(&self) -> &TableRegistry {
         &self.table_registry
+    }
+
+    /// Registers a global function at `/{api}/{rpc_prefix}/{name}` (PHP `#[RecordGlobalFunction]`).
+    /// `name` may hold `{param}` placeholders, e.g. `reports/{year}`.
+    pub fn register_global_fn(
+        &mut self,
+        name: impl Into<String>,
+        function: RpcFunction,
+    ) -> &mut Self {
+        self.rpc.register_global(name, function);
+        self
+    }
+
+    /// Registers a table function at `/{api}/{table}/{rpc_prefix}/{name}` and
+    /// `/{api}/{table}/{id}/{rpc_prefix}/{name}` (PHP `#[RecordFunction]`).
+    pub fn register_table_fn(
+        &mut self,
+        table: impl Into<String>,
+        name: impl Into<String>,
+        function: RpcFunction,
+    ) -> &mut Self {
+        self.rpc.register_table(table, name, function);
+        self
+    }
+
+    pub fn rpc_registry(&self) -> &RpcRegistry {
+        &self.rpc
     }
 }
 
@@ -80,6 +109,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
         app.instance(self.registry.clone());
         app.instance(self.registry.table_registry().clone());
         app.instance(self.meta_registry.clone());
+        app.instance(self.registry.rpc_registry().clone());
         app.instance(RecordService::new(
             InMemoryRecordStore::new(),
             self.registry.table_registry().clone(),

@@ -56,7 +56,7 @@ pub(crate) fn write_options_from_headers(
     }
 }
 
-fn parse_path_id(raw: &str, schema: &TableSchema) -> Value {
+pub(crate) fn parse_path_id(raw: &str, schema: &TableSchema) -> Value {
     if schema.id_type == IdType::Integer
         && let Ok(n) = raw.parse::<i64>()
     {
@@ -101,6 +101,22 @@ pub(crate) fn guard_reserved(
         );
     }
     Ok(())
+}
+
+/// `GET /{table}`: list placeholder (the listing engine is mounted by a later task).
+pub(crate) fn index(
+    table: &str,
+    service: &RecordService<InMemoryRecordStore>,
+    meta: &MetaRegistry,
+    request_id: String,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    guard_reserved(table, config, &request_id)?;
+    let schema = service
+        .registry()
+        .get(table)
+        .map_err(|e| e.with_request_id(request_id.clone()))?;
+    Ok(ApiResponse::ok(json!({ "table": schema.name }), request_id).with_meta_registry(meta))
 }
 
 /// `GET /{table}/{id}`

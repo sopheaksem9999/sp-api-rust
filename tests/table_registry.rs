@@ -193,7 +193,12 @@ async fn provider_registers_tables_and_enforces_reserved_route_precedence() {
     // Docs & RPC literal routes -> 200
     app.get("/api/v1/docs/openapi").await.assert_ok();
     app.get("/api/v1/docs/openapi.json").await.assert_ok();
-    app.post("/api/v1/rpc/ping").await.assert_ok();
+    // The RPC literal wins over `{table}`: an unregistered function is the function 404,
+    // never "Dynamic Table [rpc] not found".
+    let rpc = app.post("/api/v1/rpc/ping").await;
+    rpc.assert_status(404);
+    assert_eq!(rpc.json()["error_code"], 10009);
+    assert_eq!(rpc.json()["message"], "Function 'ping' not found");
 
     // Prefixed table name `mcp_logs` hits `{table}` wildcard -> 200
     let mcp_logs = app.get("/api/v1/mcp_logs").await;

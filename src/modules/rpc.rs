@@ -1,0 +1,941 @@
+//! `rpc` module: global and table-level custom functions.
+//!
+//! Routes (see [`crate::http::router::register_api_routes`]):
+//!
+//! - global: `ANY /{api}/{rpc_prefix}/{function}` (`ANY /{api}/{function}` when
+//!   `rpc_prefix == ""`);
+//! - table: `ANY /{api}/{table}/{rpc_prefix}/{function}`;
+//! - record: `ANY /{api}/{table}/{id}/{rpc_prefix}/{function}`.
+//!
+//! Dispatch follows PHP `HasFunctionOperations` / `RecordService::executeTableFunction`,
+//! `executeGlobalFunction` and `executeCustomFunction`:
+//!
+//! 1. table scopes resolve the table (`404`) and its tenant context (`422` / `10001` when
+//!    tenancy is on and the tenant header is missing);
+//! 2. the function is looked up by exact name, then by `{param}` pattern in registration
+//!    order (`404` / `10009` "Function 'x' not found[ for table 't']");
+//! 3. non-public functions need an authenticated principal (`401` / `10002`
+//!    "Authentication required");
+//! 4. the request method must be one the function allows (`405` / `10000`);
+//! 5. the handler's `Ok(value)` is wrapped in the standard envelope as `data`; an `Err` is
+//!    rendered as its own envelope.
+//!
+//! The tenant comes **only** from the tenant header and the caller **only** from the
+//! [`AuthenticatedPrincipal`] request extension; body fields such as `tenant_id` and
+//! headers such as `X-Actor-Id` are never consulted. A record-scoped call first loads the
+//! record through [`RecordService::show`] scoped to that tenant, so a caller can never run a
+//! record function against another tenant's row (it answers `404`). The handler gets the
+//! row with hidden columns stripped as [`RpcContext::record`].
+//!
+//! Deferred: per-function permissions (`pmsName`, SPAPI-31), result caching and cache
+//! invalidation (`disableCache` / `cacheTTL` / `clearCacheTables`, SPAPI-32), and
+//! per-function middleware.
+
+#![allow(clippy::result_large_err, clippy::too_many_arguments)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use laravel::axum::body::Bytes;
+use laravel::axum::extract::rejection::JsonRejection;
+use laravel::axum::extract::{Extension, FromRequest, FromRequestParts, Json, Query, Request};
+use laravel::axum::http::request::Parts;
+use laravel::axum::http::{HeaderMap, Method, header};
+use laravel::container::Inject;
+use laravel::routing::Params;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::config::SpRecordConfig;
+use crate::crud::sanitize;
+use crate::crud::service::{InMemoryRecordStore, RecordService};
+use crate::crud::validation::WriteOptions;
+use crate::envelope::{ApiResponse, MetaRegistry};
+use crate::error::{HttpErrorCode, SpApiError};
+use crate::http::handlers::records::{
+    self, AuthenticatedPrincipal, guard_reserved, header_str, parse_path_id, request_id_from_ext,
+};
+use crate::http::middleware::RequestId;
+
+/// Methods a function accepts unless it narrows them with [`RpcFunction::methods`]
+/// (the verbs PHP mounts the function routes for).
+const DEFAULT_METHODS: [Method; 5] = [
+    Method::GET,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+];
+
+/// Tenant of the call, read from the configured tenant header (`X-Tenant-ID` by default).
+/// Never taken from the request body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TenantId(pub Option<String>);
+
+impl TenantId {
+    pub fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// Authenticated caller, taken from the [`AuthenticatedPrincipal`] request extension an auth
+/// layer sets. Client headers such as `X-Actor-Id` are never trusted.
+///
+/// Also an extractor for host handlers: `AuthUser` rejects an unauthenticated request with
+/// the `401` / `10002` envelope, `Option<AuthUser>` never rejects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthUser {
+    pub id: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
+    type Rejection = laravel::http::Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<AuthenticatedPrincipal>() {
+            Some(principal) => Ok(Self {
+                id: principal.id.clone(),
+            }),
+            None => {
+                let request_id = parts
+                    .extensions
+                    .get::<RequestId>()
+                    .map(|id| id.as_str().to_owned())
+                    .unwrap_or_default();
+                Err(laravel::http::IntoResponse::into_response(unauthenticated(
+                    request_id,
+                )))
+            }
+        }
+    }
+}
+
+impl<S: Send + Sync> laravel::axum::extract::OptionalFromRequestParts<S> for AuthUser {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        Ok(parts
+            .extensions
+            .get::<AuthenticatedPrincipal>()
+            .map(|principal| Self {
+                id: principal.id.clone(),
+            }))
+    }
+}
+
+/// Everything a function handler gets about its call.
+pub struct RpcContext {
+    /// The function name as requested (decoded), e.g. `export` or `reports/2026`.
+    pub function: String,
+    /// Values bound by `{param}` segments of a pattern name such as `reports/{year}`.
+    pub params: BTreeMap<String, String>,
+    /// Table of a table- or record-scoped call.
+    pub table: Option<String>,
+    /// Record id of a record-scoped call, typed by the table's `id_type`.
+    pub id: Option<Value>,
+    /// The record of a record-scoped call, loaded within the caller's tenant, hidden
+    /// columns and `deleted_at` stripped.
+    pub record: Option<Value>,
+    pub method: Method,
+    /// Query string parameters (the last value wins for a repeated key).
+    pub query: BTreeMap<String, String>,
+    /// JSON body; `Null` when the body is empty or not JSON.
+    pub body: Value,
+    /// Raw body bytes, for handlers that accept non-JSON payloads.
+    pub raw_body: Bytes,
+    pub headers: HeaderMap,
+    pub tenant: TenantId,
+    pub user: Option<AuthUser>,
+    pub request_id: String,
+    tenant_enabled: bool,
+    records: Inject<RecordService<InMemoryRecordStore>>,
+}
+
+impl RpcContext {
+    /// The application's [`RecordService`], for reads and writes from the handler.
+    pub fn records(&self) -> &RecordService<InMemoryRecordStore> {
+        &self.records
+    }
+
+    /// Write options scoped like CRUD routes: the header tenant and the authenticated
+    /// caller as the userstamp actor.
+    pub fn write_options(&self) -> WriteOptions {
+        WriteOptions {
+            override_timestamps: false,
+            tenant_enabled: self.tenant_enabled,
+            tenant_id: self.tenant.0.clone(),
+            actor_id: self.user.as_ref().map(|user| user.id.clone()),
+        }
+    }
+
+    /// A body field, falling back to the query string (PHP `$request->input()`).
+    pub fn input(&self, key: &str) -> Option<Value> {
+        self.body
+            .get(key)
+            .cloned()
+            .or_else(|| self.query.get(key).map(|v| Value::String(v.clone())))
+    }
+}
+
+impl fmt::Debug for RpcContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcContext")
+            .field("function", &self.function)
+            .field("params", &self.params)
+            .field("table", &self.table)
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("tenant", &self.tenant)
+            .field("user", &self.user)
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Boxed future a function handler returns.
+pub type RpcFuture = Pin<Box<dyn Future<Output = Result<Value, SpApiError>> + Send>>;
+/// Type-erased function handler.
+pub type RpcHandler = Arc<dyn Fn(RpcContext) -> RpcFuture + Send + Sync>;
+
+/// One registered function: its handler, accepted methods and whether it is public.
+///
+/// Functions are **not** public by default (PHP `isPublic = false`): a call without an
+/// authenticated principal answers `401`.
+#[derive(Clone)]
+pub struct RpcFunction {
+    handler: RpcHandler,
+    methods: Vec<Method>,
+    public: bool,
+    description: Option<String>,
+}
+
+impl RpcFunction {
+    pub fn new<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(RpcContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, SpApiError>> + Send + 'static,
+    {
+        Self {
+            handler: Arc::new(move |ctx| Box::pin(handler(ctx))),
+            methods: DEFAULT_METHODS.to_vec(),
+            public: false,
+            description: None,
+        }
+    }
+
+    /// Restricts the accepted methods (default `GET`, `POST`, `PUT`, `PATCH`, `DELETE`).
+    pub fn methods(mut self, methods: impl IntoIterator<Item = Method>) -> Self {
+        self.methods = methods.into_iter().collect();
+        self
+    }
+
+    /// `true` lets unauthenticated callers run the function.
+    pub fn public(mut self, public: bool) -> Self {
+        self.public = public;
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn allowed_methods(&self) -> &[Method] {
+        &self.methods
+    }
+
+    pub fn is_public(&self) -> bool {
+        self.public
+    }
+
+    pub fn description_text(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    fn allows(&self, method: &Method) -> bool {
+        let method = if method == Method::HEAD {
+            &Method::GET
+        } else {
+            method
+        };
+        self.methods.iter().any(|m| m == method)
+    }
+}
+
+impl fmt::Debug for RpcFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcFunction")
+            .field("methods", &self.methods)
+            .field("public", &self.public)
+            .field("description", &self.description)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Registered global and per-table functions, in registration order.
+///
+/// A name may hold `{param}` placeholders (`reports/{year}`, `export-{format}`); each matches
+/// one or more characters other than `/`. Exact names win over patterns; patterns are tried
+/// in registration order. Registering a name again replaces the earlier function.
+#[derive(Debug, Clone, Default)]
+pub struct RpcRegistry {
+    global: Vec<(String, RpcFunction)>,
+    tables: BTreeMap<String, Vec<(String, RpcFunction)>>,
+}
+
+/// A function resolved for a requested name, with its bound pattern parameters.
+#[derive(Debug, Clone)]
+pub struct ResolvedFunction {
+    pub function: RpcFunction,
+    pub params: BTreeMap<String, String>,
+}
+
+impl RpcRegistry {
+    pub fn register_global(&mut self, name: impl Into<String>, function: RpcFunction) -> &mut Self {
+        upsert_entry(&mut self.global, name.into(), function);
+        self
+    }
+
+    pub fn register_table(
+        &mut self,
+        table: impl Into<String>,
+        name: impl Into<String>,
+        function: RpcFunction,
+    ) -> &mut Self {
+        upsert_entry(
+            self.tables.entry(table.into()).or_default(),
+            name.into(),
+            function,
+        );
+        self
+    }
+
+    pub fn global_names(&self) -> impl Iterator<Item = &str> {
+        self.global.iter().map(|(name, _)| name.as_str())
+    }
+
+    pub fn table_names(&self, table: &str) -> impl Iterator<Item = &str> {
+        self.tables
+            .get(table)
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name.as_str())
+    }
+
+    pub fn find_global(&self, requested: &str) -> Option<ResolvedFunction> {
+        resolve(&self.global, requested)
+    }
+
+    pub fn find_table(&self, table: &str, requested: &str) -> Option<ResolvedFunction> {
+        resolve(self.tables.get(table)?, requested)
+    }
+}
+
+fn upsert_entry(entries: &mut Vec<(String, RpcFunction)>, name: String, function: RpcFunction) {
+    match entries.iter_mut().find(|(existing, _)| *existing == name) {
+        Some(slot) => slot.1 = function,
+        None => entries.push((name, function)),
+    }
+}
+
+fn resolve(entries: &[(String, RpcFunction)], requested: &str) -> Option<ResolvedFunction> {
+    if requested.is_empty() {
+        return None;
+    }
+    if let Some((_, function)) = entries.iter().find(|(name, _)| name == requested) {
+        return Some(ResolvedFunction {
+            function: function.clone(),
+            params: BTreeMap::new(),
+        });
+    }
+    entries
+        .iter()
+        .filter(|(name, _)| name.contains('{'))
+        .find_map(|(name, function)| {
+            match_pattern(name, requested).map(|params| ResolvedFunction {
+                function: function.clone(),
+                params,
+            })
+        })
+}
+
+enum Token<'a> {
+    Literal(&'a str),
+    Param(&'a str),
+}
+
+fn tokenize(pattern: &str) -> Vec<Token<'_>> {
+    let mut tokens = Vec::new();
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        match rest.find('{') {
+            Some(start) => {
+                let Some(len) = rest[start..].find('}') else {
+                    tokens.push(Token::Literal(rest));
+                    break;
+                };
+                if start > 0 {
+                    tokens.push(Token::Literal(&rest[..start]));
+                }
+                tokens.push(Token::Param(&rest[start + 1..start + len]));
+                rest = &rest[start + len + 1..];
+            }
+            None => {
+                tokens.push(Token::Literal(rest));
+                break;
+            }
+        }
+    }
+    tokens
+}
+
+/// Matches `requested` against a `{param}` pattern the way PHP's
+/// `extractRouteParamsFromFunctionPattern` regex does (`{x}` is `([^/]+)`, anchored).
+fn match_pattern(pattern: &str, requested: &str) -> Option<BTreeMap<String, String>> {
+    fn go<'a>(tokens: &[Token<'a>], s: &str, out: &mut Vec<(&'a str, String)>) -> bool {
+        match tokens.split_first() {
+            None => s.is_empty(),
+            Some((Token::Literal(lit), rest)) => s
+                .strip_prefix(lit)
+                .is_some_and(|remaining| go(rest, remaining, out)),
+            Some((Token::Param(name), rest)) => {
+                let max = s.find('/').unwrap_or(s.len());
+                for end in (1..=max).rev().filter(|end| s.is_char_boundary(*end)) {
+                    out.push((name, s[..end].to_owned()));
+                    if go(rest, &s[end..], out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+                false
+            }
+        }
+    }
+
+    let tokens = tokenize(pattern);
+    let mut out = Vec::new();
+    go(&tokens, requested, &mut out).then(|| {
+        out.into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// Which route a call came through.
+#[derive(Debug, Clone, Copy)]
+enum Scope<'a> {
+    Global,
+    Table(&'a str),
+    Record(&'a str, &'a str),
+}
+
+fn unauthenticated(request_id: String) -> SpApiError {
+    SpApiError::new(401, HttpErrorCode::InvalidAccess, "Authentication required")
+        .with_request_id(request_id)
+}
+
+fn method_not_allowed(request_id: &str) -> SpApiError {
+    SpApiError::from_package_status(405, request_id.to_owned()).expect("405 is mapped")
+}
+
+fn function_not_found(function: &str, table: Option<&str>, request_id: &str) -> SpApiError {
+    let message = match table {
+        Some(table) => format!("Function '{function}' not found for table '{table}'"),
+        None => format!("Function '{function}' not found"),
+    };
+    SpApiError::new(404, HttpErrorCode::ResourceNotFound, message)
+        .with_request_id(request_id.to_owned())
+}
+
+/// Reads the body as JSON when it is JSON (or untyped); a malformed JSON body is the
+/// `422` / `10004` envelope like the CRUD routes.
+fn parse_body(headers: &HeaderMap, bytes: &Bytes, request_id: &str) -> Result<Value, SpApiError> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let declared_json = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("application/json") || ct.contains("+json"));
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => Ok(value),
+        Err(_) if declared_json || content_type.is_none() => Err(SpApiError::new(
+            422,
+            HttpErrorCode::InvalidRequest,
+            "Malformed JSON request body.",
+        )
+        .with_request_id(request_id.to_owned())),
+        Err(_) => Ok(Value::Null),
+    }
+}
+
+async fn dispatch(
+    scope: Scope<'_>,
+    requested: &str,
+    rpc: &RpcRegistry,
+    service: Inject<RecordService<InMemoryRecordStore>>,
+    meta: &MetaRegistry,
+    request_id: String,
+    principal: Option<AuthenticatedPrincipal>,
+    request: Request,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    let tenant = TenantId(header_str(request.headers(), &config.tenant_header).map(str::to_owned));
+    let tenant_enabled = config.enable_tenant_id || tenant.is_some();
+
+    // 1. Table scopes: the table must exist and its tenant context must resolve.
+    let table = match scope {
+        Scope::Global => None,
+        Scope::Table(table) | Scope::Record(table, _) => Some(table),
+    };
+    let schema = match table {
+        Some(table) => {
+            guard_reserved(table, config, &request_id)?;
+            let schema = service
+                .registry()
+                .get(table)
+                .map_err(|e| e.with_request_id(request_id.clone()))?
+                .clone();
+            if tenant_enabled && schema.tenant_column.is_some() && !tenant.is_some() {
+                return Err(SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidTenantId,
+                    "Tenant ID is required for tenant-scoped operation",
+                )
+                .with_request_id(request_id));
+            }
+            Some(schema)
+        }
+        None => None,
+    };
+
+    // 2. The function itself.
+    let resolved = match table {
+        Some(table) => rpc.find_table(table, requested),
+        None => rpc.find_global(requested),
+    }
+    .ok_or_else(|| function_not_found(requested, table, &request_id))?;
+
+    // 3. Authentication, 4. method.
+    let user = principal.map(|p| AuthUser { id: p.id });
+    if !resolved.function.public && user.is_none() {
+        return Err(unauthenticated(request_id));
+    }
+    let method = request.method().clone();
+    if !resolved.function.allows(&method) {
+        return Err(SpApiError::new(
+            405,
+            HttpErrorCode::GeneralError,
+            format!("Method '{method}' not allowed for this function"),
+        )
+        .with_request_id(request_id));
+    }
+
+    // Request inputs.
+    let query = Query::<BTreeMap<String, String>>::try_from_uri(request.uri())
+        .map(|Query(q)| q)
+        .map_err(|_| {
+            SpApiError::new(
+                422,
+                HttpErrorCode::InvalidRequest,
+                "Malformed query string.",
+            )
+            .with_request_id(request_id.clone())
+        })?;
+    let headers = request.headers().clone();
+    let raw_body = Bytes::from_request(request, &()).await.map_err(|_| {
+        SpApiError::new(
+            422,
+            HttpErrorCode::InvalidRequest,
+            "Unreadable request body.",
+        )
+        .with_request_id(request_id.clone())
+    })?;
+    let body = parse_body(&headers, &raw_body, &request_id)?;
+
+    // Record scope: load the row within the caller's tenant before the handler runs.
+    let (id, record) = match (scope, &schema) {
+        (Scope::Record(table, raw_id), Some(schema)) => {
+            let id = parse_path_id(raw_id, schema);
+            let opts = WriteOptions {
+                override_timestamps: false,
+                tenant_enabled,
+                tenant_id: tenant.0.clone(),
+                actor_id: None,
+            };
+            let row = service
+                .show(table, &id, &opts, false)
+                .await
+                .map_err(|e| e.with_request_id(request_id.clone()))?;
+            let row = sanitize::sanitize_record(row, schema, service.registry());
+            (Some(id), Some(row))
+        }
+        _ => (None, None),
+    };
+
+    let ctx = RpcContext {
+        function: requested.to_owned(),
+        params: resolved.params,
+        table: table.map(str::to_owned),
+        id,
+        record,
+        method,
+        query,
+        body,
+        raw_body,
+        headers,
+        tenant,
+        user,
+        request_id: request_id.clone(),
+        tenant_enabled,
+        records: service,
+    };
+
+    let data = (resolved.function.handler)(ctx)
+        .await
+        .map_err(|e| e.with_request_id(request_id.clone()))?;
+    Ok(ApiResponse::ok(data, request_id).with_meta_registry(meta))
+}
+
+fn principal_of(ext: Option<Extension<AuthenticatedPrincipal>>) -> Option<AuthenticatedPrincipal> {
+    ext.map(|Extension(p)| p)
+}
+
+/// `ANY /{rpc_prefix}/{*function}`
+pub async fn global(
+    Params(function): Params<String>,
+    rpc: Inject<RpcRegistry>,
+    service: Inject<RecordService<InMemoryRecordStore>>,
+    meta: Inject<MetaRegistry>,
+    req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    request: Request,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    let request_id = request_id_from_ext(req_id);
+    dispatch(
+        Scope::Global,
+        &function,
+        &rpc,
+        service,
+        &meta,
+        request_id,
+        principal_of(principal),
+        request,
+        config,
+    )
+    .await
+}
+
+/// `ANY /{table}/{rpc_prefix}/{*function}`
+pub async fn table(
+    Params((table, function)): Params<(String, String)>,
+    rpc: Inject<RpcRegistry>,
+    service: Inject<RecordService<InMemoryRecordStore>>,
+    meta: Inject<MetaRegistry>,
+    req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    request: Request,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    let request_id = request_id_from_ext(req_id);
+    dispatch(
+        Scope::Table(&table),
+        &function,
+        &rpc,
+        service,
+        &meta,
+        request_id,
+        principal_of(principal),
+        request,
+        config,
+    )
+    .await
+}
+
+/// `ANY /{table}/{id}/{rpc_prefix}/{*function}`
+pub async fn record(
+    Params((table, id, function)): Params<(String, String, String)>,
+    rpc: Inject<RpcRegistry>,
+    service: Inject<RecordService<InMemoryRecordStore>>,
+    meta: Inject<MetaRegistry>,
+    req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    request: Request,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    let request_id = request_id_from_ext(req_id);
+    dispatch(
+        Scope::Record(&table, &id),
+        &function,
+        &rpc,
+        service,
+        &meta,
+        request_id,
+        principal_of(principal),
+        request,
+        config,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// `rpc_prefix == ""`: functions share paths with CRUD, so one handler per path shape
+// decides. Static routes (`/{table}/upsert`, `/{table}/bulk[/...]`,
+// `/{table}/{id}/restore`, `/{table}/{id}/force`) are matched by the router first and never
+// reach these handlers, matching PHP's exclusions of `upsert`, `bulk`, `restore`, `force`.
+// ---------------------------------------------------------------------------
+
+async fn json_body(request: Request) -> Result<Json<Value>, JsonRejection> {
+    Json::<Value>::from_request(request, &()).await
+}
+
+/// `ANY /{segment}` without a prefix: a global function named `segment`, else
+/// `GET` list / `POST` create on table `segment`.
+pub async fn bare_root(
+    Params(segment): Params<String>,
+    rpc: Inject<RpcRegistry>,
+    service: Inject<RecordService<InMemoryRecordStore>>,
+    meta: Inject<MetaRegistry>,
+    req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    request: Request,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    let request_id = request_id_from_ext(req_id.clone());
+    if rpc.find_global(&segment).is_some() {
+        return dispatch(
+            Scope::Global,
+            &segment,
+            &rpc,
+            service,
+            &meta,
+            request_id,
+            principal_of(principal),
+            request,
+            config,
+        )
+        .await;
+    }
+    match *request.method() {
+        Method::GET | Method::HEAD => records::index(&segment, &service, &meta, request_id, config),
+        Method::POST => {
+            let headers = request.headers().clone();
+            let body = json_body(request).await;
+            records::create(
+                Params(segment),
+                service,
+                meta,
+                headers,
+                req_id,
+                principal,
+                body,
+                config,
+            )
+            .await
+        }
+        _ => Err(method_not_allowed(&request_id)),
+    }
+}
+
+/// `ANY /{table}/{segment}` without a prefix: a global function `table/segment`, else a
+/// table function `segment` (never a numeric id), else `GET` show / `PUT` update /
+/// `PATCH` patch / `DELETE` delete of record `segment`.
+pub async fn bare_table(
+    Params((table, segment)): Params<(String, String)>,
+    rpc: Inject<RpcRegistry>,
+    service: Inject<RecordService<InMemoryRecordStore>>,
+    meta: Inject<MetaRegistry>,
+    req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    request: Request,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    let request_id = request_id_from_ext(req_id.clone());
+    let full = format!("{table}/{segment}");
+    if rpc.find_global(&full).is_some() {
+        return dispatch(
+            Scope::Global,
+            &full,
+            &rpc,
+            service,
+            &meta,
+            request_id,
+            principal_of(principal),
+            request,
+            config,
+        )
+        .await;
+    }
+    let numeric = segment.bytes().all(|b| b.is_ascii_digit());
+    if !numeric && rpc.find_table(&table, &segment).is_some() {
+        return dispatch(
+            Scope::Table(&table),
+            &segment,
+            &rpc,
+            service,
+            &meta,
+            request_id,
+            principal_of(principal),
+            request,
+            config,
+        )
+        .await;
+    }
+
+    let headers = request.headers().clone();
+    let params = Params((table, segment));
+    match request.method().clone() {
+        Method::GET | Method::HEAD => {
+            records::show(params, service, meta, headers, req_id, config).await
+        }
+        Method::PUT => {
+            let body = json_body(request).await;
+            records::update(
+                params, service, meta, headers, req_id, principal, body, config,
+            )
+            .await
+        }
+        Method::PATCH => {
+            let body = json_body(request).await;
+            records::patch(
+                params, service, meta, headers, req_id, principal, body, config,
+            )
+            .await
+        }
+        Method::DELETE => {
+            records::delete(params, service, meta, headers, req_id, principal, config).await
+        }
+        _ => Err(method_not_allowed(&request_id)),
+    }
+}
+
+/// `ANY /{table}/{segment}/{*rest}` without a prefix: a global function
+/// `table/segment/rest`, else a table function `segment/rest`, else the record function
+/// `rest` on record `segment`.
+pub async fn bare_record(
+    Params((table, segment, rest)): Params<(String, String, String)>,
+    rpc: Inject<RpcRegistry>,
+    service: Inject<RecordService<InMemoryRecordStore>>,
+    meta: Inject<MetaRegistry>,
+    req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    request: Request,
+    config: &SpRecordConfig,
+) -> Result<ApiResponse<Value>, SpApiError> {
+    let request_id = request_id_from_ext(req_id);
+    let principal = principal_of(principal);
+    let full = format!("{table}/{segment}/{rest}");
+    if rpc.find_global(&full).is_some() {
+        return dispatch(
+            Scope::Global,
+            &full,
+            &rpc,
+            service,
+            &meta,
+            request_id,
+            principal,
+            request,
+            config,
+        )
+        .await;
+    }
+    let table_level = format!("{segment}/{rest}");
+    if segment != "upsert" && segment != "bulk" && rpc.find_table(&table, &table_level).is_some() {
+        return dispatch(
+            Scope::Table(&table),
+            &table_level,
+            &rpc,
+            service,
+            &meta,
+            request_id,
+            principal,
+            request,
+            config,
+        )
+        .await;
+    }
+    dispatch(
+        Scope::Record(&table, &segment),
+        &rest,
+        &rpc,
+        service,
+        &meta,
+        request_id,
+        principal,
+        request,
+        config,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(params: Option<BTreeMap<String, String>>) -> Option<Vec<(String, String)>> {
+        params.map(|p| p.into_iter().collect())
+    }
+
+    #[test]
+    fn patterns_bind_whole_and_partial_segments() {
+        assert_eq!(
+            names(match_pattern("reports/{year}", "reports/2026")),
+            Some(vec![("year".into(), "2026".into())])
+        );
+        assert_eq!(
+            names(match_pattern("export-{format}", "export-csv")),
+            Some(vec![("format".into(), "csv".into())])
+        );
+        assert_eq!(
+            names(match_pattern("{a}/x/{b}", "1/x/2")),
+            Some(vec![("a".into(), "1".into()), ("b".into(), "2".into())])
+        );
+        assert!(match_pattern("reports/{year}", "reports/2026/q1").is_none());
+        assert!(match_pattern("reports/{year}", "reports/").is_none());
+        assert!(match_pattern("reports", "reports/2026").is_none());
+    }
+
+    #[test]
+    fn exact_names_win_over_patterns_and_reregistering_replaces() {
+        let tag = |t: &'static str| RpcFunction::new(move |_| async move { Ok(Value::from(t)) });
+        let mut reg = RpcRegistry::default();
+        reg.register_global("reports/{year}", tag("pattern"));
+        reg.register_global("reports/latest", tag("exact"));
+        reg.register_global("reports/latest", tag("exact").public(true));
+        assert_eq!(reg.global_names().count(), 2);
+        let exact = reg.find_global("reports/latest").unwrap();
+        assert!(exact.function.is_public());
+        assert!(exact.params.is_empty());
+        assert_eq!(
+            reg.find_global("reports/2026").unwrap().params["year"],
+            "2026"
+        );
+        assert!(reg.find_global("").is_none());
+        assert!(reg.find_table("posts", "reports/2026").is_none());
+    }
+
+    #[test]
+    fn head_counts_as_get_for_method_checks() {
+        let f = RpcFunction::new(|_| async { Ok(Value::Null) }).methods([Method::GET]);
+        assert!(f.allows(&Method::HEAD));
+        assert!(!f.allows(&Method::POST));
+    }
+}
