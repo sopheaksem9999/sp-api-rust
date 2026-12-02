@@ -4,6 +4,7 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::config::SpRecordConfig;
+use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::MetaRegistry;
 use crate::schema::{SpModelSchema, TableRegistry, TableSchema};
 
@@ -79,6 +80,10 @@ impl ServiceProvider for SpApiRustServiceProvider {
         app.instance(self.registry.clone());
         app.instance(self.registry.table_registry().clone());
         app.instance(self.meta_registry.clone());
+        app.instance(RecordService::new(
+            InMemoryRecordStore::new(),
+            self.registry.table_registry().clone(),
+        ));
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

@@ -1,3 +1,4 @@
+pub mod handlers;
 pub mod middleware;
 pub mod package_error;
 pub mod router;

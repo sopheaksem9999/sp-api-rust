@@ -10,6 +10,7 @@ pub mod http;
 pub mod provider;
 pub mod query;
 pub mod schema;
+pub mod triggers;
 
 pub use config::{
     SpAttachmentsConfig, SpAuditConfig, SpMcpConfig, SpPermissionsConfig, SpRecordConfig,

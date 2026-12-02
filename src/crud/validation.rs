@@ -68,6 +68,12 @@ impl RecordPayloadExtractor {
             if schema.columns.get(key).is_some_and(|col| col.read_only) {
                 return false;
             }
+            if opts.tenant_enabled
+                && matches!(action, WriteAction::Update | WriteAction::Patch)
+                && schema.tenant_column.as_deref() == Some(key.as_str())
+            {
+                return false;
+            }
             true
         });
 

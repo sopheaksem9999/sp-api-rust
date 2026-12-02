@@ -225,3 +225,400 @@ fn optimistic_concurrency_returns_409_10016_with_current_record_on_mismatch() {
         .expect_err("malformed If-Match must fail with 412");
     assert_eq!(err_bad.status_code(), 412);
 }
+
+#[test]
+fn extractor_strips_tenant_column_on_update_and_patch() {
+    let schema = posts_schema();
+    let opts = WriteOptions {
+        override_timestamps: false,
+        tenant_enabled: true,
+        tenant_id: Some("t-1".to_owned()),
+        actor_id: Some("user-42".to_owned()),
+    };
+
+    let updated = RecordPayloadExtractor::extract(
+        json!({"title": "New", "tenant_id": "t-evil"}),
+        &schema,
+        WriteAction::Update,
+        &opts,
+    )
+    .expect("update should extract");
+    assert!(!updated.contains_key("tenant_id"));
+
+    let patched = RecordPayloadExtractor::extract(
+        json!({"title": "New", "tenant_id": "t-evil"}),
+        &schema,
+        WriteAction::Patch,
+        &opts,
+    )
+    .expect("patch should extract");
+    assert!(!patched.contains_key("tenant_id"));
+}
+
+#[tokio::test]
+async fn nested_write_unauthorized_child_table_returns_403_and_rolls_back_parent() {
+    use std::sync::Arc;
+    use sp_api_rust::crud::nested::NestedWriteAuthorizer;
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::{RelationDef, RelationKind, TableRegistry};
+
+    let mut registry = TableRegistry::default();
+    let posts = posts_schema().relation(RelationDef::new(
+        "comments",
+        RelationKind::HasMany,
+        "comments",
+        "post_id",
+        "id",
+    ));
+    let comments = TableSchema::new("comments")
+        .tenant("tenant_id")
+        .auth_write(false)
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("post_id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("body", ColumnType::String).nullable(false));
+
+    registry.register_table(posts);
+    registry.register_table(comments);
+
+    let store = InMemoryRecordStore::new();
+    let service = RecordService::new(store.clone(), registry)
+        .with_authorizer(Arc::new(|table, _opts| table != "comments"));
+
+    let opts = WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some("t-1".to_owned()),
+        actor_id: Some("user-1".to_owned()),
+        ..Default::default()
+    };
+
+    let payload = json!({
+        "title": "Parent Post",
+        "views": 1,
+        "comments": [
+            { "body": "Child comment" }
+        ]
+    });
+
+    let err = service
+        .create("posts", payload, &opts)
+        .await
+        .expect_err("unauthorized child table must fail with 403");
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(err.error_code(), HttpErrorCode::PermissionDenied);
+
+    // Parent must be rolled back
+    assert_eq!(store.count("posts").await, 0);
+    assert_eq!(store.count("comments").await, 0);
+
+    // Also verify NestedWriteAuthorizer directly when auth_write == false
+    let mut reg2 = TableRegistry::default();
+    reg2.register_table(posts_schema().relation(RelationDef::new(
+        "comments",
+        RelationKind::HasMany,
+        "comments",
+        "post_id",
+        "id",
+    )));
+    reg2.register_table(TableSchema::new("comments").auth_write(false));
+    let auth_err = NestedWriteAuthorizer::authorize(
+        reg2.get("posts").unwrap(),
+        &json!({"title": "A", "comments": [{"body": "x"}]}),
+        &reg2,
+        &opts,
+        None,
+    )
+    .expect_err("auth_write=false child must be 403");
+    assert_eq!(auth_err.status_code(), 403);
+}
+
+#[tokio::test]
+async fn record_service_soft_delete_restore_force_delete_and_userstamps() {
+    use std::sync::{Arc, Mutex};
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+    use sp_api_rust::triggers::RecordEvent;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(posts_schema());
+
+    let events: Arc<Mutex<Vec<RecordEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_clone = Arc::clone(&events);
+
+    let store = InMemoryRecordStore::new();
+    let service = RecordService::new(store.clone(), registry).with_event_sink(Arc::new(move |ev| {
+        events_clone.lock().unwrap().push(ev);
+    }));
+
+    let opts_creator = WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some("t-1".to_owned()),
+        actor_id: Some("creator-1".to_owned()),
+        ..Default::default()
+    };
+    let created = service
+        .create("posts", json!({"title": "Lifecycle", "views": 5}), &opts_creator)
+        .await
+        .expect("create should succeed");
+    let id = created["id"].clone();
+    assert_eq!(created["created_by"], "creator-1");
+    assert_eq!(created["updated_by"], "creator-1");
+
+    // Soft delete sets deleted_at & deleted_by
+    let opts_deleter = WriteOptions {
+        actor_id: Some("deleter-2".to_owned()),
+        ..opts_creator.clone()
+    };
+    let deleted = service
+        .delete("posts", &id, &opts_deleter, None)
+        .await
+        .expect("soft delete should succeed");
+    assert!(deleted["deleted_at"].is_string());
+    assert_eq!(deleted["deleted_by"], "deleter-2");
+
+    // show without trashed returns 404
+    let missing = service
+        .show("posts", &id, &opts_creator, false)
+        .await
+        .expect_err("soft-deleted record should be hidden");
+    assert_eq!(missing.status_code(), 404);
+
+    // Restore clears deleted_at and sets updated_by
+    let opts_restorer = WriteOptions {
+        actor_id: Some("restorer-3".to_owned()),
+        ..opts_creator.clone()
+    };
+    let restored = service
+        .restore("posts", &id, &opts_restorer)
+        .await
+        .expect("restore should succeed");
+    assert!(restored.get("deleted_at").is_none() || restored["deleted_at"].is_null());
+    assert_eq!(restored["updated_by"], "restorer-3");
+
+    // Force delete removes permanently
+    service
+        .force_delete("posts", &id, &opts_deleter)
+        .await
+        .expect("force delete should succeed");
+    let gone = service
+        .show("posts", &id, &opts_creator, true)
+        .await
+        .expect_err("force-deleted record must be gone even with trashed");
+    assert_eq!(gone.status_code(), 404);
+
+    let recorded = events.lock().unwrap();
+    assert!(matches!(recorded[0], RecordEvent::RecordCreated { .. }));
+    assert!(matches!(recorded[1], RecordEvent::RecordDeleted { .. }));
+    assert!(matches!(recorded[2], RecordEvent::RecordRestored { .. }));
+    assert!(matches!(recorded[3], RecordEvent::RecordForceDeleted { .. }));
+}
+
+#[tokio::test]
+async fn record_service_upsert_and_triggers_work() {
+    use std::sync::{Arc, Mutex};
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::error::SpApiError;
+    use sp_api_rust::schema::{IdType, TableRegistry};
+    use sp_api_rust::triggers::{RecordTrigger, TriggerFuture};
+
+    struct SlugTrigger {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RecordTrigger for SlugTrigger {
+        fn before_create<'a>(
+            &'a self,
+            table: &'a str,
+            data: &'a mut serde_json::Map<String, Value>,
+        ) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                self.log.lock().unwrap().push(format!("before_create:{table}"));
+                if let Some(title) = data.get("title").and_then(Value::as_str) {
+                    data.insert("title".to_owned(), Value::String(format!("{title} [triggered]")));
+                }
+                Ok(())
+            })
+        }
+
+        fn after_create<'a>(&'a self, table: &'a str, record: &'a Value) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("after_create:{table}:{}", record["id"]));
+                Ok(())
+            })
+        }
+
+        fn before_update<'a>(
+            &'a self,
+            _table: &'a str,
+            _id: &'a Value,
+            data: &'a mut serde_json::Map<String, Value>,
+        ) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                if data.get("title").and_then(Value::as_str) == Some("forbidden") {
+                    return Err(SpApiError::new(
+                        422,
+                        HttpErrorCode::InvalidRequest,
+                        "Title forbidden by trigger",
+                    ));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let mut registry = TableRegistry::default();
+    let items_schema = TableSchema::new("items")
+        .id_type(IdType::Uuid)
+        .tenant("tenant_id")
+        .userstamps(true)
+        .column(ColumnDef::new("id", ColumnType::Uuid).nullable(false))
+        .column(ColumnDef::new("code", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("title", ColumnType::String).nullable(false));
+    registry.register_table(items_schema);
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let store = InMemoryRecordStore::new();
+    let mut service = RecordService::new(store, registry);
+    service.register_trigger(
+        "items",
+        Arc::new(SlugTrigger {
+            log: Arc::clone(&log),
+        }),
+    );
+
+    let opts = WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some("t-1".to_owned()),
+        actor_id: Some("u-1".to_owned()),
+        ..Default::default()
+    };
+
+    // Upsert batch: inserts two UUID records
+    let res = service
+        .upsert(
+            "items",
+            json!([
+                {"code": "A1", "title": "First"},
+                {"code": "A2", "title": "Second"}
+            ]),
+            &["code".to_owned()],
+            &opts,
+        )
+        .await
+        .expect("batch upsert should succeed");
+    assert_eq!(res.records.len(), 2);
+    assert!(res.records[0]["id"].as_str().unwrap().len() >= 32);
+    assert_eq!(res.records[0]["title"], "First [triggered]");
+
+    // Upsert existing code A1 updates it
+    let res2 = service
+        .upsert(
+            "items",
+            json!({"code": "A1", "title": "First Updated"}),
+            &["code".to_owned()],
+            &opts,
+        )
+        .await
+        .expect("single upsert update should succeed");
+    assert_eq!(res2.records.len(), 1);
+    assert_eq!(res2.records[0]["id"], res.records[0]["id"]);
+    assert_eq!(res2.records[0]["title"], "First Updated");
+
+    // before_update trigger can abort with 422
+    let err = service
+        .patch("items", &res.records[0]["id"], json!({"title": "forbidden"}), &opts, None)
+        .await
+        .expect_err("trigger should abort update");
+    assert_eq!(err.status_code(), 422);
+
+    let entries = log.lock().unwrap();
+    assert!(entries.iter().any(|e| e == "before_create:items"));
+    assert!(entries.iter().any(|e| e.starts_with("after_create:items:")));
+}
+
+#[laravel::test]
+async fn http_record_handlers_end_to_end() {
+    use laravel::testing::prelude::*;
+    use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+    use sp_api_rust::http::middleware::RequestIdMiddleware;
+    use sp_api_rust::http::router::register_api_routes;
+    use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::new(|reg| {
+                reg.register_table(
+                    posts_schema()
+                        .hidden(["secret_note"])
+                        .column(ColumnDef::new("secret_note", ColumnType::String)),
+                );
+            }));
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(RequestIdMiddleware);
+            middleware.append(PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let sp_cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| {
+                register_api_routes(route, &sp_cfg);
+            });
+        })
+        .create();
+
+    // POST /api/v1/posts -> 201 Created, strips hidden & deleted_at
+    let created = app
+        .post("/api/v1/posts")
+        .header("X-Tenant-ID", "t-1")
+        .json(json!({
+            "title": "Hello HTTP",
+            "views": 10,
+            "secret_note": "top-secret"
+        }))
+        .await;
+    created.assert_status(201);
+    let created_body = created.json();
+    assert_eq!(created_body["data"]["title"], "Hello HTTP");
+    assert!(created_body["data"].get("secret_note").is_none());
+    assert!(created_body["data"].get("deleted_at").is_none());
+    let id = created_body["data"]["id"].as_i64().unwrap();
+
+    // GET /api/v1/posts/{id} -> 200
+    let shown = app
+        .get(format!("/api/v1/posts/{id}"))
+        .header("X-Tenant-ID", "t-1")
+        .await;
+    shown.assert_ok();
+    assert_eq!(shown.json()["data"]["title"], "Hello HTTP");
+
+    // PATCH /api/v1/posts/{id} with stale If-Match -> 409
+    let conflict = app
+        .patch(format!("/api/v1/posts/{id}"))
+        .header("X-Tenant-ID", "t-1")
+        .header("If-Match", "W/\"999\"")
+        .json(json!({"title": "Stale"}))
+        .await;
+    conflict.assert_status(409);
+    assert_eq!(conflict.json()["error_code"], 10016);
+
+    // DELETE -> POST restore -> DELETE force
+    app.delete(format!("/api/v1/posts/{id}"))
+        .header("X-Tenant-ID", "t-1")
+        .await
+        .assert_ok();
+    app.post(format!("/api/v1/posts/{id}/restore"))
+        .header("X-Tenant-ID", "t-1")
+        .await
+        .assert_ok();
+    app.delete(format!("/api/v1/posts/{id}/force"))
+        .header("X-Tenant-ID", "t-1")
+        .await
+        .assert_ok();
+    app.get(format!("/api/v1/posts/{id}"))
+        .header("X-Tenant-ID", "t-1")
+        .await
+        .assert_status(404);
+}
