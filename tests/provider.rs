@@ -27,3 +27,33 @@ async fn default_record_config_is_loaded(app: Application) {
     assert_eq!(cfg.bulk_max, 1_000);
     assert!(!cfg.enable_tenant_id);
 }
+
+#[laravel::test]
+async fn env_and_host_config_override_defaults() {
+    let app = configure()
+        .with_envs([("SP_API_PREFIX", "api/v2"), ("SP_ENABLE_TENANT_ID", "true")])
+        .with_config(|config, _| {
+            config.section_mut::<SpRecordConfig>().default_per_page = 50;
+        })
+        .create();
+
+    let cfg = app.config().section::<SpRecordConfig>();
+    assert_eq!(cfg.api_prefix, "api/v2");
+    assert!(cfg.enable_tenant_id);
+    assert_eq!(cfg.default_per_page, 50);
+}
+
+#[laravel::test]
+async fn invalid_per_page_fails_at_boot() {
+    let err = configure()
+        .with_config(|config, _| {
+            config.section_mut::<SpRecordConfig>().default_per_page = 0;
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("boot should fail")
+        .to_string();
+
+    assert!(err.contains("SpApiRustServiceProvider"));
+}
