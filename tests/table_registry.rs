@@ -200,15 +200,16 @@ async fn provider_registers_tables_and_enforces_reserved_route_precedence() {
     assert_eq!(rpc.json()["error_code"], 10002);
     assert_eq!(rpc.json()["message"], "Authentication required");
 
-    // Prefixed table name `mcp_logs` hits `{table}` wildcard -> 200
+    // Prefixed table name `mcp_logs` hits the `{table}` list route -> 200 (empty page)
     let mcp_logs = app.get("/api/v1/mcp_logs").await;
     mcp_logs.assert_ok();
-    assert_eq!(mcp_logs.json()["data"]["table"], "mcp_logs");
+    assert_eq!(mcp_logs.json()["data"], serde_json::json!([]));
 
-    // Registered model `posts` hits `{table}` wildcard -> 200
+    // Registered model `posts` hits the `{table}` list route -> 200 (empty page)
     let posts = app.get("/api/v1/posts").await;
     posts.assert_ok();
-    assert_eq!(posts.json()["data"]["table"], "posts");
+    assert_eq!(posts.json()["data"], serde_json::json!([]));
+    assert_eq!(posts.json()["meta"]["next_cursor"], serde_json::Value::Null);
 
     // Unregistered table hits `{table}` wildcard -> 404 Dynamic Table [...] not found.
     let missing = app

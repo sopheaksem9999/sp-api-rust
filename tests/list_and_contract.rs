@@ -1052,3 +1052,772 @@ fn last_boundary_on_a_nullable_non_pk_cursor_column_opens_the_last_page() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 3: `RecordService::list` and `GET /{table}` over HTTP
+// ---------------------------------------------------------------------------
+
+mod http_list {
+    use laravel::testing::TestResponse;
+    use laravel::testing::prelude::*;
+    use serde_json::{Value, json};
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::crud::validation::WriteOptions;
+    use sp_api_rust::query::cursor::CursorToken;
+    use sp_api_rust::schema::{ColumnDef, ColumnType, RelationDef, RelationKind, TableSchema};
+
+    const REQ: &str = "x-request-id";
+
+    fn customers() -> TableSchema {
+        TableSchema::new("customers")
+            .tenant("tenant_id")
+            .soft_deletes(true)
+            .searchable(["name"])
+            .hidden(["api_token"])
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(true))
+            .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("total", ColumnType::Decimal).nullable(true))
+            .column(ColumnDef::new("api_token", ColumnType::String).nullable(true))
+            .column(
+                ColumnDef::new("secret", ColumnType::String)
+                    .nullable(true)
+                    .hidden(true),
+            )
+            .column(ColumnDef::new("created_at", ColumnType::DateTime).nullable(true))
+            .column(ColumnDef::new("updated_at", ColumnType::DateTime).nullable(true))
+            .column(ColumnDef::new("deleted_at", ColumnType::DateTime).nullable(true))
+            .relation(RelationDef::new(
+                "orders",
+                RelationKind::HasMany,
+                "orders",
+                "customer_id",
+                "id",
+            ))
+            .relation(RelationDef::new(
+                "tags",
+                RelationKind::BelongsToMany,
+                "tags",
+                "customer_id",
+                "id",
+            ))
+    }
+
+    fn orders() -> TableSchema {
+        TableSchema::new("orders")
+            .tenant("tenant_id")
+            .soft_deletes(true)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(true))
+            .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("customer_id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("amount", ColumnType::Integer).nullable(true))
+            .column(
+                ColumnDef::new("internal_code", ColumnType::String)
+                    .nullable(true)
+                    .hidden(true),
+            )
+            .column(ColumnDef::new("created_at", ColumnType::DateTime).nullable(true))
+            .column(ColumnDef::new("updated_at", ColumnType::DateTime).nullable(true))
+            .column(ColumnDef::new("deleted_at", ColumnType::DateTime).nullable(true))
+            .relation(RelationDef::new(
+                "customer",
+                RelationKind::BelongsTo,
+                "customers",
+                "customer_id",
+                "id",
+            ))
+    }
+
+    fn tags() -> TableSchema {
+        TableSchema::new("tags")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(true))
+            .column(ColumnDef::new("label", ColumnType::String).nullable(true))
+    }
+
+    /// App with tenancy required (`enable_tenant_id`), seeded through the service.
+    fn app_with(rpc_prefix: &str) -> Application {
+        use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+        use sp_api_rust::http::middleware::RequestIdMiddleware;
+        use sp_api_rust::http::router::register_api_routes;
+        use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
+
+        let rpc_prefix = rpc_prefix.to_owned();
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(SpApiRustServiceProvider::new(|reg| {
+                    reg.register_table(customers())
+                        .register_table(orders())
+                        .register_table(tags());
+                }));
+            })
+            .with_middleware(|middleware, _| {
+                middleware.append(RequestIdMiddleware);
+                middleware.append(PackageEnvelopeErrorMiddleware);
+            })
+            .with_routing(move |routing, config| {
+                let mut sp_cfg = config.section::<SpRecordConfig>().clone();
+                sp_cfg.enable_tenant_id = true;
+                sp_cfg.rpc_prefix = rpc_prefix.clone();
+                routing.routes(move |route| {
+                    register_api_routes(route, &sp_cfg);
+                });
+            })
+            .create()
+    }
+
+    fn opts(tenant: &str) -> WriteOptions {
+        WriteOptions {
+            tenant_enabled: true,
+            tenant_id: Some(tenant.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// Ids of the seed, by name. t-2 rows are created FIRST so they get the smallest ids:
+    /// an unscoped boundary read would then return a t-1 id, which the leak test detects.
+    struct Seed {
+        ids: std::collections::BTreeMap<&'static str, i64>,
+    }
+
+    impl Seed {
+        fn id(&self, name: &str) -> i64 {
+            self.ids[name]
+        }
+
+        fn ids(&self, names: &[&str]) -> Vec<i64> {
+            names.iter().map(|n| self.id(n)).collect()
+        }
+    }
+
+    const T1_LIVE: [&str; 7] = [
+        "Acme, Inc.",
+        "Globex",
+        "Initech",
+        "Umbrella",
+        "Hooli",
+        "Stark",
+        "Wayne",
+    ];
+
+    async fn seed(app: &Application) -> Seed {
+        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let mut ids = std::collections::BTreeMap::new();
+        let rows: [(&str, &'static str, Value); 10] = [
+            ("t-2", "Two A", json!(150)),
+            ("t-2", "Two B", json!(999)),
+            ("t-1", "Acme, Inc.", json!(250)),
+            ("t-1", "Globex", json!(50)),
+            ("t-1", "Initech", json!(100)),
+            ("t-1", "Umbrella", json!(500)),
+            ("t-1", "Hooli", json!(499.5)),
+            ("t-1", "Stark", json!(1000)),
+            ("t-1", "Wayne", json!(20)),
+            ("t-1", "Deleted Co", json!(300)),
+        ];
+        for (tenant, name, total) in rows {
+            let created = service
+                .create(
+                    "customers",
+                    json!({"name": name, "total": total, "secret": "s3cr3t", "api_token": "tok"}),
+                    &opts(tenant),
+                )
+                .await
+                .expect("seed customer");
+            ids.insert(name, created["id"].as_i64().unwrap());
+        }
+        service
+            .delete("customers", &json!(ids["Deleted Co"]), &opts("t-1"), None)
+            .await
+            .expect("soft delete");
+
+        // Orders: one per tenant on its own customer, plus cross-tenant rows pointing at the
+        // other tenant's customer ids (must never be included), plus a soft-deleted order.
+        let order = |tenant: &'static str, customer: i64, amount: i64| {
+            let service = service.clone();
+            async move {
+                service
+                    .create(
+                        "orders",
+                        json!({"customer_id": customer, "amount": amount, "internal_code": "x"}),
+                        &opts(tenant),
+                    )
+                    .await
+                    .expect("seed order")
+            }
+        };
+        order("t-1", ids["Acme, Inc."], 11).await;
+        order("t-2", ids["Acme, Inc."], 666).await; // t-2 row aimed at a t-1 customer
+        order("t-2", ids["Two A"], 22).await;
+        order("t-1", ids["Two A"], 777).await; // t-1 row aimed at a t-2 customer
+        let gone = order("t-1", ids["Acme, Inc."], 99).await;
+        service
+            .delete("orders", &gone["id"], &opts("t-1"), None)
+            .await
+            .expect("soft delete order");
+
+        Seed { ids }
+    }
+
+    fn enc(raw: &str) -> String {
+        let mut out = String::new();
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn url(table: &str, params: &[(&str, &str)]) -> String {
+        let qs: Vec<String> = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+            .collect();
+        if qs.is_empty() {
+            format!("/api/v1/{table}")
+        } else {
+            format!("/api/v1/{table}?{}", qs.join("&"))
+        }
+    }
+
+    async fn list(app: &Application, tenant: &str, params: &[(&str, &str)]) -> TestResponse {
+        app.get(url("customers", params))
+            .header("X-Tenant-ID", tenant)
+            .header(REQ, "req-list")
+            .await
+    }
+
+    fn data_ids(body: &Value) -> Vec<i64> {
+        body["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("data must be an array: {body}"))
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn assert_error(res: &TestResponse, status: u16, code: u64, needle: &str) {
+        res.assert_status(status);
+        let body = res.json();
+        assert_eq!(body["success"], false, "{body}");
+        assert_eq!(body["error_code"], code, "{body}");
+        assert_eq!(body["meta"]["request_id"], "req-list", "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(needle),
+            "message should mention `{needle}`: {body}"
+        );
+    }
+
+    fn token_id(token: &str) -> i64 {
+        CursorToken::decode(token).unwrap().id.as_i64().unwrap()
+    }
+
+    #[laravel::test]
+    async fn pages_with_per_page_2_until_the_js_stop_condition_without_duplicates() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+        let per_page = 2usize;
+        let mut cursor: Option<String> = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        let mut ended = false;
+        for _ in 0..50 {
+            // The JS client sends `cursor=0` for a first cursor page.
+            let c = cursor.clone().unwrap_or_else(|| "0".to_owned());
+            let res = list(&app, "t-1", &[("per_page", "2"), ("cursor", &c)]).await;
+            res.assert_ok();
+            let body = res.json();
+            let rows = data_ids(&body);
+            assert!(rows.len() <= per_page, "a page holds at most per_page rows");
+            pages += 1;
+            seen.extend(rows.iter().copied());
+            // page.ts: next = rows.length >= perPage ? meta.next_cursor : null
+            let next = if rows.len() >= per_page {
+                body["meta"]["next_cursor"].as_str().map(str::to_owned)
+            } else {
+                None
+            };
+            match next {
+                None => {
+                    ended = true;
+                    break;
+                }
+                Some(n) => cursor = Some(n),
+            }
+        }
+        assert!(ended, "the loop must end on next === null");
+        assert!(pages > 1);
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), seen.len(), "no duplicates: {seen:?}");
+        let mut expected = seed.ids(&T1_LIVE);
+        expected.sort_unstable();
+        assert_eq!(sorted, expected, "every live t-1 row, nothing else");
+    }
+
+    #[laravel::test]
+    async fn cursor_zero_is_the_first_page() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        let with_zero = list(
+            &app,
+            "t-1",
+            &[("cursor", "0"), ("per_page", "3"), ("sortby", "id")],
+        )
+        .await;
+        with_zero.assert_ok();
+        let without = list(&app, "t-1", &[("per_page", "3"), ("sortby", "id")]).await;
+        without.assert_ok();
+        assert_eq!(data_ids(&with_zero.json()).len(), 3);
+        assert_eq!(data_ids(&with_zero.json()), data_ids(&without.json()));
+        assert_eq!(with_zero.json()["meta"]["direction"], "next");
+    }
+
+    #[laravel::test]
+    async fn review_focus_filters() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+
+        let res = list(&app, "t-1", &[("name", "in.()"), ("per_page", "5")]).await;
+        res.assert_ok();
+        assert_eq!(data_ids(&res.json()), Vec::<i64>::new());
+        res.assert_header("X-Cursor", "");
+        assert_eq!(res.json()["meta"]["next_cursor"], Value::Null);
+
+        let res = list(
+            &app,
+            "t-1",
+            &[
+                ("and", "(total.gte.100,total.lt.500)"),
+                ("per_page", "1000"),
+                ("sortby", "id"),
+            ],
+        )
+        .await;
+        res.assert_ok();
+        // 250, 100, 499.5 (500 excluded; the soft-deleted 300 and t-2 rows never appear).
+        assert_eq!(
+            data_ids(&res.json()),
+            seed.ids(&["Acme, Inc.", "Initech", "Hooli"])
+        );
+        for row in res.json()["data"].as_array().unwrap() {
+            let t = row["total"].as_f64().unwrap();
+            assert!((100.0..500.0).contains(&t), "{row}");
+        }
+
+        let res = list(
+            &app,
+            "t-1",
+            &[("name", "eq.\"Acme, Inc.\""), ("per_page", "5")],
+        )
+        .await;
+        res.assert_ok();
+        assert_eq!(data_ids(&res.json()), vec![seed.id("Acme, Inc.")]);
+        assert_eq!(res.json()["data"][0]["name"], "Acme, Inc.");
+
+        // `total=gte.100` is a filter on the `total` column, not the count flag.
+        let res = list(
+            &app,
+            "t-1",
+            &[("total", "gte.500"), ("sortby", "id"), ("per_page", "10")],
+        )
+        .await;
+        res.assert_ok();
+        assert_eq!(data_ids(&res.json()), seed.ids(&["Umbrella", "Stark"]));
+        assert_eq!(res.json()["meta"]["total"], 2);
+    }
+
+    #[laravel::test]
+    async fn page_param_and_bad_per_page_are_422_envelopes() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        let res = list(&app, "t-1", &[("page", "2")]).await;
+        assert_error(&res, 422, 10004, "Offset pagination");
+        let res = list(&app, "t-1", &[("per_page", "0")]).await;
+        assert_error(&res, 422, 10004, "per_page");
+        let res = list(&app, "t-1", &[("per_page", "10001")]).await;
+        assert_error(&res, 422, 10004, "per_page");
+        let res = list(&app, "t-1", &[("per_page", "-1")]).await;
+        assert_error(&res, 422, 10004, "per_page");
+        // An unsupported operator 422s even when no row would be evaluated.
+        let res = list(&app, "t-2", &[("name", "fts.acme"), ("total", "gt.100000")]).await;
+        assert_error(&res, 422, 10004, "fts");
+    }
+
+    #[laravel::test]
+    async fn tenant_isolation_including_with_relations() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+
+        let res = list(&app, "t-2", &[("sortby", "id"), ("per_page", "100")]).await;
+        res.assert_ok();
+        assert_eq!(data_ids(&res.json()), seed.ids(&["Two A", "Two B"]));
+        assert_eq!(res.json()["meta"]["total"], 2);
+        res.assert_header("X-Total-Count", "2");
+
+        let res = list(&app, "t-1", &[("sortby", "id"), ("per_page", "100")]).await;
+        let t1 = data_ids(&res.json());
+        assert!(!t1.contains(&seed.id("Two A")) && !t1.contains(&seed.id("Two B")));
+
+        // with=orders: only the caller tenant's live orders, never the cross-tenant ones.
+        let res = list(
+            &app,
+            "t-1",
+            &[("with", "orders"), ("sortby", "id"), ("per_page", "100")],
+        )
+        .await;
+        res.assert_ok();
+        let body = res.json();
+        let acme = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "Acme, Inc.")
+            .unwrap()
+            .clone();
+        let amounts: Vec<i64> = acme["orders"]
+            .as_array()
+            .unwrap_or_else(|| panic!("orders must be an array: {acme}"))
+            .iter()
+            .map(|o| o["amount"].as_i64().unwrap())
+            .collect();
+        assert_eq!(amounts, vec![11], "no t-2 order, no soft-deleted order");
+        for o in acme["orders"].as_array().unwrap() {
+            assert!(o.get("internal_code").is_none(), "hidden child column: {o}");
+            assert!(o.get("deleted_at").is_none());
+        }
+        let globex = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "Globex")
+            .unwrap();
+        assert_eq!(globex["orders"], json!([]));
+
+        let res = list(
+            &app,
+            "t-2",
+            &[("with", "orders"), ("sortby", "id"), ("per_page", "100")],
+        )
+        .await;
+        res.assert_ok();
+        let body = res.json();
+        let two_a = &body["data"][0];
+        assert_eq!(two_a["name"], "Two A");
+        let amounts: Vec<i64> = two_a["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["amount"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            amounts,
+            vec![22],
+            "the t-1 order aimed at a t-2 customer stays hidden"
+        );
+
+        // BelongsTo: a t-2 order pointing at a t-1 customer resolves to null for t-2.
+        let res = app
+            .get(url(
+                "orders",
+                &[("with", "customer"), ("sortby", "id"), ("per_page", "100")],
+            ))
+            .header("X-Tenant-ID", "t-2")
+            .await;
+        res.assert_ok();
+        let body = res.json();
+        let rows = body["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let cross = rows.iter().find(|o| o["amount"] == 666).unwrap();
+        assert_eq!(cross["customer"], Value::Null, "{cross}");
+        let own = rows.iter().find(|o| o["amount"] == 22).unwrap();
+        assert_eq!(own["customer"]["name"], "Two A");
+        assert!(own["customer"].get("secret").is_none());
+        assert!(own["customer"].get("api_token").is_none());
+    }
+
+    #[laravel::test]
+    async fn hidden_columns_and_deleted_at_never_in_rows() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        for trashed in ["", "with", "only"] {
+            let res = list(&app, "t-1", &[("trashed", trashed), ("per_page", "100")]).await;
+            res.assert_ok();
+            for row in res.json()["data"].as_array().unwrap() {
+                assert!(row.get("secret").is_none(), "{row}");
+                assert!(row.get("api_token").is_none(), "{row}");
+                assert!(row.get("deleted_at").is_none(), "{row}");
+                assert!(row.get("name").is_some(), "{row}");
+            }
+        }
+    }
+
+    #[laravel::test]
+    async fn trashed_modes() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+        let deleted = seed.id("Deleted Co");
+
+        let res = list(&app, "t-1", &[("per_page", "100")]).await;
+        assert!(!data_ids(&res.json()).contains(&deleted));
+        assert_eq!(res.json()["meta"]["total"], 7);
+
+        let res = list(&app, "t-1", &[("trashed", "with"), ("per_page", "100")]).await;
+        assert!(data_ids(&res.json()).contains(&deleted));
+        assert_eq!(res.json()["meta"]["total"], 8);
+
+        let res = list(&app, "t-1", &[("trashed", "only"), ("per_page", "100")]).await;
+        assert_eq!(data_ids(&res.json()), vec![deleted]);
+        assert_eq!(res.json()["meta"]["total"], 1);
+
+        // t-2 has no trashed rows: `only` never reaches t-1's deleted row.
+        let res = list(&app, "t-2", &[("trashed", "only")]).await;
+        assert_eq!(data_ids(&res.json()), Vec::<i64>::new());
+
+        let res = list(&app, "t-1", &[("trashed", "maybe")]).await;
+        assert_error(&res, 422, 10004, "trashed");
+    }
+
+    #[laravel::test]
+    async fn unknown_table_missing_tenant_and_reserved_names_are_envelopes() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        let res = app
+            .get("/api/v1/ghosts?per_page=2")
+            .header("X-Tenant-ID", "t-1")
+            .header(REQ, "req-list")
+            .await;
+        assert_error(&res, 404, 10009, "Dynamic Table [ghosts] not found.");
+
+        // Tenancy is on and the header is missing: same 422 / 10001 as the CRUD handlers.
+        let res = app.get("/api/v1/customers").header(REQ, "req-list").await;
+        assert_error(&res, 422, 10001, "Tenant ID is required");
+        let show = app.get("/api/v1/customers/3").header(REQ, "req-list").await;
+        assert_error(&show, 422, 10001, "Tenant ID is required");
+
+        // No authenticated principal: list behaves like show (read auth is SPAPI-31).
+        list(&app, "t-1", &[]).await.assert_ok();
+
+        let res = app.get("/api/v1/rpc").header("X-Tenant-ID", "t-1").await;
+        res.assert_status(404);
+    }
+
+    #[laravel::test]
+    async fn total_count_and_cursor_headers() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        let res = list(&app, "t-1", &[("per_page", "2"), ("sortby", "id")]).await;
+        res.assert_ok();
+        let body = res.json();
+        res.assert_header("X-Total-Count", "7");
+        let next = body["meta"]["next_cursor"].as_str().unwrap().to_owned();
+        res.assert_header("X-Cursor", &next);
+        assert_eq!(body["meta"]["cursor"], next.as_str());
+        assert_eq!(body["success"], true);
+        assert_eq!(body["meta"]["request_id"], "req-list");
+
+        // Exactly PHP's cursor meta keys (plus the envelope's request_id / timestamp).
+        let meta = body["meta"].as_object().unwrap();
+        for key in [
+            "cursor",
+            "next_cursor",
+            "prev_cursor",
+            "direction",
+            "cursor_column",
+            "total",
+            "first_cursor",
+            "last_cursor",
+        ] {
+            assert!(meta.contains_key(key), "meta.{key} missing: {body}");
+        }
+        assert_eq!(meta["first_cursor"], Value::Null);
+        assert_eq!(meta["cursor_column"], "id");
+        assert_eq!(meta["total"], 7);
+
+        // total=false: no count, no header, no `total` key, no last_cursor.
+        let res = list(
+            &app,
+            "t-1",
+            &[("per_page", "2"), ("sortby", "id"), ("total", "false")],
+        )
+        .await;
+        res.assert_ok();
+        res.assert_header_missing("X-Total-Count");
+        assert!(res.json()["meta"].get("total").is_none());
+        assert_eq!(res.json()["meta"]["last_cursor"], Value::Null);
+    }
+
+    #[laravel::test]
+    async fn last_cursor_opens_the_last_page() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+        // 7 live rows by id, per_page 2 -> last page is the single last row.
+        let res = list(&app, "t-1", &[("per_page", "2"), ("sortby", "id")]).await;
+        let last = res.json()["meta"]["last_cursor"]
+            .as_str()
+            .expect("last_cursor")
+            .to_owned();
+        assert_eq!(token_id(&last), seed.id("Stark"));
+        let res = list(
+            &app,
+            "t-1",
+            &[("per_page", "2"), ("sortby", "id"), ("cursor", &last)],
+        )
+        .await;
+        res.assert_ok();
+        assert_eq!(data_ids(&res.json()), vec![seed.id("Wayne")]);
+
+        // Filtered + descending: the boundary is over the same filtered rows `total` counts.
+        let params = [
+            ("total", "gte.100"),
+            ("per_page", "2"),
+            ("sortby", "total"),
+            ("order", "desc"),
+        ];
+        let res = list(&app, "t-1", &params).await;
+        // desc totals: 1000 Stark, 500 Umbrella, 499.5 Hooli, 250 Acme, 100 Initech.
+        assert_eq!(res.json()["meta"]["total"], 5);
+        let last = res.json()["meta"]["last_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(token_id(&last), seed.id("Acme, Inc."));
+        let mut with_cursor = params.to_vec();
+        with_cursor.push(("cursor", &last));
+        let res = list(&app, "t-1", &with_cursor).await;
+        assert_eq!(data_ids(&res.json()), vec![seed.id("Initech")]);
+
+        // Exact multiple: total 7 with per_page 7 fits one page -> no last_cursor.
+        let res = list(&app, "t-1", &[("per_page", "7")]).await;
+        assert_eq!(res.json()["meta"]["last_cursor"], Value::Null);
+    }
+
+    #[laravel::test]
+    async fn last_cursor_never_leaks_another_tenants_row() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+        // t-2 rows have the smallest ids, so an unscoped boundary read (desc by id) would
+        // return t-1 ids; the scoped one must return a t-2 row.
+        let res = list(&app, "t-2", &[("per_page", "1"), ("sortby", "id")]).await;
+        res.assert_ok();
+        let body = res.json();
+        assert_eq!(body["meta"]["total"], 2);
+        let last = body["meta"]["last_cursor"].as_str().expect("last_cursor");
+        assert_eq!(token_id(last), seed.id("Two A"));
+        for cursor_key in ["cursor", "next_cursor", "prev_cursor"] {
+            let tok = body["meta"][cursor_key].as_str().unwrap();
+            assert!(seed.ids(&["Two A", "Two B"]).contains(&token_id(tok)));
+        }
+        let res = list(
+            &app,
+            "t-2",
+            &[("per_page", "1"), ("sortby", "id"), ("cursor", last)],
+        )
+        .await;
+        assert_eq!(data_ids(&res.json()), vec![seed.id("Two B")]);
+    }
+
+    #[laravel::test]
+    async fn search_aggregate_and_unloadable_relations_are_rejected_not_ignored() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        let res = list(&app, "t-1", &[("search", "acme")]).await;
+        assert_error(&res, 422, 10004, "`search`");
+        let res = list(&app, "t-1", &[("s", "acme")]).await;
+        assert_error(&res, 422, 10004, "`s`");
+        let res = list(&app, "t-1", &[("aggregate", "count")]).await;
+        assert_error(&res, 422, 10004, "aggregate");
+        let res = list(&app, "t-1", &[("group_by", "name")]).await;
+        assert_error(&res, 422, 10004, "group_by");
+        let res = list(&app, "t-1", &[("distinct", "true")]).await;
+        assert_error(&res, 422, 10004, "distinct");
+        let res = list(&app, "t-1", &[("with", "tags")]).await;
+        assert_error(&res, 422, 10004, "tags");
+        let res = list(&app, "t-1", &[("with", "nope")]).await;
+        assert_error(&res, 422, 10004, "nope");
+        // Relation filters cannot be evaluated in memory either.
+        let res = list(&app, "t-1", &[("orders.amount", "gt.1")]).await;
+        assert_error(&res, 422, 10004, "orders.amount");
+        // Empty values are no-ops, as in the SQL path.
+        list(&app, "t-1", &[("search", ""), ("s", "")])
+            .await
+            .assert_ok();
+    }
+
+    #[laravel::test]
+    async fn select_projects_columns() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+        let res = list(
+            &app,
+            "t-1",
+            &[
+                ("select", "name,total,secret"),
+                ("sortby", "id"),
+                ("per_page", "1"),
+            ],
+        )
+        .await;
+        res.assert_ok();
+        let body = res.json();
+        assert_eq!(body["data"], json!([{"name": "Acme, Inc.", "total": 250}]));
+        // Cursors are still built from the full row.
+        assert_eq!(
+            token_id(body["meta"]["next_cursor"].as_str().unwrap()),
+            seed.id("Acme, Inc.")
+        );
+
+        let res = list(
+            &app,
+            "t-1",
+            &[
+                ("select", "name,orders(amount)"),
+                ("sortby", "id"),
+                ("per_page", "1"),
+            ],
+        )
+        .await;
+        res.assert_ok();
+        assert_eq!(
+            res.json()["data"],
+            json!([{"name": "Acme, Inc.", "orders": [{"amount": 11}]}])
+        );
+
+        let res = list(&app, "t-1", &[("select", "nope")]).await;
+        assert_error(&res, 422, 10004, "nope");
+    }
+
+    #[laravel::test]
+    async fn list_works_without_an_rpc_prefix_and_show_still_works() {
+        let app = app_with("");
+        let bare = seed(&app).await;
+        let res = list(&app, "t-1", &[("per_page", "2"), ("sortby", "id")]).await;
+        res.assert_ok();
+        assert_eq!(data_ids(&res.json()), bare.ids(&["Acme, Inc.", "Globex"]));
+        res.assert_header("X-Total-Count", "7");
+
+        let res = app
+            .get(format!("/api/v1/customers/{}", bare.id("Globex")))
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["name"], "Globex");
+        assert!(res.json()["data"].get("secret").is_none());
+
+        let app = app_with("rpc");
+        let seeded = seed(&app).await;
+        let res = app
+            .get(format!("/api/v1/customers/{}", seeded.id("Globex")))
+            .header("X-Tenant-ID", "t-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["name"], "Globex");
+    }
+}

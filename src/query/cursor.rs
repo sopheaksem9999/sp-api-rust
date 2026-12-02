@@ -461,6 +461,10 @@ fn parse_cursor_token(
     let Some(raw) = find_last_non_empty(params, "cursor") else {
         return Ok(None);
     };
+    // PHP treats `cursor=0` as "no cursor": the first cursor page (the JS client sends it).
+    if raw == "0" {
+        return Ok(None);
+    }
 
     let token = CursorToken::decode(raw)?;
     if token.col != cursor_column {

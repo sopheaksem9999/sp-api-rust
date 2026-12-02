@@ -9,13 +9,20 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
+use crate::config::SpRecordConfig;
 use crate::crud::nested::{NestedChildOp, NestedWriteAuthorizer, NestedWritePlan, WriteAuthorizer};
-use crate::crud::sanitize::sanitize_row;
+use crate::crud::sanitize::{sanitize_record, sanitize_row};
 use crate::crud::validation::{
     DefaultValidator, RecordPayloadExtractor, RecordValidator, WriteAction, WriteOptions,
 };
 use crate::error::{HttpErrorCode, SpApiError};
-use crate::schema::{IdType, RelationKind, TableRegistry, TableSchema};
+use crate::helpers::{PaginatedQueryPlan, paginate_query};
+use crate::query::aggregates::TrashedMode;
+use crate::query::catalog::DbDialect;
+use crate::query::cursor::{CursorMeta, CursorOptions, CursorPaginator};
+use crate::query::memory_eval::{apply_keyset, apply_last_boundary, row_matches, validate_filter};
+use crate::query::select::SelectTree;
+use crate::schema::{IdType, RelationDef, RelationKind, TableRegistry, TableSchema};
 use crate::triggers::{RecordEvent, RecordTrigger, TriggerRegistry};
 
 /// Parsed optimistic concurrency expectation from `If-Match` or the `expected_version` body field.
@@ -209,6 +216,59 @@ pub enum BatchOutcome {
     Skipped,
 }
 
+/// Rows a [`RecordStore::list`] read returns for one page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoreListPage {
+    /// Up to `per_page + 1` rows after the cursor, in keyset read order: the
+    /// [`CursorPaginator::compile_keyset`] read. Pass them to [`CursorPaginator::paginate_rows`].
+    pub rows: Vec<Value>,
+    /// Count of the scoped, filtered base set (`None` when the plan did not ask for a total).
+    pub total: Option<u64>,
+    /// The [`CursorPaginator::compile_last_boundary`] read over the same scoped, filtered base
+    /// set (`None` when no boundary read is needed).
+    pub boundary_rows: Option<Vec<Value>>,
+}
+
+/// Paging limits and include depth for [`RecordService::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListOptions {
+    pub cursor: CursorOptions,
+    pub max_depth: usize,
+}
+
+impl Default for ListOptions {
+    fn default() -> Self {
+        Self {
+            cursor: CursorOptions::default(),
+            max_depth: 10,
+        }
+    }
+}
+
+impl ListOptions {
+    pub fn from_config(config: &SpRecordConfig) -> Self {
+        Self {
+            cursor: CursorOptions::from_config(config),
+            max_depth: config.max_depth as usize,
+        }
+    }
+}
+
+/// One list page produced by [`RecordService::list`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListResult {
+    /// At most `per_page` rows, projected by `select` and sanitized (hidden columns and
+    /// `deleted_at` removed, at every relation level).
+    pub rows: Vec<Value>,
+    /// PHP cursor meta (`cursor`, `next_cursor`, `prev_cursor`, `direction`, `cursor_column`,
+    /// `total`, `first_cursor`, `last_cursor`).
+    pub meta: CursorMeta,
+    /// The total when one was computed (send it as `X-Total-Count`).
+    pub total: Option<u64>,
+    /// `X-Cursor` header value: the next cursor, or `""`.
+    pub x_cursor: String,
+}
+
 /// Transactional persistence abstraction for [`RecordService`].
 pub trait RecordStore: Send + Sync {
     type Tx: Send;
@@ -285,6 +345,36 @@ pub trait RecordStore: Send + Sync {
         id: &'a Value,
         tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>>;
+
+    /// Reads one list page of `schema` for `plan`.
+    ///
+    /// The base set is `schema` scoped to `tenant_id` (when the table is tenant-scoped and a
+    /// tenant is given), the plan's trashed mode (soft-deleted rows excluded unless
+    /// `trashed=with|only`) and the plan's request filter. From that one base set the store
+    /// returns the keyset read, its count (when `plan.cursor_query.include_total`) and the
+    /// last-page boundary read, so `total` and `last_cursor` never see rows the page cannot.
+    fn list<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        plan: &'a PaginatedQueryPlan,
+        tenant_id: Option<&'a str>,
+    ) -> StoreFuture<'a, StoreListPage>;
+
+    /// Reads the live (not soft-deleted) rows of `target` related through `relation` to the
+    /// parent keys `keys`, scoped to `tenant_id` when `target` is tenant-scoped: the in-store
+    /// equivalent of [`crate::query::relations::RelationLoader::compile_batch_query`].
+    ///
+    /// Supports `BelongsTo` (`target.owner_key IN keys`), `HasMany` and `MorphHasMany`
+    /// (`target.foreign_key IN keys`, plus the morph type); other kinds are a 422.
+    fn load_related<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        relation: &'a RelationDef,
+        target: &'a TableSchema,
+        keys: &'a [Value],
+        tenant_id: Option<&'a str>,
+    ) -> StoreFuture<'a, Vec<Value>>;
 }
 
 #[derive(Debug, Default, Clone)]
@@ -654,6 +744,154 @@ impl RecordStore for InMemoryRecordStore {
             Ok(Some(Value::Object(removed)))
         })
     }
+
+    fn list<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        plan: &'a PaginatedQueryPlan,
+        tenant_id: Option<&'a str>,
+    ) -> StoreFuture<'a, StoreListPage> {
+        Box::pin(async move {
+            let query = &plan.list_query;
+            let cursor = &plan.cursor_query;
+
+            // The scoped base set: tenant, trashed mode, request filter.
+            let mut base = Vec::new();
+            if let Some(bucket) = tx.snapshot.tables.get(&schema.name) {
+                for row in &bucket.rows {
+                    if !matches_tenant(row, schema, tenant_id) {
+                        continue;
+                    }
+                    let trashed = is_soft_deleted(row, schema);
+                    let in_mode = match query.trashed {
+                        TrashedMode::Active => !trashed,
+                        TrashedMode::With => true,
+                        TrashedMode::Only => trashed,
+                    };
+                    if !in_mode {
+                        continue;
+                    }
+                    let value = Value::Object(row.clone());
+                    if let Some(expr) = &query.filter
+                        && !row_matches(expr, &value, schema)?
+                    {
+                        continue;
+                    }
+                    base.push(value);
+                }
+            }
+
+            let total = cursor.include_total.then_some(base.len() as u64);
+            let boundary_rows = apply_last_boundary(&base, cursor, &query.sort, schema, total)?;
+            let rows = apply_keyset(base, cursor, &query.sort, &schema.primary_key)?;
+            Ok(StoreListPage {
+                rows,
+                total,
+                boundary_rows,
+            })
+        })
+    }
+
+    fn load_related<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        relation: &'a RelationDef,
+        target: &'a TableSchema,
+        keys: &'a [Value],
+        tenant_id: Option<&'a str>,
+    ) -> StoreFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            let join_col = related_join_columns(relation)?.1;
+            let morph = match relation.kind {
+                RelationKind::MorphHasMany => relation.morph_type.as_ref(),
+                _ => None,
+            };
+            let Some(bucket) = tx.snapshot.tables.get(&target.name) else {
+                return Ok(Vec::new());
+            };
+            Ok(bucket
+                .rows
+                .iter()
+                .filter(|row| {
+                    matches_tenant(row, target, tenant_id)
+                        && !is_soft_deleted(row, target)
+                        && row
+                            .get(join_col)
+                            .is_some_and(|v| !v.is_null() && keys.iter().any(|k| ids_equal(v, k)))
+                        && morph.is_none_or(|(col, val)| {
+                            row.get(col).and_then(Value::as_str) == Some(val.as_str())
+                        })
+                })
+                .cloned()
+                .map(Value::Object)
+                .collect())
+        })
+    }
+}
+
+/// `(parent column, related column)` joining a parent row to its related rows, for the
+/// relation kinds a list include can load; other kinds are a 422 naming the relation.
+#[allow(clippy::result_large_err)]
+fn related_join_columns(relation: &RelationDef) -> Result<(&str, &str), SpApiError> {
+    match relation.kind {
+        RelationKind::BelongsTo => Ok((&relation.foreign_key, &relation.owner_key)),
+        RelationKind::HasMany | RelationKind::MorphHasMany => {
+            Ok((&relation.owner_key, &relation.foreign_key))
+        }
+        RelationKind::BelongsToMany | RelationKind::HasManyThrough | RelationKind::MorphToMany => {
+            Err(SpApiError::new(
+                422,
+                HttpErrorCode::InvalidRequest,
+                format!(
+                    "Relation `{}` ({:?}) cannot be included in a list: only BelongsTo, HasMany and MorphHasMany are supported",
+                    relation.name, relation.kind
+                ),
+            ))
+        }
+    }
+}
+
+/// Keeps only the columns `tree` selects (all when it selects `*` or names no column),
+/// plus the included relations.
+fn project_row(row: Value, tree: &SelectTree) -> Value {
+    if tree.include_all || tree.columns.is_empty() {
+        return row;
+    }
+    match row {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(key, _)| {
+                    tree.columns.iter().any(|c| c == key) || tree.relations.contains_key(key)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Query parameters the in-memory list cannot honour: they are compiled only into SQL, so
+/// they are refused (422) rather than silently ignored. Empty values are no-ops, as in SQL.
+#[allow(clippy::result_large_err)]
+fn reject_unsupported_list_params(params: &[(&str, &str)]) -> Result<(), SpApiError> {
+    for &(raw_key, value) in params {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let reason = match raw_key.trim() {
+            "search" => "full-text `search`",
+            "s" => "full-text search `s`",
+            "aggregate" => "`aggregate`",
+            "group_by" => "`group_by`",
+            _ => continue,
+        };
+        return Err(SpApiError::new(
+            422,
+            HttpErrorCode::InvalidRequest,
+            format!("The {reason} query parameter is not supported by this list endpoint"),
+        ));
+    }
+    Ok(())
 }
 
 /// Orchestrates dynamic CRUD reads and transactional writes with validation,
@@ -737,6 +975,185 @@ impl<S: RecordStore> RecordService<S> {
             Some(record) => Ok(record),
             None => Err(not_found_error(&schema.name, id)),
         }
+    }
+
+    /// Lists one cursor page of `table` (`GET /{table}`).
+    ///
+    /// `params` is the raw query string (filters, `select`/`with`, `sortby`/`order`,
+    /// `trashed`, `cursor`/`direction`/`cursor_column`, `per_page`, `total`/`skip_total`).
+    /// The tenant comes only from `opts` (the configured tenant header): with tenancy on and
+    /// no tenant this is 422 / `10001`, as for every CRUD action. Rows are read in ONE read
+    /// transaction, which is closed before returning; tenant scope and trashed mode are
+    /// applied by the store over the same base set `total` and `last_cursor` use. Included
+    /// relations (`with=` / `select=rel(...)`) are read in that transaction, scoped to the
+    /// same tenant and excluding soft-deleted rows.
+    ///
+    /// Refused with 422 / `10004` (never silently ignored): `search`, `s`, `aggregate`,
+    /// `group_by`, `distinct=true`, `page`, relation filters, database-only operators and
+    /// includes of `BelongsToMany` / `HasManyThrough` / `MorphToMany` relations.
+    pub async fn list(
+        &self,
+        table: &str,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+        list_opts: &ListOptions,
+    ) -> Result<ListResult, SpApiError> {
+        let schema = self.registry.get(table)?.clone();
+        self.ensure_tenant_if_required(&schema, opts)?;
+        reject_unsupported_list_params(params)?;
+
+        let tenant_id = opts.tenant_id.as_deref();
+        let plan = paginate_query(
+            params,
+            &schema,
+            Some(&self.registry),
+            DbDialect::Postgres,
+            list_opts.max_depth,
+            opts.tenant_enabled,
+            tenant_id,
+            &list_opts.cursor,
+        )?;
+        if plan.list_query.distinct {
+            return Err(SpApiError::new(
+                422,
+                HttpErrorCode::InvalidRequest,
+                "The `distinct` query parameter is not supported by this list endpoint",
+            ));
+        }
+        if let Some(expr) = &plan.list_query.filter {
+            validate_filter(expr, &schema)?;
+        }
+        self.validate_includes(&plan.list_query.select, &schema)?;
+
+        let mut tx = self.store.begin_tx().await?;
+        let read = async {
+            let fetched = self.store.list(&mut tx, &schema, &plan, tenant_id).await?;
+            let page = CursorPaginator::paginate_rows(
+                fetched.rows,
+                fetched.boundary_rows.as_deref(),
+                &plan.cursor_query,
+                &schema,
+                fetched.total,
+            )?;
+            let mut rows = page.rows;
+            self.attach_relations(
+                &mut tx,
+                &mut rows,
+                &schema,
+                &plan.list_query.select,
+                tenant_id,
+            )
+            .await?;
+            Ok::<_, SpApiError>((rows, page.meta, page.total_count_header, page.x_cursor))
+        }
+        .await;
+        self.store.rollback(tx).await?;
+        let (rows, meta, total, x_cursor) = read?;
+
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                sanitize_record(
+                    project_row(row, &plan.list_query.select),
+                    &schema,
+                    &self.registry,
+                )
+            })
+            .collect();
+        Ok(ListResult {
+            rows,
+            meta,
+            total,
+            x_cursor,
+        })
+    }
+
+    /// Every included relation (at every depth) must be loadable and select known columns.
+    #[allow(clippy::result_large_err)]
+    fn validate_includes(&self, tree: &SelectTree, schema: &TableSchema) -> Result<(), SpApiError> {
+        for (name, child) in &tree.relations {
+            let relation = schema.relations.get(name).ok_or_else(|| {
+                SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidRequest,
+                    format!("Unknown relation `{name}` on table `{}`", schema.name),
+                )
+            })?;
+            related_join_columns(relation)?;
+            let target = self.registry.get(&relation.target_table)?;
+            if !target.columns.is_empty() {
+                for col in &child.columns {
+                    if !target.columns.contains_key(col) {
+                        return Err(SpApiError::new(
+                            422,
+                            HttpErrorCode::InvalidRequest,
+                            format!("Unknown column `{col}` on table `{}`", target.name),
+                        ));
+                    }
+                }
+            }
+            self.validate_includes(child, target)?;
+        }
+        Ok(())
+    }
+
+    /// Loads the relations `tree` includes onto `rows` (recursively) inside `tx`.
+    fn attach_relations<'a>(
+        &'a self,
+        tx: &'a mut S::Tx,
+        rows: &'a mut [Value],
+        schema: &'a TableSchema,
+        tree: &'a SelectTree,
+        tenant_id: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SpApiError>> + Send + 'a>> {
+        Box::pin(async move {
+            for (name, child_tree) in &tree.relations {
+                let Some(relation) = schema.relations.get(name) else {
+                    continue;
+                };
+                let (parent_col, child_col) = related_join_columns(relation)?;
+                let target = self.registry.get(&relation.target_table)?;
+
+                let mut keys: Vec<Value> = Vec::new();
+                for row in rows.iter() {
+                    if let Some(key) = row.get(parent_col).filter(|v| !v.is_null())
+                        && !keys.iter().any(|k| ids_equal(k, key))
+                    {
+                        keys.push(key.clone());
+                    }
+                }
+                let mut related = if keys.is_empty() {
+                    Vec::new()
+                } else {
+                    self.store
+                        .load_related(tx, relation, target, &keys, tenant_id)
+                        .await?
+                };
+                self.attach_relations(tx, &mut related, target, child_tree, tenant_id)
+                    .await?;
+
+                for row in rows.iter_mut() {
+                    let key = row.get(parent_col).filter(|v| !v.is_null()).cloned();
+                    let mut matched = related
+                        .iter()
+                        .filter(|child| {
+                            key.as_ref().is_some_and(|k| {
+                                child.get(child_col).is_some_and(|v| ids_equal(v, k))
+                            })
+                        })
+                        .map(|child| project_row(child.clone(), child_tree));
+                    let value = if relation.kind == RelationKind::BelongsTo {
+                        matched.next().unwrap_or(Value::Null)
+                    } else {
+                        Value::Array(matched.collect())
+                    };
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert(name.clone(), value);
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     pub async fn create(

@@ -810,7 +810,18 @@ pub async fn bare_root(
         .await;
     }
     match *request.method() {
-        Method::GET | Method::HEAD => records::index(&segment, &service, &meta, request_id, config),
+        Method::GET | Method::HEAD => {
+            records::index(
+                &segment,
+                &service,
+                &meta,
+                request.headers(),
+                request.uri(),
+                request_id,
+                config,
+            )
+            .await
+        }
         Method::POST => {
             let headers = request.headers().clone();
             let body = json_body(request).await;

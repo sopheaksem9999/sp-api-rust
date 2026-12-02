@@ -108,10 +108,20 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
                 move |Params(table): Params<String>,
                       service: Inject<RecordService<InMemoryRecordStore>>,
                       meta: Inject<MetaRegistry>,
-                      req_id: Option<Extension<RequestId>>| {
+                      req_id: Option<Extension<RequestId>>,
+                      request: Request| {
                     let cfg = cfg.clone();
                     async move {
-                        records::index(&table, &service, &meta, request_id_from_ext(req_id), &cfg)
+                        records::index(
+                            &table,
+                            &service,
+                            &meta,
+                            request.headers(),
+                            request.uri(),
+                            request_id_from_ext(req_id),
+                            &cfg,
+                        )
+                        .await
                     }
                 },
             );

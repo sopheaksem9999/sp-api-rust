@@ -1,7 +1,8 @@
 #![allow(clippy::result_large_err, clippy::too_many_arguments)]
 
 use laravel::axum::extract::rejection::JsonRejection;
-use laravel::axum::extract::{Extension, Json};
+use laravel::axum::extract::{Extension, Json, Query};
+use laravel::axum::http::Uri;
 use laravel::container::Inject;
 use laravel::http::HeaderMap;
 use laravel::routing::Params;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::config::SpRecordConfig;
 use crate::crud::sanitize;
-use crate::crud::service::{InMemoryRecordStore, RecordService};
+use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
 use crate::crud::validation::WriteOptions;
 use crate::envelope::{ApiResponse, MetaRegistry};
 use crate::error::{HttpErrorCode, SpApiError};
@@ -103,20 +104,61 @@ pub(crate) fn guard_reserved(
     Ok(())
 }
 
-/// `GET /{table}`: list placeholder (the listing engine is mounted by a later task).
-pub(crate) fn index(
+/// `GET /{table}`: one cursor page of `table`.
+///
+/// Responds `{ success, data: [rows], meta: { request_id, timestamp, cursor, next_cursor,
+/// prev_cursor, direction, cursor_column, total, first_cursor, last_cursor } }` with the
+/// `X-Total-Count` header (when a total is computed) and `X-Cursor` (next cursor or `""`).
+/// Rows are sanitized (hidden columns and `deleted_at` removed); the tenant comes only from
+/// the configured tenant header. Every error is an envelope carrying the request id.
+pub(crate) async fn index(
     table: &str,
     service: &RecordService<InMemoryRecordStore>,
     meta: &MetaRegistry,
+    headers: &HeaderMap,
+    uri: &Uri,
     request_id: String,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     guard_reserved(table, config, &request_id)?;
-    let schema = service
-        .registry()
-        .get(table)
+    let Query(params) = Query::<Vec<(String, String)>>::try_from_uri(uri).map_err(|_| {
+        SpApiError::new(
+            422,
+            HttpErrorCode::InvalidRequest,
+            "Malformed query string.",
+        )
+        .with_request_id(request_id.clone())
+    })?;
+    let params: Vec<(&str, &str)> = params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let opts = write_options_from_headers(headers, config, None);
+
+    let page = service
+        .list(table, &params, &opts, &ListOptions::from_config(config))
+        .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
-    Ok(ApiResponse::ok(json!({ "table": schema.name }), request_id).with_meta_registry(meta))
+
+    let mut response =
+        ApiResponse::ok(Value::Array(page.rows), request_id.clone()).with_meta_registry(meta);
+    let cursor_meta = serde_json::to_value(&page.meta).map_err(|err| {
+        SpApiError::new(
+            500,
+            HttpErrorCode::InternalServerError,
+            format!("Failed to serialize cursor meta: {err}"),
+        )
+        .with_request_id(request_id.clone())
+    })?;
+    if let Value::Object(map) = cursor_meta {
+        for (key, value) in map {
+            response = response.with_meta(key, value);
+        }
+    }
+    if let Some(total) = page.total {
+        response = response.with_header("X-Total-Count", total.to_string());
+    }
+    Ok(response.with_header("X-Cursor", page.x_cursor))
 }
 
 /// `GET /{table}/{id}`

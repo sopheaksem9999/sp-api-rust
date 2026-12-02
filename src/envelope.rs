@@ -77,6 +77,9 @@ pub struct ApiResponse<T: Serialize> {
     pub meta: Value,
     #[serde(skip)]
     status: u16,
+    /// Extra response headers (e.g. `X-Total-Count`, `X-Cursor`); not part of the body.
+    #[serde(skip)]
+    headers: Vec<(String, String)>,
 }
 
 impl<T: Serialize> ApiResponse<T> {
@@ -91,6 +94,7 @@ impl<T: Serialize> ApiResponse<T> {
                 "timestamp": Timestamp::now().to_string(),
             }),
             status: 200,
+            headers: Vec::new(),
         }
     }
 
@@ -124,6 +128,19 @@ impl<T: Serialize> ApiResponse<T> {
         self
     }
 
+    /// Sends `name: value` as a response header, replacing an earlier value for `name`.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+        self.headers.push((name, value.into()));
+        self
+    }
+
+    /// Response headers added with [`Self::with_header`].
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
     pub fn with_debug(self, debug: impl Into<Value>) -> Self {
         self.with_meta("debug", debug)
     }
@@ -134,8 +151,9 @@ impl<T: Serialize> ApiResponse<T> {
 }
 
 impl<T: Serialize> IntoResponse for ApiResponse<T> {
-    fn into_response(self) -> Response {
+    fn into_response(mut self) -> Response {
         let status = self.status;
-        Json(self).with_status(status)
+        let headers = std::mem::take(&mut self.headers);
+        Json(self).with_status(status).with_headers(headers)
     }
 }
