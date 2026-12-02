@@ -1,4 +1,4 @@
-#![allow(clippy::result_large_err)]
+#![allow(clippy::result_large_err, clippy::too_many_arguments)]
 
 use laravel::axum::extract::{Extension, Json};
 use laravel::container::Inject;
