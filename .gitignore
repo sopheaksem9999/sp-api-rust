@@ -1,3 +1,25 @@
 /target/
 Cargo.lock
 .DS_Store
+
+/caddy
+frankenphp
+frankenphp-worker.php
+package-lock.json
+composer.lock
+deno.lock
+.phpunit.cache/
+build/*
+build
+.claude/
+.superpowers/
+.php-cs-fixer.cache
+/Docs/bug-reports/
+/Docs/feature-requests/
+docs/superpowers/
+docs/qa/
+/.commandcode
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+.mcp.json
