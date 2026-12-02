@@ -213,8 +213,9 @@ async fn version_conflict_and_rate_limited_into_response_http_integration() {
     let vc_json = conflict.to_json_body("req-vc");
     assert_eq!(vc_json["success"], false);
     assert_eq!(vc_json["error_code"], 10016);
-    assert_eq!(vc_json["current_record"]["id"], 1);
-    assert_eq!(vc_json["current_record"]["version"], 2);
+    assert_eq!(vc_json["errors"]["current_record"]["id"], 1);
+    assert_eq!(vc_json["errors"]["current_record"]["version"], 2);
+    assert!(vc_json.get("current_record").is_none());
     assert_eq!(vc_json["meta"]["request_id"], "req-vc");
 
     async fn conflict_handler() -> SpApiError {
@@ -241,8 +242,9 @@ async fn version_conflict_and_rate_limited_into_response_http_integration() {
     let vc_body = vc_res.json();
     assert_eq!(vc_body["success"], false);
     assert_eq!(vc_body["error_code"], 10016);
-    assert_eq!(vc_body["current_record"]["id"], 1);
-    assert_eq!(vc_body["current_record"]["version"], 2);
+    assert_eq!(vc_body["errors"]["current_record"]["id"], 1);
+    assert_eq!(vc_body["errors"]["current_record"]["version"], 2);
+    assert!(vc_body.get("current_record").is_none());
     assert_eq!(vc_body["meta"]["request_id"], "req-vc");
 
     let rl_res = app.get("/api/rate-limit").await;

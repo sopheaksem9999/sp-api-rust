@@ -74,6 +74,8 @@ impl SpApiError {
         err
     }
 
+    /// `409` / `10016` carrying the stored row, rendered as `errors.current_record`.
+    /// Callers must pass an already-sanitized row (no hidden columns, no `deleted_at`).
     pub fn version_conflict(current_record: Value) -> Self {
         let mut err = Self::new(
             409,
@@ -125,8 +127,10 @@ impl SpApiError {
                 "timestamp": Timestamp::now().to_string(),
             },
         });
+        // PHP `RecordApiResponseService::conflict` (and the JS/Dart clients) carry the stored
+        // row under `errors.current_record`.
         if let Some(ref rec) = self.current_record {
-            body["current_record"] = rec.clone();
+            body["errors"]["current_record"] = rec.clone();
         }
         if let Some(secs) = self.retry_after_seconds {
             body["errors"]["retry_after_seconds"] = serde_json::json!(secs);

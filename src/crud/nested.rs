@@ -13,8 +13,8 @@ pub type WriteAuthorizer = Arc<dyn Fn(&str, &WriteOptions) -> bool + Send + Sync
 /// Pre-flight authorizer for nested relation payloads.
 ///
 /// Inspects nested relation keys against `schema.relations`, resolves each target
-/// [`TableSchema`] from `registry`, and verifies `target.auth_write == true` and
-/// the caller's optional [`WriteAuthorizer`] callback before any DB write executes.
+/// [`TableSchema`] from `registry`, and checks the caller's optional
+/// [`WriteAuthorizer`] callback (the only source of `403`) before any DB write executes.
 pub struct NestedWriteAuthorizer;
 
 impl NestedWriteAuthorizer {
@@ -39,8 +39,11 @@ impl NestedWriteAuthorizer {
             }
 
             let target = registry.get(&rel.target_table)?;
+            // `target.auth_write` means "writes require authentication" (401 / 10002 when
+            // unauthenticated, enforced in SPAPI-31), not a deny switch: 403 comes only
+            // from the WriteAuthorizer callback.
             let allowed_by_callback = authorizer.is_none_or(|cb| cb(&target.name, opts));
-            if !target.auth_write || !allowed_by_callback {
+            if !allowed_by_callback {
                 return Err(SpApiError::new(
                     403,
                     HttpErrorCode::PermissionDenied,

@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err, clippy::too_many_arguments)]
 
+use laravel::axum::extract::rejection::JsonRejection;
 use laravel::axum::extract::{Extension, Json};
 use laravel::container::Inject;
 use laravel::http::HeaderMap;
@@ -7,13 +8,14 @@ use laravel::routing::Params;
 use serde_json::{Value, json};
 
 use crate::config::SpRecordConfig;
+use crate::crud::sanitize;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::crud::validation::WriteOptions;
-use crate::envelope::{ApiResponse, MetaRegistry, strip_fields};
-use crate::error::SpApiError;
+use crate::envelope::{ApiResponse, MetaRegistry};
+use crate::error::{HttpErrorCode, SpApiError};
 use crate::http::middleware::RequestId;
 use crate::http::router::is_reserved;
-use crate::schema::{IdType, TableSchema};
+use crate::schema::{IdType, TableRegistry, TableSchema};
 
 fn request_id_from_ext(ext: Option<Extension<RequestId>>) -> String {
     ext.map(|Extension(id)| id.as_str().to_owned())
@@ -63,14 +65,28 @@ fn parse_path_id(raw: &str, schema: &TableSchema) -> Value {
     Value::String(raw.to_owned())
 }
 
-fn sanitize_record(record: Value, schema: &TableSchema) -> Value {
-    let mut hidden: Vec<&str> = schema.hidden.iter().map(String::as_str).collect();
-    for col in schema.columns.values() {
-        if col.hidden && !hidden.contains(&col.name.as_str()) {
-            hidden.push(col.name.as_str());
-        }
-    }
-    strip_fields(record, &hidden)
+/// Strips hidden columns and `deleted_at` from `record` and, per relation, from each nested
+/// child using that child table's own schema.
+fn sanitize_record(record: Value, schema: &TableSchema, registry: &TableRegistry) -> Value {
+    sanitize::sanitize_record(record, schema, registry)
+}
+
+/// JSON body extractor result: a malformed body or a missing/incorrect `Content-Type`
+/// is rendered inside the envelope as `422` / `10004` (PHP treats an unreadable body as
+/// a validation failure) instead of axum's plain-text rejection.
+type JsonBody = Result<Json<Value>, JsonRejection>;
+
+fn json_payload(body: JsonBody, request_id: &str) -> Result<Value, SpApiError> {
+    body.map(|Json(payload)| payload).map_err(|rejection| {
+        let reason = match rejection {
+            JsonRejection::MissingJsonContentType(_) => {
+                "Request body must be JSON (Content-Type: application/json)."
+            }
+            _ => "Malformed JSON request body.",
+        };
+        SpApiError::new(422, HttpErrorCode::InvalidRequest, reason)
+            .with_request_id(request_id.to_owned())
+    })
 }
 
 fn guard_reserved(
@@ -111,7 +127,11 @@ pub async fn show(
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(ApiResponse::ok(sanitize_record(record, &schema), request_id).with_meta_registry(&meta))
+    Ok(ApiResponse::ok(
+        sanitize_record(record, &schema, service.registry()),
+        request_id,
+    )
+    .with_meta_registry(&meta))
 }
 
 /// `POST /{table}`
@@ -122,7 +142,7 @@ pub async fn create(
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
-    Json(payload): Json<Value>,
+    body: JsonBody,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -133,16 +153,18 @@ pub async fn create(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let payload = json_payload(body, &request_id)?;
 
     let created = service
         .create(&table, payload, &opts)
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(
-        ApiResponse::created(sanitize_record(created, &schema), request_id)
-            .with_meta_registry(&meta),
+    Ok(ApiResponse::created(
+        sanitize_record(created, &schema, service.registry()),
+        request_id,
     )
+    .with_meta_registry(&meta))
 }
 
 /// `PUT /{table}/{id}`
@@ -153,7 +175,7 @@ pub async fn update(
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
-    Json(payload): Json<Value>,
+    body: JsonBody,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -165,6 +187,7 @@ pub async fn update(
         .clone();
     let id = parse_path_id(&raw_id, &schema);
     let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let payload = json_payload(body, &request_id)?;
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -172,7 +195,11 @@ pub async fn update(
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(ApiResponse::ok(sanitize_record(updated, &schema), request_id).with_meta_registry(&meta))
+    Ok(ApiResponse::ok(
+        sanitize_record(updated, &schema, service.registry()),
+        request_id,
+    )
+    .with_meta_registry(&meta))
 }
 
 /// `PATCH /{table}/{id}`
@@ -183,7 +210,7 @@ pub async fn patch(
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
-    Json(payload): Json<Value>,
+    body: JsonBody,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -195,6 +222,7 @@ pub async fn patch(
         .clone();
     let id = parse_path_id(&raw_id, &schema);
     let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let payload = json_payload(body, &request_id)?;
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -202,7 +230,11 @@ pub async fn patch(
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(ApiResponse::ok(sanitize_record(updated, &schema), request_id).with_meta_registry(&meta))
+    Ok(ApiResponse::ok(
+        sanitize_record(updated, &schema, service.registry()),
+        request_id,
+    )
+    .with_meta_registry(&meta))
 }
 
 /// `DELETE /{table}/{id}`
@@ -231,7 +263,11 @@ pub async fn delete(
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(ApiResponse::ok(sanitize_record(deleted, &schema), request_id).with_meta_registry(&meta))
+    Ok(ApiResponse::ok(
+        sanitize_record(deleted, &schema, service.registry()),
+        request_id,
+    )
+    .with_meta_registry(&meta))
 }
 
 /// `POST /{table}/{id}/restore`
@@ -259,7 +295,11 @@ pub async fn restore(
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(ApiResponse::ok(sanitize_record(restored, &schema), request_id).with_meta_registry(&meta))
+    Ok(ApiResponse::ok(
+        sanitize_record(restored, &schema, service.registry()),
+        request_id,
+    )
+    .with_meta_registry(&meta))
 }
 
 /// `DELETE /{table}/{id}/force`
@@ -287,7 +327,11 @@ pub async fn force_delete(
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(ApiResponse::ok(sanitize_record(deleted, &schema), request_id).with_meta_registry(&meta))
+    Ok(ApiResponse::ok(
+        sanitize_record(deleted, &schema, service.registry()),
+        request_id,
+    )
+    .with_meta_registry(&meta))
 }
 
 /// `POST /{table}/upsert`
@@ -298,7 +342,7 @@ pub async fn upsert(
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
-    Json(payload): Json<Value>,
+    body: JsonBody,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -309,6 +353,7 @@ pub async fn upsert(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let payload = json_payload(body, &request_id)?;
 
     let (records_payload, conflict_keys) = match payload {
         Value::Object(mut obj) => {
@@ -340,7 +385,7 @@ pub async fn upsert(
     let sanitized: Vec<Value> = result
         .records
         .into_iter()
-        .map(|r| sanitize_record(r, &schema))
+        .map(|r| sanitize_record(r, &schema, service.registry()))
         .collect();
 
     Ok(ApiResponse::ok(json!(sanitized), request_id)

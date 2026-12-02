@@ -164,11 +164,9 @@ fn default_validator_returns_422_with_all_field_errors() {
 }
 
 #[test]
-fn parse_if_match_handles_weak_quotes_wildcard_and_rejects_malformed_with_412() {
+fn parse_if_match_accepts_only_strong_numeric_etag_or_wildcard() {
     assert_eq!(parse_if_match("\"3\"").unwrap(), json!(3));
-    assert_eq!(parse_if_match("W/\"3\"").unwrap(), json!(3));
-    assert_eq!(parse_if_match("3").unwrap(), json!(3));
-    assert_eq!(parse_if_match("W/\"abc-1\"").unwrap(), json!("abc-1"));
+    assert_eq!(parse_if_match("  \"42\"  ").unwrap(), json!(42));
     assert_eq!(parse_if_match("*").unwrap(), json!("*"));
 
     assert_eq!(
@@ -176,13 +174,28 @@ fn parse_if_match_handles_weak_quotes_wildcard_and_rejects_malformed_with_412() 
         ExpectedVersion::Any
     );
     assert_eq!(
-        ExpectedVersion::from_if_match("W/\"7\"").unwrap(),
+        ExpectedVersion::from_if_match("\"7\"").unwrap(),
         ExpectedVersion::Exact(json!(7))
     );
 
-    for bad in ["", "   ", "W/", "\"\"", "\"3", "3\"", "a b"] {
+    for bad in [
+        "",
+        "   ",
+        "W/",
+        "\"\"",
+        "\"3",
+        "3\"",
+        "a b",
+        "3",
+        "W/\"3\"",
+        "\"abc-1\"",
+        "\"-1\"",
+        "\"1.5\"",
+        "\"1\", \"2\"",
+        "\"99999999999999999999999\"",
+    ] {
         let err = parse_if_match(bad).expect_err(&format!("expected 412 for {bad:?}"));
-        assert_eq!(err.status_code(), 412);
+        assert_eq!(err.status_code(), 412, "{bad:?}");
         assert_eq!(err.error_code(), HttpErrorCode::GeneralError);
     }
 }
@@ -197,7 +210,7 @@ fn optimistic_concurrency_returns_409_10016_with_current_record_on_mismatch() {
     });
 
     // Matching If-Match and expected_version pass
-    check_optimistic_concurrency(&current, &schema, None, Some("W/\"5\""))
+    check_optimistic_concurrency(&current, &schema, None, Some("\"5\""))
         .expect("matching If-Match should pass");
     check_optimistic_concurrency(&current, &schema, None, Some("*"))
         .expect("wildcard If-Match should pass");
@@ -214,7 +227,8 @@ fn optimistic_concurrency_returns_409_10016_with_current_record_on_mismatch() {
     assert_eq!(err.error_code().as_u16(), 10016);
     let body = err.to_json_body("req-409");
     assert_eq!(body["error_code"], 10016);
-    assert_eq!(body["current_record"], current);
+    assert_eq!(body["errors"]["current_record"], current);
+    assert!(body.get("current_record").is_none());
 
     // Stale If-Match -> 409 / 10016 with current_record
     let err_if_match = check_optimistic_concurrency(&current, &schema, None, Some("\"4\""))
@@ -222,7 +236,7 @@ fn optimistic_concurrency_returns_409_10016_with_current_record_on_mismatch() {
     assert_eq!(err_if_match.status_code(), 409);
     assert_eq!(err_if_match.error_code(), HttpErrorCode::VersionConflict);
     assert_eq!(
-        err_if_match.to_json_body("req-409-2")["current_record"],
+        err_if_match.to_json_body("req-409-2")["errors"]["current_record"],
         current
     );
 
@@ -278,7 +292,6 @@ async fn nested_write_unauthorized_child_table_returns_403_and_rolls_back_parent
     ));
     let comments = TableSchema::new("comments")
         .tenant("tenant_id")
-        .auth_write(false)
         .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
         .column(ColumnDef::new("post_id", ColumnType::Integer).nullable(false))
         .column(ColumnDef::new("body", ColumnType::String).nullable(false));
@@ -316,7 +329,8 @@ async fn nested_write_unauthorized_child_table_returns_403_and_rolls_back_parent
     assert_eq!(store.count("posts").await, 0);
     assert_eq!(store.count("comments").await, 0);
 
-    // Also verify NestedWriteAuthorizer directly when auth_write == false
+    // NestedWriteAuthorizer denies only through the callback (auth_write means
+    // "requires authentication", not "deny").
     let mut reg2 = TableRegistry::default();
     reg2.register_table(posts_schema().relation(RelationDef::new(
         "comments",
@@ -326,15 +340,27 @@ async fn nested_write_unauthorized_child_table_returns_403_and_rolls_back_parent
         "id",
     )));
     reg2.register_table(TableSchema::new("comments").auth_write(false));
-    let auth_err = NestedWriteAuthorizer::authorize(
+    let nested_payload = json!({"title": "A", "comments": [{"body": "x"}]});
+    NestedWriteAuthorizer::authorize(
         reg2.get("posts").unwrap(),
-        &json!({"title": "A", "comments": [{"body": "x"}]}),
+        &nested_payload,
         &reg2,
         &opts,
         None,
     )
-    .expect_err("auth_write=false child must be 403");
+    .expect("auth_write=false without a denying callback is not a 403");
+    let deny_comments: sp_api_rust::crud::nested::WriteAuthorizer =
+        Arc::new(|table, _opts| table != "comments");
+    let auth_err = NestedWriteAuthorizer::authorize(
+        reg2.get("posts").unwrap(),
+        &nested_payload,
+        &reg2,
+        &opts,
+        Some(&deny_comments),
+    )
+    .expect_err("callback denial must be 403");
     assert_eq!(auth_err.status_code(), 403);
+    assert_eq!(auth_err.error_code(), HttpErrorCode::PermissionDenied);
 }
 
 #[tokio::test]
@@ -623,15 +649,31 @@ async fn http_record_handlers_end_to_end() {
     shown.assert_ok();
     assert_eq!(shown.json()["data"]["title"], "Hello HTTP");
 
-    // PATCH /api/v1/posts/{id} with stale If-Match -> 409
-    let conflict = app
+    // PATCH with a weak If-Match -> 412 (only a strong "<digits>" or * is usable)
+    let weak = app
         .patch(format!("/api/v1/posts/{id}"))
         .header("X-Tenant-ID", "t-1")
         .header("If-Match", "W/\"999\"")
         .json(json!({"title": "Stale"}))
         .await;
+    weak.assert_status(412);
+    assert_eq!(weak.json()["success"], false);
+
+    // PATCH /api/v1/posts/{id} with stale If-Match -> 409, sanitized errors.current_record
+    let conflict = app
+        .patch(format!("/api/v1/posts/{id}"))
+        .header("X-Tenant-ID", "t-1")
+        .header("If-Match", "\"999\"")
+        .json(json!({"title": "Stale"}))
+        .await;
     conflict.assert_status(409);
-    assert_eq!(conflict.json()["error_code"], 10016);
+    let conflict_body = conflict.json();
+    assert_eq!(conflict_body["error_code"], 10016);
+    assert!(conflict_body.get("current_record").is_none());
+    let current_record = &conflict_body["errors"]["current_record"];
+    assert_eq!(current_record["title"], "Hello HTTP");
+    assert!(current_record.get("secret_note").is_none());
+    assert!(current_record.get("deleted_at").is_none());
 
     // DELETE -> POST restore -> DELETE force
     app.delete(format!("/api/v1/posts/{id}"))
@@ -950,4 +992,536 @@ async fn after_hooks_and_events_see_nested_children() {
             assert!(record.get("comments").is_some());
         }
     }
+}
+
+// ---- final fix wave ----
+
+fn versioned_posts_with_hidden() -> TableSchema {
+    posts_schema()
+        .hidden(["secret_note"])
+        .column(ColumnDef::new("secret_note", ColumnType::String))
+        .column(ColumnDef::new("internal", ColumnType::String).hidden(true))
+}
+
+#[test]
+fn conflict_current_record_is_sanitized_and_nested_under_errors() {
+    let schema = versioned_posts_with_hidden();
+    let current = json!({
+        "id": 1,
+        "title": "Server Title",
+        "secret_note": "s",
+        "internal": "i",
+        "deleted_at": null,
+        "version": 5
+    });
+    let err = check_optimistic_concurrency(&current, &schema, None, Some("\"4\""))
+        .expect_err("stale If-Match must fail");
+    assert_eq!(err.status_code(), 409);
+    let body = err.to_json_body("req");
+    assert!(body.get("current_record").is_none());
+    let rec = &body["errors"]["current_record"];
+    assert_eq!(rec["title"], "Server Title");
+    assert_eq!(rec["version"], 5);
+    for leaked in ["secret_note", "internal", "deleted_at"] {
+        assert!(rec.get(leaked).is_none(), "{leaked} leaked into 409 body");
+    }
+}
+
+#[test]
+fn optimistic_concurrency_body_precedence_integer_check_and_versionless_tables() {
+    let schema = posts_schema();
+    let current = json!({"id": 1, "version": 5});
+
+    // Body expected_version wins over a well-formed header.
+    let v5 = json!(5);
+    check_optimistic_concurrency(&current, &schema, Some(&v5), Some("\"4\""))
+        .expect("body expected_version takes precedence");
+    let v4 = json!(4);
+    let err = check_optimistic_concurrency(&current, &schema, Some(&v4), Some("\"5\""))
+        .expect_err("stale body wins over matching header");
+    assert_eq!(err.status_code(), 409);
+
+    // A malformed header is still refused even when the body carries a version.
+    let err = check_optimistic_concurrency(&current, &schema, Some(&v5), Some("W/\"5\""))
+        .expect_err("weak header is 412");
+    assert_eq!(err.status_code(), 412);
+
+    // Digit strings are whole numbers.
+    check_optimistic_concurrency(&current, &schema, Some(&json!("5")), None)
+        .expect("digit string matches");
+
+    // Non-integer expected_version -> 422 / 10004.
+    for bad in [
+        json!("abc"),
+        json!(1.5),
+        json!(true),
+        json!([5]),
+        json!("5a"),
+    ] {
+        let err = check_optimistic_concurrency(&current, &schema, Some(&bad), None)
+            .expect_err(&format!("{bad} must be rejected"));
+        assert_eq!(err.status_code(), 422, "{bad}");
+        assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+    }
+
+    // No version_column: the check is skipped entirely (no "version" fallback).
+    let plain = TableSchema::new("plain").column(ColumnDef::new("id", ColumnType::Integer));
+    let row = json!({"id": 1, "version": 5});
+    check_optimistic_concurrency(&row, &plain, Some(&json!(4)), None)
+        .expect("versionless table skips expected_version");
+    check_optimistic_concurrency(&row, &plain, None, Some("W/\"garbage\""))
+        .expect("versionless table ignores If-Match");
+    check_optimistic_concurrency(&row, &plain, Some(&json!("abc")), None)
+        .expect("versionless table ignores expected_version entirely");
+}
+
+#[tokio::test]
+async fn patch_with_version_column_uses_body_over_header_end_to_end() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(posts_schema());
+    let service = RecordService::new(InMemoryRecordStore::new(), registry);
+    let opts = actor_opts(None);
+    let post = service
+        .create("posts", json!({"title": "a", "views": 1}), &opts)
+        .await
+        .unwrap();
+    assert_eq!(post["version"], 1);
+    let updated = service
+        .patch(
+            "posts",
+            &post["id"],
+            json!({"title": "b", "expected_version": 1}),
+            &opts,
+            Some("\"7\""),
+        )
+        .await
+        .expect("body expected_version wins");
+    assert_eq!(updated["version"], 2);
+}
+
+#[tokio::test]
+async fn auth_write_flag_does_not_deny_writes_only_the_callback_does() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::{RelationDef, RelationKind, TableRegistry};
+    use std::sync::Arc;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(posts_schema().auth_write(false).relation(RelationDef::new(
+        "comments",
+        RelationKind::HasMany,
+        "comments",
+        "post_id",
+        "id",
+    )));
+    registry.register_table(
+        TableSchema::new("comments")
+            .auth_write(false)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("post_id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("body", ColumnType::String).nullable(false)),
+    );
+
+    // No authorizer: auth_write=false neither 403s the table nor its nested child.
+    let service = RecordService::new(InMemoryRecordStore::new(), registry.clone());
+    let post = service
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1, "comments": [{"body": "c"}]}),
+            &actor_opts(None),
+        )
+        .await
+        .expect("auth_write=false must not deny");
+    assert_eq!(post["comments"][0]["body"], "c");
+
+    // The callback is the only source of 403, for the table and for nested children.
+    let deny_posts = RecordService::new(InMemoryRecordStore::new(), registry.clone())
+        .with_authorizer(Arc::new(|table, _| table != "posts"));
+    let err = deny_posts
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1}),
+            &actor_opts(None),
+        )
+        .await
+        .expect_err("callback denies posts");
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(err.error_code(), HttpErrorCode::PermissionDenied);
+
+    let store = InMemoryRecordStore::new();
+    let deny_comments = RecordService::new(store.clone(), registry)
+        .with_authorizer(Arc::new(|table, _| table != "comments"));
+    let err = deny_comments
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1, "comments": [{"body": "c"}]}),
+            &actor_opts(None),
+        )
+        .await
+        .expect_err("callback denies nested comments");
+    assert_eq!(err.status_code(), 403);
+    assert_eq!(store.count("posts").await, 0);
+}
+
+#[test]
+fn extractor_keeps_only_declared_columns_and_handles_primary_key_per_action() {
+    let schema = posts_schema();
+    let opts = actor_opts(None);
+
+    // Unknown keys are rejected like PHP's validatePayloadFields (422 / 10004).
+    let err = RecordPayloadExtractor::extract(
+        json!({"title": "x", "views": 1, "bogus": 1}),
+        &schema,
+        WriteAction::Create,
+        &opts,
+    )
+    .expect_err("unknown key");
+    assert_eq!(err.status_code(), 422);
+    assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+
+    // Read-only (write-disabled) columns are dropped silently.
+    let out = RecordPayloadExtractor::extract(
+        json!({"title": "x", "computed_slug": "s"}),
+        &schema,
+        WriteAction::Patch,
+        &opts,
+    )
+    .unwrap();
+    assert!(!out.contains_key("computed_slug"));
+
+    // Primary key: never written on Update/Patch; kept for Upsert conflict matching.
+    for action in [WriteAction::Update, WriteAction::Patch] {
+        let out =
+            RecordPayloadExtractor::extract(json!({"id": 9, "title": "x"}), &schema, action, &opts)
+                .unwrap();
+        assert!(
+            !out.contains_key("id"),
+            "{action:?} must drop the primary key"
+        );
+    }
+    let out = RecordPayloadExtractor::extract(
+        json!({"id": 9, "title": "x"}),
+        &schema,
+        WriteAction::Upsert,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.get("id"), Some(&json!(9)));
+
+    // Relation keys are not columns: they are not written as data (nested handling
+    // receives them before extraction).
+    let with_rel = posts_schema().relation(sp_api_rust::schema::RelationDef::new(
+        "comments",
+        sp_api_rust::schema::RelationKind::HasMany,
+        "comments",
+        "post_id",
+        "id",
+    ));
+    let out = RecordPayloadExtractor::extract(
+        json!({"title": "x", "comments": [{"body": "c"}]}),
+        &with_rel,
+        WriteAction::Upsert,
+        &opts,
+    )
+    .unwrap();
+    assert!(!out.contains_key("comments"));
+}
+
+#[tokio::test]
+async fn unknown_payload_key_is_rejected_by_create_and_patch() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(posts_schema());
+    let store = InMemoryRecordStore::new();
+    let service = RecordService::new(store.clone(), registry);
+    let opts = actor_opts(None);
+    let err = service
+        .create("posts", json!({"title": "a", "views": 1, "nope": 1}), &opts)
+        .await
+        .expect_err("unknown key on create");
+    assert_eq!(err.status_code(), 422);
+    assert_eq!(store.count("posts").await, 0);
+
+    let post = service
+        .create("posts", json!({"title": "a", "views": 1}), &opts)
+        .await
+        .unwrap();
+    let err = service
+        .patch("posts", &post["id"], json!({"nope": 1}), &opts, None)
+        .await
+        .expect_err("unknown key on patch");
+    assert_eq!(err.status_code(), 422);
+
+    // Patch cannot move the primary key.
+    let patched = service
+        .patch(
+            "posts",
+            &post["id"],
+            json!({"id": 999, "title": "b"}),
+            &opts,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched["id"], post["id"]);
+}
+
+#[test]
+fn sanitize_record_strips_each_nested_childs_own_hidden_columns() {
+    use sp_api_rust::crud::sanitize::sanitize_record;
+    use sp_api_rust::schema::{RelationDef, RelationKind, TableRegistry};
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        TableSchema::new("posts")
+            .hidden(["secret"])
+            .column(ColumnDef::new("id", ColumnType::Integer))
+            .column(ColumnDef::new("secret", ColumnType::String))
+            .relation(RelationDef::new(
+                "comments",
+                RelationKind::HasMany,
+                "comments",
+                "post_id",
+                "id",
+            )),
+    );
+    registry.register_table(
+        TableSchema::new("comments")
+            .column(ColumnDef::new("id", ColumnType::Integer))
+            .column(ColumnDef::new("token", ColumnType::String).hidden(true))
+            .column(ColumnDef::new("secret", ColumnType::String))
+            .relation(RelationDef::new(
+                "replies",
+                RelationKind::HasMany,
+                "replies",
+                "comment_id",
+                "id",
+            )),
+    );
+    registry.register_table(
+        TableSchema::new("replies")
+            .hidden(["ip"])
+            .column(ColumnDef::new("id", ColumnType::Integer))
+            .column(ColumnDef::new("ip", ColumnType::String)),
+    );
+
+    let record = json!({
+        "id": 1,
+        "secret": "parent-secret",
+        "deleted_at": null,
+        "comments": [{
+            "id": 10,
+            "token": "child-token",
+            "secret": "child-visible",
+            "deleted_at": null,
+            "replies": [{"id": 100, "ip": "1.2.3.4", "deleted_at": null}]
+        }]
+    });
+    let out = sanitize_record(record, registry.get("posts").unwrap(), &registry);
+    assert!(out.get("secret").is_none());
+    assert!(out.get("deleted_at").is_none());
+    let child = &out["comments"][0];
+    assert!(child.get("token").is_none(), "child hidden column leaked");
+    assert!(child.get("deleted_at").is_none());
+    assert_eq!(
+        child["secret"], "child-visible",
+        "parent hidden list must not apply to child"
+    );
+    let reply = &child["replies"][0];
+    assert!(reply.get("ip").is_none(), "grandchild hidden column leaked");
+    assert_eq!(reply["id"], 100);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_patches_from_same_version_exactly_one_wins() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+    use sp_api_rust::triggers::{RecordTrigger, TriggerFuture};
+    use std::sync::Arc;
+
+    // Yields inside the transaction so both writers would interleave without isolation.
+    struct Yielder;
+    impl RecordTrigger for Yielder {
+        fn before_update<'a>(
+            &'a self,
+            _t: &'a str,
+            _id: &'a Value,
+            _data: &'a mut serde_json::Map<String, Value>,
+        ) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    for _ in 0..20 {
+        let mut registry = TableRegistry::default();
+        registry.register_table(posts_schema());
+        let mut service = RecordService::new(InMemoryRecordStore::new(), registry);
+        service.register_trigger("posts", Arc::new(Yielder));
+        let service = Arc::new(service);
+        let opts = actor_opts(None);
+        let post = service
+            .create("posts", json!({"title": "a", "views": 1}), &opts)
+            .await
+            .unwrap();
+        let id = post["id"].clone();
+
+        let (s1, s2) = (Arc::clone(&service), Arc::clone(&service));
+        let (id1, id2) = (id.clone(), id.clone());
+        let (o1, o2) = (opts.clone(), opts.clone());
+        let t1 = tokio::spawn(async move {
+            s1.patch(
+                "posts",
+                &id1,
+                json!({"title": "one", "expected_version": 1}),
+                &o1,
+                None,
+            )
+            .await
+        });
+        let t2 = tokio::spawn(async move {
+            s2.patch(
+                "posts",
+                &id2,
+                json!({"title": "two", "expected_version": 1}),
+                &o2,
+                None,
+            )
+            .await
+        });
+        let results = [t1.await.unwrap(), t2.await.unwrap()];
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok, 1, "exactly one concurrent writer must win");
+        let conflict = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+        assert_eq!(conflict.status_code(), 409);
+        let stored = service.show("posts", &id, &opts, false).await.unwrap();
+        assert_eq!(stored["version"], 2);
+    }
+}
+
+#[tokio::test]
+async fn nested_child_requires_parent_owner_key_value() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::{RelationDef, RelationKind, TableRegistry};
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        posts_schema()
+            .column(ColumnDef::new("external_ref", ColumnType::String))
+            .relation(RelationDef::new(
+                "comments",
+                RelationKind::HasMany,
+                "comments",
+                "post_ref",
+                "external_ref",
+            )),
+    );
+    registry.register_table(
+        TableSchema::new("comments")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("post_ref", ColumnType::String))
+            .column(ColumnDef::new("body", ColumnType::String).nullable(false)),
+    );
+    let store = InMemoryRecordStore::new();
+    let service = RecordService::new(store.clone(), registry);
+
+    // Parent has no external_ref: the client-sent FK must not be kept.
+    let err = service
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1, "comments": [{"body": "c", "post_ref": "spoof"}]}),
+            &actor_opts(None),
+        )
+        .await
+        .expect_err("absent owner key must be 422");
+    assert_eq!(err.status_code(), 422);
+    assert_eq!(store.count("posts").await, 0);
+    assert_eq!(store.count("comments").await, 0);
+
+    let err = service
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1, "external_ref": null, "comments": [{"body": "c", "post_ref": "spoof"}]}),
+            &actor_opts(None),
+        )
+        .await
+        .expect_err("null owner key must be 422");
+    assert_eq!(err.status_code(), 422);
+
+    let ok = service
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1, "external_ref": "R1", "comments": [{"body": "c", "post_ref": "spoof"}]}),
+            &actor_opts(None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["comments"][0]["post_ref"], "R1");
+}
+
+#[laravel::test]
+async fn malformed_or_untyped_json_bodies_render_in_the_envelope() {
+    use laravel::testing::prelude::*;
+    use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+    use sp_api_rust::http::middleware::RequestIdMiddleware;
+    use sp_api_rust::http::router::register_api_routes;
+    use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::new(|reg| {
+                reg.register_table(posts_schema());
+            }));
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(RequestIdMiddleware);
+            middleware.append(PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let sp_cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| {
+                register_api_routes(route, &sp_cfg);
+            });
+        })
+        .create();
+
+    let malformed = app
+        .post("/api/v1/posts")
+        .header("X-Tenant-ID", "t-1")
+        .header("Content-Type", "application/json")
+        .body("{\"title\": ")
+        .await;
+    malformed.assert_status(422);
+    let body = malformed.json();
+    assert_eq!(body["success"], false);
+    assert_eq!(body["error_code"], 10004);
+    assert!(body["meta"]["request_id"].is_string());
+
+    let untyped = app
+        .patch("/api/v1/posts/1")
+        .header("X-Tenant-ID", "t-1")
+        .body("{\"title\": \"x\"}")
+        .await;
+    untyped.assert_status(422);
+    let body = untyped.json();
+    assert_eq!(body["success"], false);
+    assert_eq!(body["error_code"], 10004);
+
+    let upsert = app
+        .post("/api/v1/posts/upsert")
+        .header("X-Tenant-ID", "t-1")
+        .header("Content-Type", "application/json")
+        .body("not json")
+        .await;
+    upsert.assert_status(422);
+    assert_eq!(upsert.json()["error_code"], 10004);
 }

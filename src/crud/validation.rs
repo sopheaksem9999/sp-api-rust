@@ -31,8 +31,9 @@ const VERSION_CONTROL_FIELDS: [&str; 2] = ["expected_version", "_version"];
 pub struct RecordPayloadExtractor;
 
 impl RecordPayloadExtractor {
-    /// Extracts writable columns from `payload`, stripping server-managed fields
-    /// and injecting tenant/userstamp columns as configured.
+    /// Extracts writable columns from `payload`: refuses unknown keys (`422` / `10004`),
+    /// keeps only declared, non-read-only columns, drops the primary key on Update/Patch,
+    /// strips server-managed fields, and injects tenant/userstamp columns as configured.
     #[allow(clippy::result_large_err)]
     pub fn extract(
         payload: Value,
@@ -59,7 +60,47 @@ impl RecordPayloadExtractor {
             ));
         }
 
+        // Like PHP `RelationshipResolverUtils::validatePayloadFields`: a key that is neither a
+        // declared column nor a relation is refused. Server-managed and concurrency-control
+        // keys are tolerated here and stripped below.
+        if let Some(unknown) = obj.keys().find(|key| !is_known_key(key, schema)) {
+            let mut columns: Vec<&str> = schema.columns.keys().map(String::as_str).collect();
+            columns.sort_unstable();
+            let relations: Vec<&str> = schema.relations.keys().map(String::as_str).collect();
+            let list = |items: &[&str]| {
+                if items.is_empty() {
+                    "none".to_owned()
+                } else {
+                    items.join(", ")
+                }
+            };
+            return Err(SpApiError::new(
+                422,
+                HttpErrorCode::InvalidRequest,
+                format!(
+                    "Unknown field '{unknown}' in payload for table '{}'. Valid columns: {}. Valid relationships: {}.",
+                    schema.name,
+                    list(&columns),
+                    list(&relations),
+                ),
+            ));
+        }
+
         obj.retain(|key, _| {
+            // Only declared columns are written; relation keys go to the nested step
+            // (`NestedWritePlan`) before extraction and are never column data.
+            if key.as_str() == schema.primary_key {
+                // Updates never move the primary key. Create keeps an explicit key (PHP
+                // `buildCrudPayload` preserves it, e.g. client UUIDs); Upsert keeps it for
+                // conflict matching / the insert branch.
+                return matches!(action, WriteAction::Create | WriteAction::Upsert);
+            }
+            let Some(col) = schema.columns.get(key) else {
+                return false;
+            };
+            if col.read_only {
+                return false;
+            }
             if VERSION_CONTROL_FIELDS.contains(&key.as_str()) {
                 return false;
             }
@@ -69,9 +110,6 @@ impl RecordPayloadExtractor {
             if USERSTAMP_FIELDS.contains(&key.as_str())
                 || schema.version_column.as_deref() == Some(key.as_str())
             {
-                return false;
-            }
-            if schema.columns.get(key).is_some_and(|col| col.read_only) {
                 return false;
             }
             if opts.tenant_enabled
@@ -111,6 +149,18 @@ impl RecordPayloadExtractor {
             .filter(|v| !v.is_null())
             .cloned()
     }
+}
+
+/// Whether `key` may appear in a write payload for `schema` without being refused.
+fn is_known_key(key: &str, schema: &TableSchema) -> bool {
+    schema.columns.contains_key(key)
+        || schema.relations.contains_key(key)
+        || key == schema.primary_key
+        || schema.tenant_column.as_deref() == Some(key)
+        || schema.version_column.as_deref() == Some(key)
+        || VERSION_CONTROL_FIELDS.contains(&key)
+        || TIMESTAMP_FIELDS.contains(&key)
+        || USERSTAMP_FIELDS.contains(&key)
 }
 
 /// Validates extracted record payloads against a [`TableSchema`].

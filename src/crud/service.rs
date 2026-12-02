@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use laravel::time::Timestamp;
 use serde_json::{Map, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::crud::nested::{NestedChildOp, NestedWriteAuthorizer, NestedWritePlan, WriteAuthorizer};
+use crate::crud::sanitize::sanitize_row;
 use crate::crud::validation::{
     DefaultValidator, RecordPayloadExtractor, RecordValidator, WriteAction, WriteOptions,
 };
@@ -17,12 +18,12 @@ use crate::error::{HttpErrorCode, SpApiError};
 use crate::schema::{IdType, RelationKind, TableRegistry, TableSchema};
 use crate::triggers::{RecordEvent, RecordTrigger, TriggerRegistry};
 
-/// Parsed optimistic concurrency expectation from `If-Match` or payload version fields.
+/// Parsed optimistic concurrency expectation from `If-Match` or the `expected_version` body field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpectedVersion {
-    /// Wildcard `*` matches any existing record version.
+    /// Wildcard `*`: no version check.
     Any,
-    /// Exact version value that must match the stored record version.
+    /// Exact whole-number version that must match the stored record version.
     Exact(Value),
 }
 
@@ -39,49 +40,78 @@ impl ExpectedVersion {
     }
 }
 
-/// Parses an `If-Match` header value (supporting optional `W/` weak prefix,
-/// surrounding `"..."`, integer, string, or `"*"`).
+/// Parses an `If-Match` header value, matching PHP `HasCrudOperations::payloadWithIfMatch`:
+/// only one strong ETag of whole-number digits (`"3"`) or the wildcard `*` is usable.
 ///
-/// Rejects empty, unterminated quotes, or malformed values with `412 Precondition Failed`.
+/// Anything else (weak `W/"3"`, unquoted `3`, non-numeric `"abc"`, a list, empty)
+/// is a precondition the server cannot honour and is refused with `412 Precondition Failed`.
 #[allow(clippy::result_large_err)]
 pub fn parse_if_match(header: &str) -> Result<Value, SpApiError> {
     let trimmed = header.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_if_match());
-    }
-
     if trimmed == "*" {
         return Ok(Value::String("*".to_owned()));
     }
 
-    let token = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
-    if token.is_empty() {
-        return Err(invalid_if_match());
-    }
-
-    if token.starts_with('"') {
-        if token.len() < 2 || !token.ends_with('"') {
-            return Err(invalid_if_match());
-        }
-        let inner = &token[1..token.len() - 1];
-        if inner.is_empty() || inner.contains('"') {
-            return Err(invalid_if_match());
-        }
-        return Ok(parse_version_scalar(inner));
-    }
-
-    if token.contains('"') || token.chars().any(char::is_whitespace) {
-        return Err(invalid_if_match());
-    }
-
-    Ok(parse_version_scalar(token))
+    let digits = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|inner| !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(invalid_if_match)?;
+    let version: u64 = digits.parse().map_err(|_| invalid_if_match())?;
+    Ok(Value::Number(version.into()))
 }
 
-/// Verifies optimistic concurrency against `current_record` using `if_match` (when provided)
-/// or `expected_version`.
+/// Resolves the effective version expectation for a write on `schema`.
 ///
-/// Returns `412` on malformed `If-Match`, or `409` (`HttpErrorCode::VersionConflict` `10016`)
-/// containing `current_record` on version mismatch.
+/// - Tables without a `version_column` skip the check entirely (`Ok(None)`): neither the
+///   header nor the body is inspected.
+/// - A present `If-Match` must be well-formed (`412` otherwise), even when the body also
+///   carries `expected_version`.
+/// - A non-null body `expected_version` must be a whole number (integer or digit string),
+///   else `422` / `10004`; when valid it takes precedence over the header.
+/// - `If-Match: *` adds no check.
+#[allow(clippy::result_large_err)]
+pub fn resolve_expected_version(
+    schema: &TableSchema,
+    expected_version: Option<&Value>,
+    if_match: Option<&str>,
+) -> Result<Option<Value>, SpApiError> {
+    if schema.version_column.is_none() {
+        return Ok(None);
+    }
+
+    let header = if_match.map(ExpectedVersion::from_if_match).transpose()?;
+
+    if let Some(body) = expected_version.filter(|v| !v.is_null()) {
+        let whole = match body {
+            Value::Number(n) if n.is_i64() || n.is_u64() => Some(body.clone()),
+            // Digit strings are normalized to a number so "05" matches a stored 5.
+            Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<u64>().ok().map(|n| Value::Number(n.into()))
+            }
+            _ => None,
+        };
+        return whole.map(Some).ok_or_else(|| {
+            SpApiError::new(
+                422,
+                HttpErrorCode::InvalidRequest,
+                "expected_version must be a whole number.",
+            )
+        });
+    }
+
+    Ok(match header {
+        Some(ExpectedVersion::Exact(v)) => Some(v),
+        Some(ExpectedVersion::Any) | None => None,
+    })
+}
+
+/// Verifies optimistic concurrency against `current_record` using the body
+/// `expected_version` (preferred) or `If-Match`, per [`resolve_expected_version`].
+///
+/// Returns `412` on malformed `If-Match`, `422` on a non-integer `expected_version`, or
+/// `409` (`HttpErrorCode::VersionConflict` `10016`) carrying the sanitized `current_record`
+/// (hidden columns and `deleted_at` removed) on version mismatch.
 #[allow(clippy::result_large_err)]
 pub fn check_optimistic_concurrency(
     current_record: &Value,
@@ -89,55 +119,48 @@ pub fn check_optimistic_concurrency(
     expected_version: Option<&Value>,
     if_match: Option<&str>,
 ) -> Result<(), SpApiError> {
-    let expected = if let Some(raw_header) = if_match {
-        ExpectedVersion::from_if_match(raw_header)?
-    } else if let Some(ver) = expected_version {
-        ExpectedVersion::Exact(ver.clone())
-    } else {
+    let Some(expected) = resolve_expected_version(schema, expected_version, if_match)? else {
         return Ok(());
     };
-
-    let ExpectedVersion::Exact(expected_val) = expected else {
-        return Ok(());
-    };
-
-    let version_col = schema.version_column.as_deref().unwrap_or("version");
-    let Some(actual) = current_record.get(version_col) else {
-        return Err(SpApiError::version_conflict(current_record.clone()));
-    };
-
-    if versions_match(actual, &expected_val) {
-        Ok(())
-    } else {
-        Err(SpApiError::version_conflict(current_record.clone()))
-    }
+    ensure_version_matches(current_record, schema, &expected)
 }
 
-fn parse_version_scalar(raw: &str) -> Value {
-    if let Ok(n) = raw.parse::<i64>() {
-        Value::Number(n.into())
+#[allow(clippy::result_large_err)]
+fn ensure_version_matches(
+    current_record: &Value,
+    schema: &TableSchema,
+    expected: &Value,
+) -> Result<(), SpApiError> {
+    let Some(version_col) = schema.version_column.as_deref() else {
+        return Ok(());
+    };
+    let matches = current_record
+        .get(version_col)
+        .is_some_and(|actual| versions_match(actual, expected));
+    if matches {
+        Ok(())
     } else {
-        Value::String(raw.to_owned())
+        Err(SpApiError::version_conflict(sanitize_row(
+            current_record.clone(),
+            schema,
+        )))
     }
 }
 
 fn versions_match(actual: &Value, expected: &Value) -> bool {
-    if actual == expected {
-        return true;
-    }
-    match (actual, expected) {
-        (Value::Number(a), Value::String(b)) | (Value::String(b), Value::Number(a)) => {
-            a.to_string() == *b
-        }
-        _ => false,
-    }
+    let as_text = |v: &Value| match v {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    };
+    matches!((as_text(actual), as_text(expected)), (Some(a), Some(b)) if a == b)
 }
 
 fn invalid_if_match() -> SpApiError {
     SpApiError::new(
         412,
         HttpErrorCode::GeneralError,
-        "Malformed If-Match header",
+        "If-Match must be one strong ETag of the form \"3\" (the version you read), or *.",
     )
 }
 
@@ -244,9 +267,16 @@ struct InMemoryState {
     tables: BTreeMap<String, TableBucket>,
 }
 
-/// Transactional snapshot for [`InMemoryRecordStore`].
-#[derive(Debug, Clone)]
+/// Transaction handle for [`InMemoryRecordStore`].
+///
+/// Holds the store's write lock for its whole life, so transactions are serialized:
+/// a read-check-write sequence (such as the optimistic-concurrency check and version
+/// bump) is atomic with respect to every other transaction. Writes go to `snapshot`
+/// and are published through the held guard on commit; dropping the handle (rollback)
+/// discards them.
+#[derive(Debug)]
 pub struct InMemoryTx {
+    guard: OwnedRwLockWriteGuard<InMemoryState>,
     snapshot: InMemoryState,
 }
 
@@ -303,17 +333,19 @@ impl RecordStore for InMemoryRecordStore {
 
     fn begin_tx(&self) -> StoreFuture<'_, Self::Tx> {
         Box::pin(async move {
-            let guard = self.state.read().await;
-            Ok(InMemoryTx {
-                snapshot: guard.clone(),
-            })
+            let guard = Arc::clone(&self.state).write_owned().await;
+            let snapshot = guard.clone();
+            Ok(InMemoryTx { guard, snapshot })
         })
     }
 
     fn commit(&self, tx: Self::Tx) -> StoreFuture<'_, ()> {
         Box::pin(async move {
-            let mut guard = self.state.write().await;
-            *guard = tx.snapshot;
+            let InMemoryTx {
+                mut guard,
+                snapshot,
+            } = tx;
+            *guard = snapshot;
             Ok(())
         })
     }
@@ -747,6 +779,8 @@ impl<S: RecordStore> RecordService<S> {
         self.ensure_tenant_if_required(&schema, opts)?;
         self.check_table_write_auth(&schema, opts)?;
 
+        let expected_version = resolve_expected_version(&schema, None, if_match)?;
+
         let mut tx = self.store.begin_tx().await?;
         let res: Result<(Value, RecordEvent), SpApiError> = async {
             let current = self
@@ -755,7 +789,9 @@ impl<S: RecordStore> RecordService<S> {
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, id))?;
 
-            check_optimistic_concurrency(&current, &schema, None, if_match)?;
+            if let Some(ref expected) = expected_version {
+                ensure_version_matches(&current, &schema, expected)?;
+            }
 
             let force = !schema.soft_deletes;
             for trigger in self.triggers.for_table(&schema.name) {
@@ -1117,7 +1153,11 @@ impl<S: RecordStore> RecordService<S> {
             self.authorizer.as_ref(),
         )?;
 
-        let expected_version = RecordPayloadExtractor::extract_expected_version(&payload);
+        let expected_version = resolve_expected_version(
+            &schema,
+            RecordPayloadExtractor::extract_expected_version(&payload).as_ref(),
+            if_match,
+        )?;
         let NestedWritePlan {
             parent_payload,
             children,
@@ -1134,7 +1174,9 @@ impl<S: RecordStore> RecordService<S> {
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, id))?;
 
-            check_optimistic_concurrency(&current, &schema, expected_version.as_ref(), if_match)?;
+            if let Some(ref expected) = expected_version {
+                ensure_version_matches(&current, &schema, expected)?;
+            }
 
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.before_update(&schema.name, id, &mut data).await?;
@@ -1267,7 +1309,28 @@ impl<S: RecordStore> RecordService<S> {
                 ));
             }
             let child_schema = self.registry.get(&child_op.relation.target_table)?.clone();
-            let owner_val = parent.get(&child_op.relation.owner_key).cloned();
+            if child_op.items.is_empty() {
+                if let Some(obj) = parent_out.as_object_mut() {
+                    obj.insert(child_op.relation.name.clone(), Value::Array(Vec::new()));
+                }
+                continue;
+            }
+            // The child FK always comes from the saved parent; a missing or null owner key
+            // is refused rather than keeping a client-supplied FK.
+            let Some(owner_val) = parent
+                .get(&child_op.relation.owner_key)
+                .filter(|v| !v.is_null())
+                .cloned()
+            else {
+                return Err(SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidRequest,
+                    format!(
+                        "Cannot write nested relation [{}]: parent [{}] has no value.",
+                        child_op.relation.name, child_op.relation.owner_key
+                    ),
+                ));
+            };
             let mut created_children = Vec::with_capacity(child_op.items.len());
 
             for mut item in child_op.items.clone() {
@@ -1281,9 +1344,7 @@ impl<S: RecordStore> RecordService<S> {
                         ),
                     ));
                 };
-                if let Some(fk_val) = owner_val.clone() {
-                    map.insert(child_op.relation.foreign_key.clone(), fk_val);
-                }
+                map.insert(child_op.relation.foreign_key.clone(), owner_val.clone());
                 if child_op.relation.kind == RelationKind::MorphHasMany
                     && let Some((col, val)) = &child_op.relation.morph_type
                 {
@@ -1327,11 +1388,14 @@ impl<S: RecordStore> RecordService<S> {
         schema: &TableSchema,
         opts: &WriteOptions,
     ) -> Result<(), SpApiError> {
+        // `auth_write = true` means writes require an authenticated caller (401 / 10002
+        // when unauthenticated); it is not a deny switch. 401 enforcement is deferred to
+        // SPAPI-31 (permissions). 403 comes only from the host's WriteAuthorizer callback.
         let allowed = self
             .authorizer
             .as_ref()
             .is_none_or(|cb| cb(&schema.name, opts));
-        if !schema.auth_write || !allowed {
+        if !allowed {
             return Err(SpApiError::new(
                 403,
                 HttpErrorCode::PermissionDenied,
