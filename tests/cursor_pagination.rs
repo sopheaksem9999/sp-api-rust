@@ -839,3 +839,30 @@ fn missing_boundary_rows_is_an_error_not_a_silent_null() {
     assert!(CursorPaginator::paginate_rows(rows.clone(), None, &q, &schema, None).is_ok());
     assert!(CursorPaginator::paginate_rows(rows, None, &q, &schema, Some(2)).is_ok());
 }
+
+#[test]
+fn cursor_zero_in_any_digit_form_is_the_first_page_with_no_keyset_where() {
+    let schema = sample_schema();
+    let sort = default_sort();
+    let opts = CursorOptions::default();
+    for zero in ["0", "00", "000", " 0 "] {
+        let q = parse_cursor_params(
+            &[("cursor", zero), ("per_page", "3")],
+            &sort,
+            &schema,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("cursor={zero:?} must be the first page: {e}"));
+        assert_eq!(q.cursor, None, "cursor={zero:?}");
+        assert_eq!(q.per_page, 3);
+        let plan =
+            CursorPaginator::compile_keyset(&q, &sort, &schema, DbDialect::Postgres).unwrap();
+        assert_eq!(
+            plan.where_clause, None,
+            "cursor={zero:?} adds no keyset WHERE"
+        );
+    }
+    // Not a zero: still decoded as a token (and rejected when malformed).
+    let err = parse_cursor_params(&[("cursor", "01")], &sort, &schema, &opts).unwrap_err();
+    assert_eq!(err.status_code(), 422);
+}

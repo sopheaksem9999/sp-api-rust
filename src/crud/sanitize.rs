@@ -48,9 +48,7 @@ pub fn sanitize_record(record: Value, schema: &TableSchema, registry: &TableRegi
 }
 
 fn is_hidden(schema: &TableSchema, key: &str) -> bool {
-    key == "deleted_at"
-        || schema.hidden.contains(key)
-        || schema.columns.get(key).is_some_and(|col| col.hidden)
+    schema.is_hidden_column(key)
 }
 
 fn strip_own_columns(map: Map<String, Value>, schema: &TableSchema) -> Map<String, Value> {

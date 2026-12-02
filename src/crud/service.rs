@@ -1047,8 +1047,11 @@ impl<S: RecordStore> RecordService<S> {
             Ok::<_, SpApiError>((rows, page.meta, page.total_count_header, page.x_cursor))
         }
         .await;
-        self.store.rollback(tx).await?;
+        // A failed read is the error to report; a rollback failure only surfaces when the
+        // read itself succeeded.
+        let rolled_back = self.store.rollback(tx).await;
         let (rows, meta, total, x_cursor) = read?;
+        rolled_back?;
 
         let rows = rows
             .into_iter()

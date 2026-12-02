@@ -201,6 +201,12 @@ fn compile_relation_condition(
 
 #[allow(clippy::result_large_err)]
 pub(crate) fn validate_column(schema: &TableSchema, column: &str) -> Result<(), SpApiError> {
+    if schema.is_hidden_column(column) {
+        return Err(invalid_request(format!(
+            "Column `{column}` is hidden and cannot be filtered on table `{}`",
+            schema.name
+        )));
+    }
     let allowed = if !schema.filterable.is_empty() {
         schema.filterable.contains(column)
     } else {

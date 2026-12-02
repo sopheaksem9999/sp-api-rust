@@ -105,8 +105,9 @@ pub fn parse_sort(
     order: Option<&str>,
     schema: &TableSchema,
 ) -> Result<SortSpec, SpApiError> {
+    // PHP defaults `order` to desc (newest first); the JS client relies on it.
     let sort_order = match order.map(str::trim).filter(|s| !s.is_empty()) {
-        None => SortOrder::Asc,
+        None => SortOrder::Desc,
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "asc" => SortOrder::Asc,
             "desc" => SortOrder::Desc,
@@ -119,7 +120,7 @@ pub fn parse_sort(
     };
 
     let fallback = || {
-        if schema.columns.contains_key("created_at") {
+        if schema.columns.contains_key("created_at") && !schema.is_hidden_column("created_at") {
             "created_at".to_owned()
         } else {
             schema.primary_key.clone()
@@ -127,6 +128,13 @@ pub fn parse_sort(
     };
 
     let column = match sortby.map(str::trim).filter(|s| !s.is_empty()) {
+        // Sorting on a hidden column would order rows by a value the API never shows.
+        Some(col) if schema.is_hidden_column(col) => {
+            return Err(invalid_request(format!(
+                "Column `{col}` is hidden and cannot be sorted on table `{}`",
+                schema.name
+            )));
+        }
         Some(col) => {
             let in_columns = schema.columns.contains_key(col);
             let allowed = schema.sortable.is_empty() || schema.sortable.contains(col);

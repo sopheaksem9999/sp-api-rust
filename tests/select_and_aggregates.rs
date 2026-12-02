@@ -161,13 +161,14 @@ fn sortby_falls_back_to_created_at_or_primary_key_when_undeclared() {
         }
     );
 
-    // Undeclared / non-sortable column falls back to created_at when present
+    // Undeclared / non-sortable column falls back to created_at when present; an omitted
+    // order is desc (PHP default, newest first).
     let s2 = parse_sort(Some("customer_id"), None, orders_schema).expect("fallback sort");
     assert_eq!(
         s2,
         SortSpec {
             column: "created_at".to_owned(),
-            order: SortOrder::Asc,
+            order: SortOrder::Desc,
         }
     );
 

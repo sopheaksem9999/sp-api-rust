@@ -242,6 +242,16 @@ impl TableSchema {
         self.auth_write = required;
         self
     }
+
+    /// Whether `column` never leaves the API: `deleted_at`, a name in [`Self::hidden`], or a
+    /// column flagged `hidden`. Such columns are stripped from responses and cannot be
+    /// filtered, sorted or used as a cursor column (their values would leak through the
+    /// result set or the cursor token).
+    pub fn is_hidden_column(&self, column: &str) -> bool {
+        column == "deleted_at"
+            || self.hidden.contains(column)
+            || self.columns.get(column).is_some_and(|col| col.hidden)
+    }
 }
 
 /// Registry of dynamic [`TableSchema`] definitions keyed by table name.

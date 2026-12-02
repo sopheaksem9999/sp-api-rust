@@ -433,6 +433,13 @@ fn resolve_cursor_column(
     schema: &TableSchema,
 ) -> Result<String, SpApiError> {
     if let Some(explicit) = find_last_non_empty(params, "cursor_column") {
+        // A cursor token carries the cursor column's value in plain (base64) JSON.
+        if schema.is_hidden_column(explicit) {
+            return Err(invalid_request(format!(
+                "Column `{explicit}` is hidden and cannot be a cursor_column on table `{}`",
+                schema.name
+            )));
+        }
         if !schema.columns.contains_key(explicit) {
             return Err(invalid_request(format!(
                 "Unknown cursor_column `{explicit}` on table `{}`",
@@ -446,7 +453,7 @@ fn resolve_cursor_column(
         return Ok(sort.column.clone());
     }
 
-    if schema.columns.contains_key("created_at") {
+    if schema.columns.contains_key("created_at") && !schema.is_hidden_column("created_at") {
         return Ok("created_at".to_owned());
     }
 
@@ -461,8 +468,9 @@ fn parse_cursor_token(
     let Some(raw) = find_last_non_empty(params, "cursor") else {
         return Ok(None);
     };
-    // PHP treats `cursor=0` as "no cursor": the first cursor page (the JS client sends it).
-    if raw == "0" {
+    // PHP casts a digit string to int and treats 0 as "no cursor" (`0`, `00`, ...): the first
+    // cursor page (the JS client sends `cursor=0`).
+    if raw.bytes().all(|b| b == b'0') {
         return Ok(None);
     }
 

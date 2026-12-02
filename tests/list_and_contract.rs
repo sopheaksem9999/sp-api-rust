@@ -564,7 +564,7 @@ fn walk_pages(base: &[(&str, &str)], per_page: &str) -> Vec<Vec<i64>> {
 
 #[test]
 fn keyset_walks_every_row_once_in_sort_order() {
-    let pages = walk_pages(&[("sortby", "id")], "2");
+    let pages = walk_pages(&[("sortby", "id"), ("order", "asc")], "2");
     assert_eq!(pages, vec![vec![1, 2], vec![3, 4], vec![5, 6]]);
 
     let pages = walk_pages(&[("sortby", "id"), ("order", "desc")], "4");
@@ -574,20 +574,23 @@ fn keyset_walks_every_row_once_in_sort_order() {
 #[test]
 fn keyset_on_a_non_pk_column_with_ties_and_nulls_is_lossless() {
     // total asc: 50(2), 100(3), 250(1), 499.5(5), 500(4), NULL(6)
-    let pages = walk_pages(&[("sortby", "total")], "2");
+    let pages = walk_pages(&[("sortby", "total"), ("order", "asc")], "2");
     assert_eq!(pages, vec![vec![2, 3], vec![1, 5], vec![4, 6]]);
 
     let pages = walk_pages(&[("sortby", "total"), ("order", "desc")], "2");
     assert_eq!(pages, vec![vec![6, 4], vec![5, 1], vec![3, 2]]);
 
     // status has ties: closed(2,5), open(1,3,4,6) -> pk breaks ties.
-    let pages = walk_pages(&[("sortby", "status")], "3");
+    let pages = walk_pages(&[("sortby", "status"), ("order", "asc")], "3");
     assert_eq!(pages, vec![vec![2, 5, 1], vec![3, 4, 6]]);
 }
 
 #[test]
 fn keyset_combines_with_filters() {
-    let pages = walk_pages(&[("sortby", "id"), ("status", "eq.open")], "3");
+    let pages = walk_pages(
+        &[("sortby", "id"), ("order", "asc"), ("status", "eq.open")],
+        "3",
+    );
     assert_eq!(pages, vec![vec![1, 3, 4], vec![6]]);
 }
 
@@ -604,6 +607,7 @@ fn keyset_prev_reads_backwards_from_the_cursor() {
     let plan = paginate_query(
         &[
             ("sortby", "id"),
+            ("order", "asc"),
             ("per_page", "2"),
             ("cursor", &token),
             ("direction", "prev"),
@@ -630,7 +634,12 @@ fn keyset_prev_reads_backwards_from_the_cursor() {
 fn keyset_prev_without_cursor_reads_forward() {
     let schema = customers_schema();
     let plan = paginate_query(
-        &[("sortby", "id"), ("per_page", "2"), ("direction", "prev")],
+        &[
+            ("sortby", "id"),
+            ("order", "asc"),
+            ("per_page", "2"),
+            ("direction", "prev"),
+        ],
         &schema,
         None,
         DbDialect::Sqlite,
@@ -655,7 +664,12 @@ fn keyset_pk_cursor_with_null_value_falls_back_to_the_token_id() {
     .encode()
     .unwrap();
     let plan = paginate_query(
-        &[("sortby", "id"), ("per_page", "10"), ("cursor", &token)],
+        &[
+            ("sortby", "id"),
+            ("order", "asc"),
+            ("per_page", "10"),
+            ("cursor", &token),
+        ],
         &schema,
         None,
         DbDialect::Sqlite,
@@ -684,6 +698,7 @@ fn keyset_uses_the_explicit_cursor_column_with_pk_tie_break() {
     let plan = paginate_query(
         &[
             ("sortby", "id"),
+            ("order", "asc"),
             ("cursor_column", "created_at"),
             ("per_page", "10"),
             ("cursor", &token),
@@ -705,7 +720,7 @@ fn keyset_uses_the_explicit_cursor_column_with_pk_tie_break() {
 fn last_boundary_mirrors_compile_last_boundary() {
     let schema = customers_schema();
     let plan = paginate_query(
-        &[("sortby", "id"), ("per_page", "4")],
+        &[("sortby", "id"), ("order", "asc"), ("per_page", "4")],
         &schema,
         None,
         DbDialect::Sqlite,
@@ -906,7 +921,12 @@ fn null_valued_cursor_token_ascending_continues_with_the_null_pk_tie_break() {
     assert_eq!(
         page_ids(
             seed_two_nulls(),
-            &[("sortby", "total"), ("per_page", "2"), ("cursor", &after_6)]
+            &[
+                ("sortby", "total"),
+                ("order", "asc"),
+                ("per_page", "2"),
+                ("cursor", &after_6)
+            ]
         ),
         vec![7]
     );
@@ -914,7 +934,12 @@ fn null_valued_cursor_token_ascending_continues_with_the_null_pk_tie_break() {
     assert_eq!(
         page_ids(
             seed_two_nulls(),
-            &[("sortby", "total"), ("per_page", "2"), ("cursor", &after_7)]
+            &[
+                ("sortby", "total"),
+                ("order", "asc"),
+                ("per_page", "2"),
+                ("cursor", &after_7)
+            ]
         ),
         Vec::<i64>::new()
     );
@@ -923,7 +948,12 @@ fn null_valued_cursor_token_ascending_continues_with_the_null_pk_tie_break() {
     assert_eq!(
         page_ids(
             seed_two_nulls(),
-            &[("sortby", "total"), ("per_page", "5"), ("cursor", &after_4)]
+            &[
+                ("sortby", "total"),
+                ("order", "asc"),
+                ("per_page", "5"),
+                ("cursor", &after_4)
+            ]
         ),
         vec![6, 7]
     );
@@ -938,6 +968,7 @@ fn prev_on_a_nullable_non_pk_cursor_column() {
             seed_two_nulls(),
             &[
                 ("sortby", "total"),
+                ("order", "asc"),
                 ("per_page", "2"),
                 ("cursor", &at_7),
                 ("direction", "prev")
@@ -952,6 +983,7 @@ fn prev_on_a_nullable_non_pk_cursor_column() {
             seed_two_nulls(),
             &[
                 ("sortby", "total"),
+                ("order", "asc"),
                 ("per_page", "2"),
                 ("cursor", &at_6),
                 ("direction", "prev")
@@ -1101,6 +1133,38 @@ mod http_list {
                 "customer_id",
                 "id",
             ))
+            .relation(
+                RelationDef::new(
+                    "notes",
+                    RelationKind::MorphHasMany,
+                    "notes",
+                    "notable_id",
+                    "id",
+                )
+                .morph_type("notable_type", "customers"),
+            )
+            .relation(RelationDef::new(
+                "any_notes",
+                RelationKind::MorphHasMany,
+                "notes",
+                "notable_id",
+                "id",
+            ))
+    }
+
+    fn notes() -> TableSchema {
+        TableSchema::new("notes")
+            .tenant("tenant_id")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(true))
+            .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("notable_id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("notable_type", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("body", ColumnType::String).nullable(true))
+            .column(
+                ColumnDef::new("private_body", ColumnType::String)
+                    .nullable(true)
+                    .hidden(true),
+            )
     }
 
     fn orders() -> TableSchema {
@@ -1148,7 +1212,8 @@ mod http_list {
                 providers.add(SpApiRustServiceProvider::new(|reg| {
                     reg.register_table(customers())
                         .register_table(orders())
-                        .register_table(tags());
+                        .register_table(tags())
+                        .register_table(notes());
                 }));
             })
             .with_middleware(|middleware, _| {
@@ -1255,6 +1320,24 @@ mod http_list {
             .delete("orders", &gone["id"], &opts("t-1"), None)
             .await
             .expect("soft delete order");
+
+        // Notes: a customer note and an order note sharing the same numeric id, plus a t-2
+        // customer note aimed at the same id.
+        let acme = ids["Acme, Inc."];
+        for (tenant, kind, body) in [
+            ("t-1", "customers", "customer note"),
+            ("t-1", "orders", "order note"),
+            ("t-2", "customers", "other tenant note"),
+        ] {
+            service
+                .create(
+                    "notes",
+                    json!({"notable_id": acme, "notable_type": kind, "body": body, "private_body": "p"}),
+                    &opts(tenant),
+                )
+                .await
+                .expect("seed note");
+        }
 
         Seed { ids }
     }
@@ -1369,11 +1452,21 @@ mod http_list {
         let with_zero = list(
             &app,
             "t-1",
-            &[("cursor", "0"), ("per_page", "3"), ("sortby", "id")],
+            &[
+                ("cursor", "0"),
+                ("per_page", "3"),
+                ("sortby", "id"),
+                ("order", "asc"),
+            ],
         )
         .await;
         with_zero.assert_ok();
-        let without = list(&app, "t-1", &[("per_page", "3"), ("sortby", "id")]).await;
+        let without = list(
+            &app,
+            "t-1",
+            &[("per_page", "3"), ("sortby", "id"), ("order", "asc")],
+        )
+        .await;
         without.assert_ok();
         assert_eq!(data_ids(&with_zero.json()).len(), 3);
         assert_eq!(data_ids(&with_zero.json()), data_ids(&without.json()));
@@ -1398,6 +1491,7 @@ mod http_list {
                 ("and", "(total.gte.100,total.lt.500)"),
                 ("per_page", "1000"),
                 ("sortby", "id"),
+                ("order", "asc"),
             ],
         )
         .await;
@@ -1426,7 +1520,12 @@ mod http_list {
         let res = list(
             &app,
             "t-1",
-            &[("total", "gte.500"), ("sortby", "id"), ("per_page", "10")],
+            &[
+                ("total", "gte.500"),
+                ("sortby", "id"),
+                ("order", "asc"),
+                ("per_page", "10"),
+            ],
         )
         .await;
         res.assert_ok();
@@ -1456,13 +1555,23 @@ mod http_list {
         let app = app_with("rpc");
         let seed = seed(&app).await;
 
-        let res = list(&app, "t-2", &[("sortby", "id"), ("per_page", "100")]).await;
+        let res = list(
+            &app,
+            "t-2",
+            &[("sortby", "id"), ("order", "asc"), ("per_page", "100")],
+        )
+        .await;
         res.assert_ok();
         assert_eq!(data_ids(&res.json()), seed.ids(&["Two A", "Two B"]));
         assert_eq!(res.json()["meta"]["total"], 2);
         res.assert_header("X-Total-Count", "2");
 
-        let res = list(&app, "t-1", &[("sortby", "id"), ("per_page", "100")]).await;
+        let res = list(
+            &app,
+            "t-1",
+            &[("sortby", "id"), ("order", "asc"), ("per_page", "100")],
+        )
+        .await;
         let t1 = data_ids(&res.json());
         assert!(!t1.contains(&seed.id("Two A")) && !t1.contains(&seed.id("Two B")));
 
@@ -1470,7 +1579,12 @@ mod http_list {
         let res = list(
             &app,
             "t-1",
-            &[("with", "orders"), ("sortby", "id"), ("per_page", "100")],
+            &[
+                ("with", "orders"),
+                ("sortby", "id"),
+                ("order", "asc"),
+                ("per_page", "100"),
+            ],
         )
         .await;
         res.assert_ok();
@@ -1504,7 +1618,12 @@ mod http_list {
         let res = list(
             &app,
             "t-2",
-            &[("with", "orders"), ("sortby", "id"), ("per_page", "100")],
+            &[
+                ("with", "orders"),
+                ("sortby", "id"),
+                ("order", "asc"),
+                ("per_page", "100"),
+            ],
         )
         .await;
         res.assert_ok();
@@ -1527,7 +1646,12 @@ mod http_list {
         let res = app
             .get(url(
                 "orders",
-                &[("with", "customer"), ("sortby", "id"), ("per_page", "100")],
+                &[
+                    ("with", "customer"),
+                    ("sortby", "id"),
+                    ("order", "asc"),
+                    ("per_page", "100"),
+                ],
             ))
             .header("X-Tenant-ID", "t-2")
             .await;
@@ -1613,7 +1737,12 @@ mod http_list {
     async fn total_count_and_cursor_headers() {
         let app = app_with("rpc");
         seed(&app).await;
-        let res = list(&app, "t-1", &[("per_page", "2"), ("sortby", "id")]).await;
+        let res = list(
+            &app,
+            "t-1",
+            &[("per_page", "2"), ("sortby", "id"), ("order", "asc")],
+        )
+        .await;
         res.assert_ok();
         let body = res.json();
         res.assert_header("X-Total-Count", "7");
@@ -1645,7 +1774,12 @@ mod http_list {
         let res = list(
             &app,
             "t-1",
-            &[("per_page", "2"), ("sortby", "id"), ("total", "false")],
+            &[
+                ("per_page", "2"),
+                ("sortby", "id"),
+                ("order", "asc"),
+                ("total", "false"),
+            ],
         )
         .await;
         res.assert_ok();
@@ -1659,7 +1793,12 @@ mod http_list {
         let app = app_with("rpc");
         let seed = seed(&app).await;
         // 7 live rows by id, per_page 2 -> last page is the single last row.
-        let res = list(&app, "t-1", &[("per_page", "2"), ("sortby", "id")]).await;
+        let res = list(
+            &app,
+            "t-1",
+            &[("per_page", "2"), ("sortby", "id"), ("order", "asc")],
+        )
+        .await;
         let last = res.json()["meta"]["last_cursor"]
             .as_str()
             .expect("last_cursor")
@@ -1668,7 +1807,12 @@ mod http_list {
         let res = list(
             &app,
             "t-1",
-            &[("per_page", "2"), ("sortby", "id"), ("cursor", &last)],
+            &[
+                ("per_page", "2"),
+                ("sortby", "id"),
+                ("order", "asc"),
+                ("cursor", &last),
+            ],
         )
         .await;
         res.assert_ok();
@@ -1705,7 +1849,12 @@ mod http_list {
         let seed = seed(&app).await;
         // t-2 rows have the smallest ids, so an unscoped boundary read (desc by id) would
         // return t-1 ids; the scoped one must return a t-2 row.
-        let res = list(&app, "t-2", &[("per_page", "1"), ("sortby", "id")]).await;
+        let res = list(
+            &app,
+            "t-2",
+            &[("per_page", "1"), ("sortby", "id"), ("order", "asc")],
+        )
+        .await;
         res.assert_ok();
         let body = res.json();
         assert_eq!(body["meta"]["total"], 2);
@@ -1718,7 +1867,12 @@ mod http_list {
         let res = list(
             &app,
             "t-2",
-            &[("per_page", "1"), ("sortby", "id"), ("cursor", last)],
+            &[
+                ("per_page", "1"),
+                ("sortby", "id"),
+                ("order", "asc"),
+                ("cursor", last),
+            ],
         )
         .await;
         assert_eq!(data_ids(&res.json()), vec![seed.id("Two B")]);
@@ -1761,6 +1915,7 @@ mod http_list {
             &[
                 ("select", "name,total,secret"),
                 ("sortby", "id"),
+                ("order", "asc"),
                 ("per_page", "1"),
             ],
         )
@@ -1780,6 +1935,7 @@ mod http_list {
             &[
                 ("select", "name,orders(amount)"),
                 ("sortby", "id"),
+                ("order", "asc"),
                 ("per_page", "1"),
             ],
         )
@@ -1798,7 +1954,12 @@ mod http_list {
     async fn list_works_without_an_rpc_prefix_and_show_still_works() {
         let app = app_with("");
         let bare = seed(&app).await;
-        let res = list(&app, "t-1", &[("per_page", "2"), ("sortby", "id")]).await;
+        let res = list(
+            &app,
+            "t-1",
+            &[("per_page", "2"), ("sortby", "id"), ("order", "asc")],
+        )
+        .await;
         res.assert_ok();
         assert_eq!(data_ids(&res.json()), bare.ids(&["Acme, Inc.", "Globex"]));
         res.assert_header("X-Total-Count", "7");
@@ -1819,5 +1980,232 @@ mod http_list {
             .await;
         res.assert_ok();
         assert_eq!(res.json()["data"]["name"], "Globex");
+    }
+
+    const HIDDEN_VALUES: [&str; 2] = ["s3cr3t", "tok"];
+
+    #[laravel::test]
+    async fn hidden_columns_and_deleted_at_cannot_be_filtered_sorted_or_used_as_cursor() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        for (params, needle) in [
+            (vec![("cursor_column", "secret")], "secret"),
+            (vec![("cursor_column", "api_token")], "api_token"),
+            (
+                vec![("cursor_column", "deleted_at"), ("trashed", "with")],
+                "deleted_at",
+            ),
+            (vec![("secret", "eq.s3cr3t")], "secret"),
+            (vec![("api_token", "like.t*")], "api_token"),
+            (vec![("deleted_at", "is.null")], "deleted_at"),
+            (vec![("or", "(name.eq.x,secret.eq.s3cr3t)")], "secret"),
+            (vec![("sortby", "secret")], "secret"),
+            (vec![("sortby", "api_token")], "api_token"),
+            (vec![("sortby", "deleted_at")], "deleted_at"),
+        ] {
+            let res = list(&app, "t-1", &params).await;
+            assert_error(&res, 422, 10004, needle);
+        }
+    }
+
+    #[laravel::test]
+    async fn no_cursor_token_or_row_carries_a_hidden_value() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        for params in [
+            vec![("per_page", "2")],
+            vec![("per_page", "2"), ("trashed", "with")],
+            vec![("per_page", "2"), ("sortby", "name"), ("order", "asc")],
+            vec![("per_page", "2"), ("select", "name,secret,api_token")],
+            vec![
+                ("per_page", "2"),
+                ("select", "name,orders(amount,internal_code)"),
+            ],
+            vec![("per_page", "2"), ("with", "notes")],
+        ] {
+            let res = list(&app, "t-1", &params).await;
+            res.assert_ok();
+            let body = res.json();
+            let mut texts = vec![body["data"].to_string()];
+            for key in ["cursor", "next_cursor", "prev_cursor", "last_cursor"] {
+                if let Some(tok) = body["meta"][key].as_str() {
+                    let decoded = CursorToken::decode(tok).unwrap();
+                    assert!(
+                        !["secret", "api_token", "deleted_at"].contains(&decoded.col.as_str()),
+                        "{params:?}: {decoded:?}"
+                    );
+                    texts.push(serde_json::to_string(&decoded).unwrap());
+                }
+            }
+            texts.push(res.header("X-Cursor").unwrap_or_default().to_owned());
+            for text in texts {
+                for hidden in HIDDEN_VALUES {
+                    assert!(
+                        !text.contains(hidden),
+                        "{params:?} leaks `{hidden}`: {text}"
+                    );
+                }
+                assert!(!text.contains("internal_code"), "{params:?}: {text}");
+                assert!(!text.contains("private_body"), "{params:?}: {text}");
+            }
+        }
+    }
+
+    #[laravel::test]
+    async fn a_plain_list_is_newest_first_and_a_desc_walk_terminates_without_duplicates() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+
+        // Default order is desc (PHP): sortby=id without order is descending ids.
+        let res = list(&app, "t-1", &[("sortby", "id"), ("per_page", "100")]).await;
+        let mut expected = seed.ids(&T1_LIVE);
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(data_ids(&res.json()), expected);
+        // An explicit asc still works.
+        let res = list(
+            &app,
+            "t-1",
+            &[("sortby", "id"), ("order", "asc"), ("per_page", "100")],
+        )
+        .await;
+        expected.reverse();
+        assert_eq!(data_ids(&res.json()), expected);
+        // An invalid order stays a 422 (PHP falls back to desc).
+        let res = list(&app, "t-1", &[("order", "sideways")]).await;
+        assert_error(&res, 422, 10004, "order");
+
+        // A plain list pages on created_at, descending.
+        let res = list(&app, "t-1", &[("per_page", "100")]).await;
+        let body = res.json();
+        assert_eq!(body["meta"]["cursor_column"], "created_at");
+        let stamps: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["created_at"].as_str().unwrap())
+            .collect();
+        assert!(stamps.windows(2).all(|w| w[0] >= w[1]), "{stamps:?}");
+
+        // Full walk with the JS stop rule under the default (desc) order.
+        let mut cursor = "0".to_owned();
+        let mut seen = Vec::new();
+        let mut ended = false;
+        for _ in 0..50 {
+            let res = list(&app, "t-1", &[("per_page", "2"), ("cursor", &cursor)]).await;
+            res.assert_ok();
+            let body = res.json();
+            let rows = data_ids(&body);
+            seen.extend(rows.iter().copied());
+            if rows.len() < 2 {
+                ended = true;
+                break;
+            }
+            cursor = body["meta"]["next_cursor"].as_str().unwrap().to_owned();
+        }
+        assert!(ended);
+        let ordered = data_ids(&list(&app, "t-1", &[("per_page", "100")]).await.json());
+        assert_eq!(
+            seen, ordered,
+            "the walk visits every row once, in list order"
+        );
+    }
+
+    #[laravel::test]
+    async fn exact_multiple_of_per_page_terminates_and_last_cursor_is_right() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+        // 6 rows (Wayne filtered out), per_page 2.
+        let base = [
+            ("total", "neq.20"),
+            ("per_page", "2"),
+            ("sortby", "id"),
+            ("order", "asc"),
+        ];
+        let first = list(&app, "t-1", &base).await;
+        let body = first.json();
+        assert_eq!(body["meta"]["total"], 6);
+        first.assert_header("X-Total-Count", "6");
+        // Last page is [Hooli, Stark], so last_cursor is the row before it: Umbrella.
+        let last = body["meta"]["last_cursor"].as_str().unwrap().to_owned();
+        assert_eq!(token_id(&last), seed.id("Umbrella"));
+        let mut with_last = base.to_vec();
+        with_last.push(("cursor", &last));
+        let res = list(&app, "t-1", &with_last).await;
+        assert_eq!(data_ids(&res.json()), seed.ids(&["Hooli", "Stark"]));
+
+        // page.ts stop rule: three full pages, then an empty one ends the loop.
+        let mut cursor = "0".to_owned();
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        let mut ended = false;
+        for _ in 0..50 {
+            let mut params = base.to_vec();
+            params.push(("cursor", &cursor));
+            let res = list(&app, "t-1", &params).await;
+            let body = res.json();
+            let rows = data_ids(&body);
+            pages += 1;
+            seen.extend(rows.iter().copied());
+            let next = if rows.len() >= 2 {
+                body["meta"]["next_cursor"].as_str().map(str::to_owned)
+            } else {
+                None
+            };
+            match next {
+                Some(n) => cursor = n,
+                None => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        assert!(ended);
+        assert_eq!(
+            pages, 4,
+            "3 full pages and the empty page that ends the loop"
+        );
+        assert_eq!(
+            seen,
+            seed.ids(&[
+                "Acme, Inc.",
+                "Globex",
+                "Initech",
+                "Umbrella",
+                "Hooli",
+                "Stark"
+            ])
+        );
+    }
+
+    #[laravel::test]
+    async fn morph_has_many_include_honors_the_morph_type_and_the_tenant() {
+        let app = app_with("rpc");
+        seed(&app).await;
+        let res = list(
+            &app,
+            "t-1",
+            &[("with", "notes,any_notes"), ("name", "eq.\"Acme, Inc.\"")],
+        )
+        .await;
+        res.assert_ok();
+        let acme = &res.json()["data"][0];
+        let bodies = |key: &str| -> Vec<String> {
+            let mut v: Vec<String> = acme[key]
+                .as_array()
+                .unwrap_or_else(|| panic!("{key} must be an array: {acme}"))
+                .iter()
+                .map(|n| n["body"].as_str().unwrap().to_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        // With a morph type only that type's rows; never the other tenant's note.
+        assert_eq!(bodies("notes"), vec!["customer note"]);
+        // A MorphHasMany without a morph type has nothing to filter on: every type loads
+        // (still tenant-scoped).
+        assert_eq!(bodies("any_notes"), vec!["customer note", "order note"]);
+        for n in acme["notes"].as_array().unwrap() {
+            assert!(n.get("private_body").is_none(), "{n}");
+        }
     }
 }
