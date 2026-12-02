@@ -1,5 +1,10 @@
 use serde_json::json;
 use sp_api_rust::error::HttpErrorCode;
+use sp_api_rust::helpers::apply_request_filters;
+use sp_api_rust::query::aggregates::{
+    AggregateFunc, SearchSpec, TrashedMode, compile_aggregate_select, parse_aggregate,
+    parse_trashed,
+};
 use sp_api_rust::query::catalog::DbDialect;
 use sp_api_rust::query::compiler::BindValue;
 use sp_api_rust::query::relations::{RelationLoader, TenantScopedIncludes};
@@ -20,6 +25,7 @@ fn build_registry() -> TableRegistry {
         .column(ColumnDef::new("secret_notes", ColumnType::Text).hidden(true))
         .column(ColumnDef::new("created_at", ColumnType::DateTime))
         .column(ColumnDef::new("deleted_at", ColumnType::DateTime))
+        .searchable(["name"])
         .hidden(["internal_token"])
         .relation(RelationDef::new(
             "orders",
@@ -35,10 +41,12 @@ fn build_registry() -> TableRegistry {
         .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
         .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(false))
         .column(ColumnDef::new("customer_id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("status", ColumnType::String).nullable(false))
         .column(ColumnDef::new("total", ColumnType::Decimal))
         .column(ColumnDef::new("audit_secret", ColumnType::String).hidden(true))
         .column(ColumnDef::new("created_at", ColumnType::DateTime))
         .column(ColumnDef::new("deleted_at", ColumnType::DateTime))
+        .searchable(["status", "customer.name"])
         .sortable(["total", "created_at"])
         .relation(RelationDef::new(
             "customer",
@@ -255,4 +263,207 @@ fn relation_loader_compiles_batch_query_and_strips_hidden_and_deleted_at_recursi
             ]
         })
     );
+}
+
+
+#[test]
+fn rejects_unknown_aggregate_function_and_missing_column_with_422() {
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+
+    let err_fn = parse_aggregate(Some("median:total"), None, orders)
+        .expect_err("unknown aggregate function must fail");
+    assert_eq!(err_fn.status_code(), 422);
+    assert_eq!(err_fn.error_code(), HttpErrorCode::InvalidRequest);
+
+    for bad in ["sum", "sum:", "avg", "min:", "max", "sum:nonexistent"] {
+        let err = parse_aggregate(Some(bad), None, orders)
+            .expect_err(&format!("expected 422 for `{bad}`"));
+        assert_eq!(err.status_code(), 422);
+        assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+    }
+
+    let err_gb = parse_aggregate(Some("count"), Some("nonexistent"), orders)
+        .expect_err("unknown group_by column must fail");
+    assert_eq!(err_gb.status_code(), 422);
+    assert_eq!(err_gb.error_code(), HttpErrorCode::InvalidRequest);
+}
+
+#[test]
+fn parses_and_compiles_aggregate_select_with_group_by() {
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+
+    let spec = parse_aggregate(Some("count,sum:total,avg:total"), Some("status"), orders)
+        .expect("valid aggregate")
+        .expect("some spec");
+
+    assert_eq!(spec.group_by, vec!["status".to_owned()]);
+    assert_eq!(spec.items.len(), 3);
+    assert_eq!(spec.items[0].func, AggregateFunc::Count);
+    assert_eq!(spec.items[0].column, None);
+    assert_eq!(spec.items[0].alias, "count");
+    assert_eq!(spec.items[1].func, AggregateFunc::Sum);
+    assert_eq!(spec.items[1].column.as_deref(), Some("total"));
+    assert_eq!(spec.items[1].alias, "sum_total");
+
+    let where_clause = sp_api_rust::query::compiler::CompiledWhere {
+        sql: "tenant_id = $1 AND deleted_at IS NULL".to_owned(),
+        binds: vec![BindValue::String("t-1".to_owned())],
+    };
+    let compiled = compile_aggregate_select(&spec, "orders", Some(&where_clause), DbDialect::Postgres);
+    assert_eq!(
+        compiled.sql,
+        "SELECT status, COUNT(*) AS count, SUM(total) AS sum_total, AVG(total) AS avg_total FROM orders WHERE tenant_id = $1 AND deleted_at IS NULL GROUP BY status"
+    );
+    assert_eq!(compiled.binds, vec![BindValue::String("t-1".to_owned())]);
+}
+
+#[test]
+fn parses_trashed_modes_and_rejects_invalid_values() {
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+
+    assert_eq!(parse_trashed(None, orders).expect("default"), TrashedMode::Active);
+    assert_eq!(parse_trashed(Some("with"), orders).expect("with"), TrashedMode::With);
+    assert_eq!(parse_trashed(Some("only"), orders).expect("only"), TrashedMode::Only);
+
+    let err = parse_trashed(Some("foo"), orders).expect_err("unknown trashed value must fail");
+    assert_eq!(err.status_code(), 422);
+    assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+}
+
+#[test]
+fn compiles_search_and_fulltext_across_dialects_with_relation_tenant_guard() {
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+    let customers = registry.get("customers").expect("customers schema");
+
+    // Relation searchable column without tenant_id when tenant_enabled = true -> 422
+    let err = SearchSpec::compile_search(
+        Some("acme"),
+        None,
+        orders,
+        Some(&registry),
+        DbDialect::Postgres,
+        true,
+        None,
+    )
+    .expect_err("missing tenant for relation search must fail");
+    assert_eq!(err.status_code(), 422);
+
+    // Postgres search with direct + relation column
+    let pg_search = SearchSpec::compile_search(
+        Some("acme"),
+        None,
+        orders,
+        Some(&registry),
+        DbDialect::Postgres,
+        true,
+        Some("t-1"),
+    )
+    .expect("pg search")
+    .expect("some compiled where");
+    assert!(pg_search.sql.contains("ILIKE $"));
+    assert!(pg_search.sql.contains("EXISTS (SELECT 1 FROM customers AS _rel_customer"));
+    assert!(pg_search.sql.contains("_rel_customer.tenant_id = $"));
+
+    // Postgres `s` uses to_tsvector / websearch_to_tsquery
+    let pg_fts = SearchSpec::compile_search(
+        None,
+        Some("acme corp"),
+        customers,
+        Some(&registry),
+        DbDialect::Postgres,
+        true,
+        Some("t-1"),
+    )
+    .expect("pg fts")
+    .expect("some compiled where");
+    assert!(pg_fts.sql.contains("to_tsvector"));
+    assert!(pg_fts.sql.contains("websearch_to_tsquery"));
+
+    // SQLite `s` falls back to LIKE
+    let sqlite_fts = SearchSpec::compile_search(
+        None,
+        Some("acme corp"),
+        customers,
+        Some(&registry),
+        DbDialect::Sqlite,
+        true,
+        Some("t-1"),
+    )
+    .expect("sqlite fts")
+    .expect("some compiled where");
+    assert!(sqlite_fts.sql.contains("LOWER(name) LIKE LOWER(?)"));
+}
+
+#[test]
+fn apply_request_filters_extracts_reserved_keys_merges_where_and_handles_distinct_and_trashed() {
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+
+    let params = [
+        ("select", "id,total,customer(name)"),
+        ("with", "items"),
+        ("search", "paid"),
+        ("sortby", "total"),
+        ("order", "desc"),
+        ("distinct", "true"),
+        ("trashed", "only"),
+        ("aggregate", "sum:total"),
+        ("group_by", "status"),
+        ("cursor", "abc"),
+        ("per_page", "25"),
+        ("page", "2"),
+        ("status", "eq.paid"),
+    ];
+
+    let parsed = apply_request_filters(
+        &params,
+        orders,
+        Some(&registry),
+        DbDialect::Postgres,
+        5,
+        true,
+        Some("t-1"),
+    )
+    .expect("apply_request_filters should succeed");
+
+    assert!(parsed.distinct);
+    assert_eq!(parsed.trashed, TrashedMode::Only);
+    assert_eq!(
+        parsed.sort,
+        SortSpec {
+            column: "total".to_owned(),
+            order: SortOrder::Desc,
+        }
+    );
+    assert!(parsed.select.relations.contains_key("customer"));
+    assert!(parsed.select.relations.contains_key("items"));
+    assert!(parsed.aggregate.is_some());
+
+    let wc = parsed.where_clause.expect("merged where clause");
+    assert!(wc.sql.contains("status = $1"));
+    assert!(wc.sql.contains("deleted_at IS NOT NULL"));
+    assert!(wc.sql.contains("tenant_id = $"));
+    // Ensure Postgres placeholders are sequentially numbered $1..$N
+    assert_eq!(wc.binds.len(), 5);
+    assert!(wc.sql.contains("$5"));
+    assert!(!wc.sql.contains("$6"));
+
+    // `trashed=with` omits deleted_at filter
+    let with_params = [("trashed", "with")];
+    let parsed_with = apply_request_filters(
+        &with_params,
+        orders,
+        Some(&registry),
+        DbDialect::Postgres,
+        5,
+        false,
+        None,
+    )
+    .expect("trashed=with");
+    assert_eq!(parsed_with.trashed, TrashedMode::With);
+    assert!(parsed_with.where_clause.is_none());
 }

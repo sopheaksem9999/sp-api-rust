@@ -1,0 +1,235 @@
+use crate::error::{HttpErrorCode, SpApiError};
+use crate::query::aggregates::{
+    AggregateSpec, TrashedMode, compile_search, parse_aggregate, parse_trashed, trashed_clause,
+};
+use crate::query::catalog::DbDialect;
+use crate::query::compiler::{BindValue, CompileContext, CompiledWhere, compile_where};
+use crate::query::parser::parse_query_filters;
+use crate::query::relations::TenantScopedIncludes;
+use crate::query::select::{SelectParser, SelectTree, SortSpec, parse_sort};
+use crate::schema::{TableRegistry, TableSchema};
+
+const RESERVED_QUERY_KEYS: &[&str] = &[
+    "select",
+    "with",
+    "search",
+    "s",
+    "sortby",
+    "order",
+    "distinct",
+    "trashed",
+    "aggregate",
+    "group_by",
+    "cursor",
+    "direction",
+    "cursor_column",
+    "per_page",
+    "total",
+    "skip_total",
+    "add_total",
+    "page",
+];
+
+/// Fully parsed list/aggregate request query state produced by [`apply_request_filters`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedListQuery {
+    pub select: SelectTree,
+    pub sort: SortSpec,
+    pub distinct: bool,
+    pub trashed: TrashedMode,
+    pub where_clause: Option<CompiledWhere>,
+    pub aggregate: Option<AggregateSpec>,
+}
+
+/// Parse all SP API query parameters (`select`, `with`, `search`, `s`, `sortby`, `order`, `distinct`,
+/// `trashed`, `aggregate`, `group_by`, and filter expressions) into a [`ParsedListQuery`].
+#[allow(clippy::result_large_err)]
+pub fn apply_request_filters(
+    params: &[(&str, &str)],
+    schema: &TableSchema,
+    registry: Option<&TableRegistry>,
+    dialect: DbDialect,
+    max_depth: usize,
+    tenant_enabled: bool,
+    tenant_id: Option<&str>,
+) -> Result<ParsedListQuery, SpApiError> {
+    let mut select_param: Option<&str> = None;
+    let mut with_param: Option<&str> = None;
+    let mut search_param: Option<&str> = None;
+    let mut fts_param: Option<&str> = None;
+    let mut sortby_param: Option<&str> = None;
+    let mut order_param: Option<&str> = None;
+    let mut distinct_param: Option<&str> = None;
+    let mut trashed_param: Option<&str> = None;
+    let mut aggregate_param: Option<&str> = None;
+    let mut group_by_param: Option<&str> = None;
+    let mut filter_params: Vec<(&str, &str)> = Vec::new();
+
+    for &(raw_key, value) in params {
+        let key = raw_key.trim();
+        match key {
+            "select" => select_param = Some(value),
+            "with" => with_param = Some(value),
+            "search" => search_param = Some(value),
+            "s" => fts_param = Some(value),
+            "sortby" => sortby_param = Some(value),
+            "order" => order_param = Some(value),
+            "distinct" => distinct_param = Some(value),
+            "trashed" => trashed_param = Some(value),
+            "aggregate" => aggregate_param = Some(value),
+            "group_by" => group_by_param = Some(value),
+            k if RESERVED_QUERY_KEYS.contains(&k) => {}
+            _ => filter_params.push((raw_key, value)),
+        }
+    }
+
+    let select = SelectParser::parse(select_param, with_param, max_depth)?;
+    if let Some(reg) = registry {
+        TenantScopedIncludes::validate(&select, schema, reg, tenant_enabled, tenant_id)?;
+    }
+
+    let sort = parse_sort(sortby_param, order_param, schema)?;
+    let distinct = parse_distinct(distinct_param)?;
+    let trashed = parse_trashed(trashed_param, schema)?;
+    let aggregate = parse_aggregate(aggregate_param, group_by_param, schema)?;
+
+    let filter_where = match parse_query_filters(&filter_params, dialect)? {
+        Some(expr) => {
+            let ctx = CompileContext {
+                schema,
+                registry,
+                dialect,
+                tenant_enabled,
+                tenant_id,
+                table_alias: None,
+            };
+            Some(compile_where(&expr, &ctx)?)
+        }
+        None => None,
+    };
+
+    let search_where = compile_search(
+        search_param,
+        fts_param,
+        schema,
+        registry,
+        dialect,
+        tenant_enabled,
+        tenant_id,
+    )?;
+
+    let tenant_where = if tenant_enabled
+        && let Some(tid) = tenant_id
+        && let Some(ref tenant_col) = schema.tenant_column
+    {
+        let placeholder = match dialect {
+            DbDialect::Postgres => "$1",
+            DbDialect::Mysql | DbDialect::Sqlite => "?",
+        };
+        Some(CompiledWhere {
+            sql: format!("{tenant_col} = {placeholder}"),
+            binds: vec![BindValue::String(tid.to_owned())],
+        })
+    } else {
+        None
+    };
+
+    let trashed_where = trashed_clause(trashed, schema).map(|sql| CompiledWhere {
+        sql: sql.to_owned(),
+        binds: Vec::new(),
+    });
+
+    let where_clause = merge_where_clauses(
+        [filter_where, search_where, tenant_where, trashed_where],
+        dialect,
+    );
+
+    Ok(ParsedListQuery {
+        select,
+        sort,
+        distinct,
+        trashed,
+        where_clause,
+        aggregate,
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_distinct(raw: Option<&str>) -> Result<bool, SpApiError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+
+    match val.to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(SpApiError::new(
+            422,
+            HttpErrorCode::InvalidRequest,
+            format!("Invalid `distinct` value `{val}`; expected boolean"),
+        )),
+    }
+}
+
+fn merge_where_clauses<const N: usize>(
+    clauses: [Option<CompiledWhere>; N],
+    dialect: DbDialect,
+) -> Option<CompiledWhere> {
+    let mut sql_parts = Vec::new();
+    let mut binds = Vec::new();
+
+    for clause in clauses.into_iter().flatten() {
+        if clause.sql.trim().is_empty() {
+            continue;
+        }
+        let shifted_sql = match dialect {
+            DbDialect::Postgres => shift_postgres_placeholders(&clause.sql, binds.len()),
+            DbDialect::Mysql | DbDialect::Sqlite => clause.sql,
+        };
+        sql_parts.push(shifted_sql);
+        binds.extend(clause.binds);
+    }
+
+    if sql_parts.is_empty() {
+        None
+    } else {
+        Some(CompiledWhere {
+            sql: sql_parts.join(" AND "),
+            binds,
+        })
+    }
+}
+
+fn shift_postgres_placeholders(sql: &str, offset: usize) -> String {
+    if offset == 0 {
+        return sql.to_owned();
+    }
+
+    let mut out = String::with_capacity(sql.len() + 8);
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(num) = sql[start..end].parse::<usize>()
+            {
+                out.push('$');
+                out.push_str(&(num + offset).to_string());
+                i = end;
+                continue;
+            }
+        }
+
+        let ch = sql[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
