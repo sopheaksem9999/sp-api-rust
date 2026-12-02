@@ -160,7 +160,9 @@ fn split_top_level_commas(input: &str) -> Result<Vec<&str>, SpApiError> {
             '(' => depth += 1,
             ')' => {
                 if depth == 0 {
-                    return Err(invalid_request("Unbalanced parentheses in select expression"));
+                    return Err(invalid_request(
+                        "Unbalanced parentheses in select expression",
+                    ));
                 }
                 depth -= 1;
             }
@@ -173,7 +175,9 @@ fn split_top_level_commas(input: &str) -> Result<Vec<&str>, SpApiError> {
     }
 
     if depth != 0 {
-        return Err(invalid_request("Unbalanced parentheses in select expression"));
+        return Err(invalid_request(
+            "Unbalanced parentheses in select expression",
+        ));
     }
 
     parts.push(&input[start..]);

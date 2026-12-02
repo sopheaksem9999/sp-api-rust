@@ -116,7 +116,13 @@ fn rejects_select_exceeding_max_depth_with_422() {
 
 #[test]
 fn rejects_unbalanced_parens_and_empty_relation_names_with_422() {
-    for bad in ["customer(*", "customer(*))", "(*)", "customer(orders(*)", ",(*)"] {
+    for bad in [
+        "customer(*",
+        "customer(*))",
+        "(*)",
+        "customer(orders(*)",
+        ",(*)",
+    ] {
         let err = SelectParser::parse(Some(bad), None, 10)
             .expect_err(&format!("expected 422 for `{bad}`"));
         assert_eq!(err.status_code(), 422);
@@ -187,7 +193,10 @@ fn relation_loader_compiles_batch_query_and_strips_hidden_and_deleted_at_recursi
     let registry = build_registry();
     let customers_schema = registry.get("customers").expect("customers schema");
     let orders_schema = registry.get("orders").expect("orders schema");
-    let rel = customers_schema.relations.get("orders").expect("orders rel");
+    let rel = customers_schema
+        .relations
+        .get("orders")
+        .expect("orders rel");
 
     let tree = SelectParser::parse(Some("*,orders(*,items(*))"), None, 10).expect("valid tree");
     let orders_tree = tree.relations.get("orders").expect("orders tree");
@@ -265,7 +274,6 @@ fn relation_loader_compiles_batch_query_and_strips_hidden_and_deleted_at_recursi
     );
 }
 
-
 #[test]
 fn rejects_unknown_aggregate_function_and_missing_column_with_422() {
     let registry = build_registry();
@@ -311,7 +319,8 @@ fn parses_and_compiles_aggregate_select_with_group_by() {
         sql: "tenant_id = $1 AND deleted_at IS NULL".to_owned(),
         binds: vec![BindValue::String("t-1".to_owned())],
     };
-    let compiled = compile_aggregate_select(&spec, "orders", Some(&where_clause), DbDialect::Postgres);
+    let compiled =
+        compile_aggregate_select(&spec, "orders", Some(&where_clause), DbDialect::Postgres);
     assert_eq!(
         compiled.sql,
         "SELECT status, COUNT(*) AS count, SUM(total) AS sum_total, AVG(total) AS avg_total FROM orders WHERE tenant_id = $1 AND deleted_at IS NULL GROUP BY status"
@@ -324,9 +333,18 @@ fn parses_trashed_modes_and_rejects_invalid_values() {
     let registry = build_registry();
     let orders = registry.get("orders").expect("orders schema");
 
-    assert_eq!(parse_trashed(None, orders).expect("default"), TrashedMode::Active);
-    assert_eq!(parse_trashed(Some("with"), orders).expect("with"), TrashedMode::With);
-    assert_eq!(parse_trashed(Some("only"), orders).expect("only"), TrashedMode::Only);
+    assert_eq!(
+        parse_trashed(None, orders).expect("default"),
+        TrashedMode::Active
+    );
+    assert_eq!(
+        parse_trashed(Some("with"), orders).expect("with"),
+        TrashedMode::With
+    );
+    assert_eq!(
+        parse_trashed(Some("only"), orders).expect("only"),
+        TrashedMode::Only
+    );
 
     let err = parse_trashed(Some("foo"), orders).expect_err("unknown trashed value must fail");
     assert_eq!(err.status_code(), 422);
@@ -365,7 +383,11 @@ fn compiles_search_and_fulltext_across_dialects_with_relation_tenant_guard() {
     .expect("pg search")
     .expect("some compiled where");
     assert!(pg_search.sql.contains("ILIKE $"));
-    assert!(pg_search.sql.contains("EXISTS (SELECT 1 FROM customers AS _rel_customer"));
+    assert!(
+        pg_search
+            .sql
+            .contains("EXISTS (SELECT 1 FROM customers AS _rel_customer")
+    );
     assert!(pg_search.sql.contains("_rel_customer.tenant_id = $"));
 
     // Postgres `s` uses to_tsvector / websearch_to_tsquery
@@ -470,8 +492,8 @@ fn apply_request_filters_extracts_reserved_keys_merges_where_and_handles_distinc
 
 #[test]
 fn with_relation_column_selection_preserves_include_all_false() {
-    let tree = SelectParser::parse(None, Some("customer(name)"), 10)
-        .expect("valid with=customer(name)");
+    let tree =
+        SelectParser::parse(None, Some("customer(name)"), 10).expect("valid with=customer(name)");
     let customer = tree.relations.get("customer").expect("customer relation");
     assert!(!customer.include_all);
     assert_eq!(customer.columns, vec!["name".to_owned()]);

@@ -155,7 +155,10 @@ async fn provider_registers_tables_and_enforces_reserved_route_precedence() {
     let reg_res = app.get("/_test/registries").await;
     reg_res.assert_ok();
     let reg_body = reg_res.json();
-    assert_eq!(reg_body["data"]["table_names"], serde_json::json!(["mcp_logs", "posts"]));
+    assert_eq!(
+        reg_body["data"]["table_names"],
+        serde_json::json!(["mcp_logs", "posts"])
+    );
     assert_eq!(reg_body["data"]["has_mcp_logs"], true);
     assert_eq!(reg_body["data"]["has_posts"], true);
 
@@ -170,7 +173,10 @@ async fn provider_registers_tables_and_enforces_reserved_route_precedence() {
     assert_eq!(mcp_schema_get_body["success"], false);
     assert_eq!(mcp_schema_get_body["error_code"], 10000);
     assert_eq!(mcp_schema_get_body["message"], "Method Not Allowed");
-    assert_eq!(mcp_schema_get_body["meta"]["request_id"], "req-mcp-schema-get");
+    assert_eq!(
+        mcp_schema_get_body["meta"]["request_id"],
+        "req-mcp-schema-get"
+    );
 
     // Literal reserved group: GET /api/v1/mcp -> 405 Method Not Allowed (literal wins over `{table}`)
     let mcp_get = app
@@ -244,5 +250,7 @@ async fn docs_private_returns_404_for_openapi_routes() {
         .create();
 
     app.get("/api/v1/docs/openapi").await.assert_status(404);
-    app.get("/api/v1/docs/openapi.json").await.assert_status(404);
+    app.get("/api/v1/docs/openapi.json")
+        .await
+        .assert_status(404);
 }

@@ -287,7 +287,11 @@ fn json_to_bind(value: &Value) -> Result<BindValue, SpApiError> {
 }
 
 #[allow(clippy::result_large_err)]
-fn encode_row_cursor(row: &Value, cursor_column: &str, primary_key: &str) -> Result<String, SpApiError> {
+fn encode_row_cursor(
+    row: &Value,
+    cursor_column: &str,
+    primary_key: &str,
+) -> Result<String, SpApiError> {
     let val = row.get(cursor_column).cloned().unwrap_or(Value::Null);
     let id = row.get(primary_key).cloned().ok_or_else(|| {
         SpApiError::new(
@@ -512,10 +516,7 @@ fn base64url_decode_no_pad(input: &str) -> Option<Vec<u8>> {
         let b = decode_sextet(chunk[1])?;
         let c = decode_sextet(chunk[2])?;
         let d = decode_sextet(chunk[3])?;
-        let n = (u32::from(a) << 18)
-            | (u32::from(b) << 12)
-            | (u32::from(c) << 6)
-            | u32::from(d);
+        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
         out.push(((n >> 16) & 0xFF) as u8);
         out.push(((n >> 8) & 0xFF) as u8);
         out.push((n & 0xFF) as u8);

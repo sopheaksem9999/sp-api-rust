@@ -138,9 +138,7 @@ fn parse_target_key(key: &str) -> Result<(Option<String>, String), SpApiError> {
 }
 
 fn is_valid_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 #[allow(clippy::result_large_err)]
@@ -219,8 +217,8 @@ fn split_group_condition(
             "Unknown operator or invalid column `{seg1}` in `{item}`"
         )));
     }
-    let rest1 = rest1_opt
-        .ok_or_else(|| invalid_request(format!("Missing filter operator in `{item}`")))?;
+    let rest1 =
+        rest1_opt.ok_or_else(|| invalid_request(format!("Missing filter operator in `{item}`")))?;
 
     let (seg2, rest2_opt) = match rest1.split_once('.') {
         Some((s, r)) => (s, Some(r)),
@@ -353,19 +351,28 @@ fn parse_operator_values(
         }
         _ if quantifier.is_some() => {
             let v = raw_val.ok_or_else(|| {
-                invalid_request(format!("Operator `{}` requires a value list", operator.as_str()))
+                invalid_request(format!(
+                    "Operator `{}` requires a value list",
+                    operator.as_str()
+                ))
             })?;
             parse_value_list(v, true)
         }
         FilterOperator::In | FilterOperator::NotIn => {
             let v = raw_val.ok_or_else(|| {
-                invalid_request(format!("Operator `{}` requires a value list", operator.as_str()))
+                invalid_request(format!(
+                    "Operator `{}` requires a value list",
+                    operator.as_str()
+                ))
             })?;
             parse_value_list(v, true)
         }
         FilterOperator::Between | FilterOperator::NotBetween => {
             let v = raw_val.ok_or_else(|| {
-                invalid_request(format!("Operator `{}` requires two values", operator.as_str()))
+                invalid_request(format!(
+                    "Operator `{}` requires two values",
+                    operator.as_str()
+                ))
             })?;
             let items = parse_value_list(v, false)?;
             if items.len() != 2 {

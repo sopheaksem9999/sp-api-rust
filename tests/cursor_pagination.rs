@@ -58,10 +58,10 @@ fn cursor_token_decode_rejects_malformed_inputs_with_422() {
 
     for bad in [
         "!!!not-base64!!!",
-        "YQ",           // "a" - valid base64url, invalid JSON
-        "e30",          // "{}" - valid JSON, missing fields
-        "abcde",        // invalid base64url length (len % 4 == 1)
-        &empty_col,     // empty col
+        "YQ",       // "a" - valid base64url, invalid JSON
+        "e30",      // "{}" - valid JSON, missing fields
+        "abcde",    // invalid base64url length (len % 4 == 1)
+        &empty_col, // empty col
     ] {
         let err = CursorToken::decode(bad).expect_err(&format!("should reject `{bad}`"));
         assert_eq!(err.status_code(), 422, "bad input `{bad}`");
@@ -152,7 +152,11 @@ fn parse_cursor_params_validates_direction_per_page_and_totals() {
     let opts = CursorOptions::from_config(&cfg);
 
     let parsed = parse_cursor_params(
-        &[("direction", "prev"), ("per_page", "50"), ("add_total", "1")],
+        &[
+            ("direction", "prev"),
+            ("per_page", "50"),
+            ("add_total", "1"),
+        ],
         &sort,
         &schema,
         &opts,
@@ -261,8 +265,14 @@ fn simulate_fetch(
         .collect();
 
     filtered.sort_by(|a, b| {
-        let a_col = a.get(&query.cursor_column).and_then(|v| v.as_str()).unwrap_or("");
-        let b_col = b.get(&query.cursor_column).and_then(|v| v.as_str()).unwrap_or("");
+        let a_col = a
+            .get(&query.cursor_column)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let b_col = b
+            .get(&query.cursor_column)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let a_id = a.get(pk).and_then(|v| v.as_i64()).unwrap_or(0);
         let b_id = b.get(pk).and_then(|v| v.as_i64()).unwrap_or(0);
         let ord = a_col.cmp(b_col).then_with(|| a_id.cmp(&b_id));
@@ -302,14 +312,19 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
         Some(5),
     )
     .unwrap();
-    let p1_ids: Vec<i64> = page1.rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    let p1_ids: Vec<i64> = page1
+        .rows
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
     assert_eq!(p1_ids, vec![5, 4]);
     assert!(page1.meta.cursor.is_some());
     assert_eq!(page1.meta.cursor, page1.meta.last_cursor);
 
     // Page 2: next from page 1 -> ids [3, 2] (breaks tie at id=4 without skipping id=3!)
     let c1 = page1.meta.cursor.as_deref().unwrap();
-    let q2 = parse_cursor_params(&[("per_page", "2"), ("cursor", c1)], &sort, &schema, &opts).unwrap();
+    let q2 =
+        parse_cursor_params(&[("per_page", "2"), ("cursor", c1)], &sort, &schema, &opts).unwrap();
     let plan2 = CursorPaginator::compile_keyset(&q2, &sort, &schema, DbDialect::Postgres).unwrap();
     let wc2 = plan2.where_clause.expect("cursor should produce WHERE");
     assert_eq!(
@@ -332,13 +347,18 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
         Some(5),
     )
     .unwrap();
-    let p2_ids: Vec<i64> = page2.rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    let p2_ids: Vec<i64> = page2
+        .rows
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
     assert_eq!(p2_ids, vec![3, 2]);
     assert!(page2.meta.cursor.is_some());
 
     // Page 3: next from page 2 -> id [1], no more pages
     let c2 = page2.meta.cursor.as_deref().unwrap();
-    let q3 = parse_cursor_params(&[("per_page", "2"), ("cursor", c2)], &sort, &schema, &opts).unwrap();
+    let q3 =
+        parse_cursor_params(&[("per_page", "2"), ("cursor", c2)], &sort, &schema, &opts).unwrap();
     let page3 = CursorPaginator::paginate_rows(
         simulate_fetch(&dataset, &q3, &sort, "id"),
         &q3,
@@ -346,7 +366,11 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
         Some(5),
     )
     .unwrap();
-    let p3_ids: Vec<i64> = page3.rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    let p3_ids: Vec<i64> = page3
+        .rows
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
     assert_eq!(p3_ids, vec![1]);
     assert_eq!(page3.meta.cursor, None);
 
@@ -397,8 +421,7 @@ fn cursor_meta_total_visibility_and_serialized_keys() {
     let rows = vec![json!({"id": 10, "created_at": "2026-02-01T12:00:00Z", "amount": 99})];
 
     // total=false omits meta.total and total_count_header
-    let q_no_total =
-        parse_cursor_params(&[("total", "false")], &sort, &schema, &opts).unwrap();
+    let q_no_total = parse_cursor_params(&[("total", "false")], &sort, &schema, &opts).unwrap();
     let page_no_total =
         CursorPaginator::paginate_rows(rows.clone(), &q_no_total, &schema, Some(42)).unwrap();
     assert_eq!(page_no_total.meta.total, None);

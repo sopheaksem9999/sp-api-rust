@@ -37,9 +37,12 @@ fn error_codes_match_php_constants() {
 #[test]
 fn sp_api_error_into_response_sets_status_headers_and_body() {
     let mut field_errors = BTreeMap::new();
-    field_errors.insert("email".to_string(), vec!["The email field is required.".to_string()]);
-    let validation = SpApiError::validation("Validation failed", field_errors)
-        .with_request_id("req-123");
+    field_errors.insert(
+        "email".to_string(),
+        vec!["The email field is required.".to_string()],
+    );
+    let validation =
+        SpApiError::validation("Validation failed", field_errors).with_request_id("req-123");
 
     let body = validation.to_json_body("req-123");
     assert_eq!(body["success"], false);
@@ -68,7 +71,10 @@ fn sp_api_error_into_response_sets_status_headers_and_body() {
         rl_response.headers().get(header::CONTENT_TYPE).unwrap(),
         "application/json"
     );
-    assert_eq!(rl_response.headers().get(header::RETRY_AFTER).unwrap(), "30");
+    assert_eq!(
+        rl_response.headers().get(header::RETRY_AFTER).unwrap(),
+        "30"
+    );
 }
 
 #[test]
@@ -281,7 +287,10 @@ async fn request_id_middleware_missing_and_overlong_headers() {
         .to_str()
         .unwrap()
         .to_owned();
-    assert!(is_uuid_v4_like(&generated), "expected UUID, got {generated}");
+    assert!(
+        is_uuid_v4_like(&generated),
+        "expected UUID, got {generated}"
+    );
     let body_missing = res_missing.json();
     assert_eq!(body_missing["data"]["id"], generated);
     assert_eq!(body_missing["meta"]["request_id"], generated);
@@ -321,14 +330,16 @@ async fn meta_registry_resolved_from_application_provider() {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
-            providers.add(SpApiRustServiceProvider::default().with_meta_registry(|meta| {
-                meta.add_meta("service", "sp-api-rust");
-                meta.add_meta_provider(|| {
-                    let mut map = BTreeMap::new();
-                    map.insert("dynamic".to_owned(), serde_json::json!(true));
-                    map
-                });
-            }));
+            providers.add(
+                SpApiRustServiceProvider::default().with_meta_registry(|meta| {
+                    meta.add_meta("service", "sp-api-rust");
+                    meta.add_meta_provider(|| {
+                        let mut map = BTreeMap::new();
+                        map.insert("dynamic".to_owned(), serde_json::json!(true));
+                        map
+                    });
+                }),
+            );
         })
         .with_routing(|routing, _| {
             routing.api(|route| {

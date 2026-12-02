@@ -1,5 +1,7 @@
 use sp_api_rust::error::HttpErrorCode;
-use sp_api_rust::query::catalog::{DbDialect, FilterOperator, FilterOperatorCatalog, ResolvedOperator};
+use sp_api_rust::query::catalog::{
+    DbDialect, FilterOperator, FilterOperatorCatalog, ResolvedOperator,
+};
 use sp_api_rust::query::compiler::{BindValue, CompileContext, compile_where};
 use sp_api_rust::query::parser::{
     FilterCondition, FilterExpr, Quantifier, parse_filter_param, parse_query_filters,
@@ -208,8 +210,12 @@ fn sample_registry_and_schema() -> (TableRegistry, TableSchema) {
 
 #[test]
 fn parses_postgrest_quoting_escapes_and_curly_literals() {
-    let expr = parse_filter_param("display_name", r#"in.("Acme, Inc.",B)"#, DbDialect::Postgres)
-        .expect("quoted comma inside in.() should parse");
+    let expr = parse_filter_param(
+        "display_name",
+        r#"in.("Acme, Inc.",B)"#,
+        DbDialect::Postgres,
+    )
+    .expect("quoted comma inside in.() should parse");
     assert_eq!(
         expr,
         FilterExpr::Condition(FilterCondition {
@@ -277,10 +283,7 @@ fn parses_postgrest_quoting_escapes_and_curly_literals() {
 #[test]
 fn parses_and_compiles_nested_or_and_groups_with_parameterized_sql() {
     let expr = parse_query_filters(
-        &[(
-            "or",
-            "(balance_due.gt.0,and(id.in.(5,6),status.eq.open))",
-        )],
+        &[("or", "(balance_due.gt.0,and(id.in.(5,6),status.eq.open))")],
         DbDialect::Postgres,
     )
     .expect("nested or/and should parse")
@@ -457,11 +460,7 @@ fn rejects_unknown_column_with_422_and_handles_empty_by_column_type() {
     assert!(num_compiled.binds.is_empty());
 }
 
-fn compile_for_dialect(
-    column: &str,
-    value: &str,
-    dialect: DbDialect,
-) -> (String, Vec<BindValue>) {
+fn compile_for_dialect(column: &str, value: &str, dialect: DbDialect) -> (String, Vec<BindValue>) {
     let (registry, schema) = sample_registry_and_schema();
     let expr = parse_filter_param(column, value, dialect)
         .unwrap_or_else(|e| panic!("failed to parse `{column}={value}` on {dialect:?}: {e}"));
@@ -480,15 +479,15 @@ fn compile_for_dialect(
 
 #[test]
 fn compiles_ilike_across_dialects() {
-    let (pg_sql, pg_binds) = compile_for_dialect("display_name", "ilike.*acme*", DbDialect::Postgres);
+    let (pg_sql, pg_binds) =
+        compile_for_dialect("display_name", "ilike.*acme*", DbDialect::Postgres);
     assert_eq!(pg_sql, "display_name ILIKE $1");
     assert_eq!(pg_binds, vec![BindValue::String("%acme%".to_owned())]);
 
     for dialect in [DbDialect::Mysql, DbDialect::Sqlite] {
         let (sql, binds) = compile_for_dialect("display_name", "ilike.*acme*", dialect);
         assert_eq!(
-            sql,
-            "LOWER(display_name) LIKE LOWER(?)",
+            sql, "LOWER(display_name) LIKE LOWER(?)",
             "for dialect {dialect:?}"
         );
         assert_eq!(binds, vec![BindValue::String("%acme%".to_owned())]);
@@ -564,8 +563,7 @@ fn compiles_date_operators_and_negation_across_dialects() {
         let (gt_sql, _) = compile_for_dialect("created_at", "date_gt.2026-01-15", dialect);
         assert_eq!(gt_sql, "DATE(created_at) > DATE(?)");
 
-        let (not_gt_sql, _) =
-            compile_for_dialect("created_at", "not.date_gt.2026-01-15", dialect);
+        let (not_gt_sql, _) = compile_for_dialect("created_at", "not.date_gt.2026-01-15", dialect);
         assert_eq!(not_gt_sql, "NOT (DATE(created_at) > DATE(?))");
     }
 }
@@ -602,8 +600,11 @@ fn compiles_postgres_fts_and_array_range_operators() {
         ("wfts", "websearch_to_tsquery"),
     ];
     for (op, ts_fn) in fts_cases {
-        let (sql, binds) =
-            compile_for_dialect("notes", &format!("{op}.overdue invoice"), DbDialect::Postgres);
+        let (sql, binds) = compile_for_dialect(
+            "notes",
+            &format!("{op}.overdue invoice"),
+            DbDialect::Postgres,
+        );
         assert_eq!(sql, format!("to_tsvector(notes) @@ {ts_fn}($1)"));
         assert_eq!(binds, vec![BindValue::String("overdue invoice".to_owned())]);
     }
@@ -635,6 +636,10 @@ fn rejects_non_finite_float_literals_with_422() {
         let err = compile_where(&expr, &ctx)
             .expect_err(&format!("non-finite float `{raw}` must fail compilation"));
         assert_eq!(err.status_code(), 422, "for `{raw}`");
-        assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest, "for `{raw}`");
+        assert_eq!(
+            err.error_code(),
+            HttpErrorCode::InvalidRequest,
+            "for `{raw}`"
+        );
     }
 }

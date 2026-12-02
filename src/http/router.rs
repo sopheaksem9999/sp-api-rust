@@ -94,8 +94,9 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
                   request: Request| async move {
                 let request_id = request_id_from_request(&request);
                 if is_reserved(&table, &rpc_guard) {
-                    return Err(SpApiError::from_package_status(404, request_id)
-                        .expect("404 is mapped"));
+                    return Err(
+                        SpApiError::from_package_status(404, request_id).expect("404 is mapped")
+                    );
                 }
                 let schema = registry
                     .get(&table)
@@ -107,20 +108,26 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
         let cfg = shared_cfg.clone();
         route.post(
             "/{table}",
-            move |params, service, meta, headers, req_id, payload| {
+            move |params, service, meta, headers, req_id, principal, payload| {
                 let cfg = cfg.clone();
                 async move {
-                    records::create(params, service, meta, headers, req_id, payload, &cfg).await
+                    records::create(
+                        params, service, meta, headers, req_id, principal, payload, &cfg,
+                    )
+                    .await
                 }
             },
         );
         let cfg = shared_cfg.clone();
         route.post(
             "/{table}/upsert",
-            move |params, service, meta, headers, req_id, payload| {
+            move |params, service, meta, headers, req_id, principal, payload| {
                 let cfg = cfg.clone();
                 async move {
-                    records::upsert(params, service, meta, headers, req_id, payload, &cfg).await
+                    records::upsert(
+                        params, service, meta, headers, req_id, principal, payload, &cfg,
+                    )
+                    .await
                 }
             },
         );
@@ -135,46 +142,57 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
         let cfg = shared_cfg.clone();
         route.put(
             "/{table}/{id}",
-            move |params, service, meta, headers, req_id, payload| {
+            move |params, service, meta, headers, req_id, principal, payload| {
                 let cfg = cfg.clone();
                 async move {
-                    records::update(params, service, meta, headers, req_id, payload, &cfg).await
+                    records::update(
+                        params, service, meta, headers, req_id, principal, payload, &cfg,
+                    )
+                    .await
                 }
             },
         );
         let cfg = shared_cfg.clone();
         route.patch(
             "/{table}/{id}",
-            move |params, service, meta, headers, req_id, payload| {
+            move |params, service, meta, headers, req_id, principal, payload| {
                 let cfg = cfg.clone();
                 async move {
-                    records::patch(params, service, meta, headers, req_id, payload, &cfg).await
+                    records::patch(
+                        params, service, meta, headers, req_id, principal, payload, &cfg,
+                    )
+                    .await
                 }
             },
         );
         let cfg = shared_cfg.clone();
         route.delete(
             "/{table}/{id}",
-            move |params, service, meta, headers, req_id| {
+            move |params, service, meta, headers, req_id, principal| {
                 let cfg = cfg.clone();
-                async move { records::delete(params, service, meta, headers, req_id, &cfg).await }
+                async move {
+                    records::delete(params, service, meta, headers, req_id, principal, &cfg).await
+                }
             },
         );
         let cfg = shared_cfg.clone();
         route.post(
             "/{table}/{id}/restore",
-            move |params, service, meta, headers, req_id| {
+            move |params, service, meta, headers, req_id, principal| {
                 let cfg = cfg.clone();
-                async move { records::restore(params, service, meta, headers, req_id, &cfg).await }
+                async move {
+                    records::restore(params, service, meta, headers, req_id, principal, &cfg).await
+                }
             },
         );
         let cfg = shared_cfg;
         route.delete(
             "/{table}/{id}/force",
-            move |params, service, meta, headers, req_id| {
+            move |params, service, meta, headers, req_id, principal| {
                 let cfg = cfg.clone();
                 async move {
-                    records::force_delete(params, service, meta, headers, req_id, &cfg).await
+                    records::force_delete(params, service, meta, headers, req_id, principal, &cfg)
+                        .await
                 }
             },
         );

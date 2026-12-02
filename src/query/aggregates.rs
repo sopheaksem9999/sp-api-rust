@@ -17,7 +17,10 @@ pub enum TrashedMode {
 
 /// Parse the `trashed` query parameter into a [`TrashedMode`].
 #[allow(clippy::result_large_err)]
-pub fn parse_trashed(trashed: Option<&str>, schema: &TableSchema) -> Result<TrashedMode, SpApiError> {
+pub fn parse_trashed(
+    trashed: Option<&str>,
+    schema: &TableSchema,
+) -> Result<TrashedMode, SpApiError> {
     let Some(raw) = trashed.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(TrashedMode::Active);
     };
@@ -270,7 +273,15 @@ impl SearchSpec {
         tenant_enabled: bool,
         tenant_id: Option<&str>,
     ) -> Result<Option<CompiledWhere>, SpApiError> {
-        compile_search(search, s, schema, registry, dialect, tenant_enabled, tenant_id)
+        compile_search(
+            search,
+            s,
+            schema,
+            registry,
+            dialect,
+            tenant_enabled,
+            tenant_id,
+        )
     }
 }
 
@@ -413,7 +424,11 @@ fn compile_postgres_fts(
             .map(|c| format!("coalesce({c}, '')"))
             .collect::<Vec<_>>()
             .join(" || ' ' || ");
-        let placeholder = push_bind(binds, BindValue::String(term.to_owned()), DbDialect::Postgres);
+        let placeholder = push_bind(
+            binds,
+            BindValue::String(term.to_owned()),
+            DbDialect::Postgres,
+        );
         predicates.push(format!(
             "to_tsvector('simple', {doc_expr}) @@ websearch_to_tsquery('simple', {placeholder})"
         ));
@@ -428,8 +443,11 @@ fn compile_postgres_fts(
             tenant_enabled,
             tenant_id,
             |qualified_col, binds| {
-                let placeholder =
-                    push_bind(binds, BindValue::String(term.to_owned()), DbDialect::Postgres);
+                let placeholder = push_bind(
+                    binds,
+                    BindValue::String(term.to_owned()),
+                    DbDialect::Postgres,
+                );
                 format!(
                     "to_tsvector('simple', coalesce({qualified_col}, '')) @@ websearch_to_tsquery('simple', {placeholder})"
                 )
@@ -474,7 +492,10 @@ where
     };
 
     let target_has_tenant = target_schema.is_some_and(|s| s.tenant_column.is_some());
-    if tenant_enabled && tenant_id.is_none() && (root_schema.tenant_column.is_some() || target_has_tenant) {
+    if tenant_enabled
+        && tenant_id.is_none()
+        && (root_schema.tenant_column.is_some() || target_has_tenant)
+    {
         return Err(invalid_request(format!(
             "Tenant ID is required when searching on relation `{rel_name}`"
         )));

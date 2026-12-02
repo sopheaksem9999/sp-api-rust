@@ -29,9 +29,23 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn write_options_from_headers(headers: &HeaderMap, config: &SpRecordConfig) -> WriteOptions {
+/// Authenticated principal placed in request extensions by an auth layer.
+/// Client-supplied headers (e.g. `X-Actor-Id`) are never trusted for userstamps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPrincipal {
+    pub id: String,
+}
+
+fn actor_from_ext(ext: Option<Extension<AuthenticatedPrincipal>>) -> Option<String> {
+    ext.map(|Extension(p)| p.id)
+}
+
+fn write_options_from_headers(
+    headers: &HeaderMap,
+    config: &SpRecordConfig,
+    actor_id: Option<String>,
+) -> WriteOptions {
     let tenant_id = header_str(headers, &config.tenant_header).map(str::to_owned);
-    let actor_id = header_str(headers, "x-actor-id").map(str::to_owned);
     WriteOptions {
         override_timestamps: false,
         tenant_enabled: config.enable_tenant_id || tenant_id.is_some(),
@@ -59,7 +73,11 @@ fn sanitize_record(record: Value, schema: &TableSchema) -> Value {
     strip_fields(record, &hidden)
 }
 
-fn guard_reserved(table: &str, config: &SpRecordConfig, request_id: &str) -> Result<(), SpApiError> {
+fn guard_reserved(
+    table: &str,
+    config: &SpRecordConfig,
+    request_id: &str,
+) -> Result<(), SpApiError> {
     let rpc_prefix = config.rpc_prefix.trim_matches('/');
     if is_reserved(table, rpc_prefix) {
         return Err(
@@ -86,7 +104,7 @@ pub async fn show(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, None);
 
     let record = service
         .show(&table, &id, &opts, false)
@@ -103,6 +121,7 @@ pub async fn create(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Json(payload): Json<Value>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
@@ -113,7 +132,7 @@ pub async fn create(
         .get(&table)
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
 
     let created = service
         .create(&table, payload, &opts)
@@ -133,6 +152,7 @@ pub async fn update(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Json(payload): Json<Value>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
@@ -144,7 +164,7 @@ pub async fn update(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -162,6 +182,7 @@ pub async fn patch(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Json(payload): Json<Value>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
@@ -173,7 +194,7 @@ pub async fn patch(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -191,6 +212,7 @@ pub async fn delete(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -201,7 +223,7 @@ pub async fn delete(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
     let if_match = header_str(&headers, "if-match");
 
     let deleted = service
@@ -219,6 +241,7 @@ pub async fn restore(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -229,7 +252,7 @@ pub async fn restore(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
 
     let restored = service
         .restore(&table, &id, &opts)
@@ -246,6 +269,7 @@ pub async fn force_delete(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -256,7 +280,7 @@ pub async fn force_delete(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
 
     let deleted = service
         .force_delete(&table, &id, &opts)
@@ -273,6 +297,7 @@ pub async fn upsert(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Json(payload): Json<Value>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
@@ -283,7 +308,7 @@ pub async fn upsert(
         .get(&table)
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
-    let opts = write_options_from_headers(&headers, config);
+    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
 
     let (records_payload, conflict_keys) = match payload {
         Value::Object(mut obj) => {

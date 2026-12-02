@@ -291,10 +291,7 @@ fn matches_tenant(row: &Map<String, Value>, schema: &TableSchema, tenant_id: Opt
 }
 
 fn is_soft_deleted(row: &Map<String, Value>, schema: &TableSchema) -> bool {
-    schema.soft_deletes
-        && row
-            .get("deleted_at")
-            .is_some_and(|v| !v.is_null())
+    schema.soft_deletes && row.get("deleted_at").is_some_and(|v| !v.is_null())
 }
 
 fn now_iso() -> String {
@@ -446,11 +443,7 @@ impl RecordStore for InMemoryRecordStore {
             }
             row.insert("updated_at".to_owned(), Value::String(now_iso()));
             if let Some(ref version_col) = schema.version_column {
-                let next_ver = row
-                    .get(version_col)
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    + 1;
+                let next_ver = row.get(version_col).and_then(Value::as_i64).unwrap_or(0) + 1;
                 row.insert(version_col.clone(), Value::Number(next_ver.into()));
             }
 
@@ -481,8 +474,9 @@ impl RecordStore for InMemoryRecordStore {
                         matches_tenant(row, schema, tenant_id)
                             && !is_soft_deleted(row, schema)
                             && keys.iter().all(|k| {
-                                data.get(k)
-                                    .is_some_and(|val| row.get(k).is_some_and(|rv| ids_equal(rv, val)))
+                                data.get(k).is_some_and(|val| {
+                                    row.get(k).is_some_and(|rv| ids_equal(rv, val))
+                                })
                             })
                     })
                     .and_then(|row| row.get(&schema.primary_key).cloned())
@@ -492,7 +486,7 @@ impl RecordStore for InMemoryRecordStore {
                 let updated = self
                     .update(tx, schema, &id, data, tenant_id)
                     .await?
-                    .expect("matched row must update");
+                    .ok_or_else(|| not_found_error(&schema.name, &id))?;
                 Ok((updated, false))
             } else {
                 let inserted = self.insert(tx, schema, data).await?;
@@ -566,11 +560,7 @@ impl RecordStore for InMemoryRecordStore {
                 row.insert("updated_by".to_owned(), Value::String(actor.to_owned()));
             }
             if let Some(ref version_col) = schema.version_column {
-                let next_ver = row
-                    .get(version_col)
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    + 1;
+                let next_ver = row.get(version_col).and_then(Value::as_i64).unwrap_or(0) + 1;
                 row.insert(version_col.clone(), Value::Number(next_ver.into()));
             }
 
@@ -671,7 +661,13 @@ impl<S: RecordStore> RecordService<S> {
         let mut tx = self.store.begin_tx().await?;
         let found = self
             .store
-            .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), include_trashed)
+            .find_by_id(
+                &mut tx,
+                &schema,
+                id,
+                opts.tenant_id.as_deref(),
+                include_trashed,
+            )
             .await;
         self.store.rollback(tx).await?;
         match found? {
@@ -828,14 +824,22 @@ impl<S: RecordStore> RecordService<S> {
         self.ensure_tenant_if_required(&schema, opts)?;
         self.check_table_write_auth(&schema, opts)?;
 
+        require_soft_deletes(&schema)?;
+
         let mut tx = self.store.begin_tx().await?;
         let res: Result<(Value, RecordEvent), SpApiError> = async {
             let existing = self
                 .store
                 .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
-                .await?;
-            if existing.is_none() {
-                return Err(not_found_error(&schema.name, id));
+                .await?
+                .ok_or_else(|| not_found_error(&schema.name, id))?;
+            let trashed = existing.get("deleted_at").is_some_and(|v| !v.is_null());
+            if !trashed {
+                return Err(SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidRequest,
+                    format!("Record [{id}] in table [{}] is not deleted.", schema.name),
+                ));
             }
 
             for trigger in self.triggers.for_table(&schema.name) {
@@ -894,6 +898,8 @@ impl<S: RecordStore> RecordService<S> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
         self.check_table_write_auth(&schema, opts)?;
+
+        require_soft_deletes(&schema)?;
 
         let mut tx = self.store.begin_tx().await?;
         let res: Result<(Value, RecordEvent), SpApiError> = async {
@@ -957,6 +963,23 @@ impl<S: RecordStore> RecordService<S> {
         self.ensure_tenant_if_required(&schema, opts)?;
         self.check_table_write_auth(&schema, opts)?;
 
+        for key in conflict_keys {
+            let usable = schema
+                .columns
+                .get(key)
+                .is_some_and(|c| !c.hidden && !schema.hidden.contains(key));
+            if !usable {
+                return Err(SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidRequest,
+                    format!(
+                        "Invalid upsert conflict key [{key}] for table [{}].",
+                        schema.name
+                    ),
+                ));
+            }
+        }
+
         let items = match payload {
             Value::Array(arr) => arr,
             obj @ Value::Object(_) => vec![obj],
@@ -977,18 +1000,20 @@ impl<S: RecordStore> RecordService<S> {
 
         let res: Result<(), SpApiError> = async {
             for item in items {
-                let mut data = RecordPayloadExtractor::extract(
-                    item,
-                    &schema,
-                    WriteAction::Upsert,
-                    opts,
-                )?;
+                let mut data =
+                    RecordPayloadExtractor::extract(item, &schema, WriteAction::Upsert, opts)?;
                 self.validator
                     .validate(&data, &schema, WriteAction::Upsert)?;
 
                 let existing = self
                     .store
-                    .find_by_keys(&mut tx, &schema, &data, conflict_keys, opts.tenant_id.as_deref())
+                    .find_by_keys(
+                        &mut tx,
+                        &schema,
+                        &data,
+                        conflict_keys,
+                        opts.tenant_id.as_deref(),
+                    )
                     .await?;
 
                 let (record, created) = if let Some(existing_row) = existing {
@@ -996,6 +1021,7 @@ impl<S: RecordStore> RecordService<S> {
                         .get(&schema.primary_key)
                         .cloned()
                         .unwrap_or(Value::Null);
+                    data.remove("created_by");
                     for trigger in self.triggers.for_table(&schema.name) {
                         trigger
                             .before_update(&schema.name, &existing_id, &mut data)
@@ -1003,7 +1029,13 @@ impl<S: RecordStore> RecordService<S> {
                     }
                     let updated = self
                         .store
-                        .update(&mut tx, &schema, &existing_id, data, opts.tenant_id.as_deref())
+                        .update(
+                            &mut tx,
+                            &schema,
+                            &existing_id,
+                            data,
+                            opts.tenant_id.as_deref(),
+                        )
                         .await?
                         .ok_or_else(|| not_found_error(&schema.name, &existing_id))?;
                     for trigger in self.triggers.for_table(&schema.name) {
@@ -1021,7 +1053,10 @@ impl<S: RecordStore> RecordService<S> {
                     (inserted, true)
                 };
 
-                let pk = record.get(&schema.primary_key).cloned().unwrap_or(Value::Null);
+                let pk = record
+                    .get(&schema.primary_key)
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 if created {
                     created_count += 1;
                     events.push(RecordEvent::RecordCreated {
@@ -1111,6 +1146,17 @@ impl<S: RecordStore> RecordService<S> {
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, id))?;
 
+            let updated_snapshot = updated.clone();
+            self.apply_nested_children(
+                &mut tx,
+                &updated_snapshot,
+                &children,
+                opts,
+                &mut pending_events,
+                &mut updated,
+            )
+            .await?;
+
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.after_update(&schema.name, &updated).await?;
             }
@@ -1125,17 +1171,6 @@ impl<S: RecordStore> RecordService<S> {
                 record: updated.clone(),
                 tenant_id: opts.tenant_id.clone(),
             });
-
-            let updated_snapshot = updated.clone();
-            self.apply_nested_children(
-                &mut tx,
-                &updated_snapshot,
-                &children,
-                opts,
-                &mut pending_events,
-                &mut updated,
-            )
-            .await?;
 
             Ok(updated)
         }
@@ -1167,12 +1202,8 @@ impl<S: RecordStore> RecordService<S> {
                 parent_payload,
                 children,
             } = NestedWritePlan::extract(payload, schema)?;
-            let mut data = RecordPayloadExtractor::extract(
-                parent_payload,
-                schema,
-                WriteAction::Create,
-                opts,
-            )?;
+            let mut data =
+                RecordPayloadExtractor::extract(parent_payload, schema, WriteAction::Create, opts)?;
             self.validator
                 .validate(&data, schema, WriteAction::Create)?;
 
@@ -1181,6 +1212,17 @@ impl<S: RecordStore> RecordService<S> {
             }
 
             let mut created = self.store.insert(tx, schema, data).await?;
+
+            let parent_snapshot = created.clone();
+            self.apply_nested_children(
+                tx,
+                &parent_snapshot,
+                &children,
+                opts,
+                pending_events,
+                &mut created,
+            )
+            .await?;
 
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.after_create(&schema.name, &created).await?;
@@ -1197,17 +1239,6 @@ impl<S: RecordStore> RecordService<S> {
                 tenant_id: opts.tenant_id.clone(),
             });
 
-            let parent_snapshot = created.clone();
-            self.apply_nested_children(
-                tx,
-                &parent_snapshot,
-                &children,
-                opts,
-                pending_events,
-                &mut created,
-            )
-            .await?;
-
             Ok(created)
         })
     }
@@ -1222,18 +1253,41 @@ impl<S: RecordStore> RecordService<S> {
         parent_out: &mut Value,
     ) -> Result<(), SpApiError> {
         for child_op in children {
+            if !matches!(
+                child_op.relation.kind,
+                RelationKind::HasMany | RelationKind::MorphHasMany
+            ) {
+                return Err(SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidRequest,
+                    format!(
+                        "Nested writes are not supported for relation [{}].",
+                        child_op.relation.name
+                    ),
+                ));
+            }
             let child_schema = self.registry.get(&child_op.relation.target_table)?.clone();
             let owner_val = parent.get(&child_op.relation.owner_key).cloned();
             let mut created_children = Vec::with_capacity(child_op.items.len());
 
             for mut item in child_op.items.clone() {
-                if matches!(
-                    child_op.relation.kind,
-                    RelationKind::HasMany | RelationKind::MorphHasMany
-                ) && let (Some(map), Some(fk_val)) = (item.as_object_mut(), owner_val.clone())
+                let Some(map) = item.as_object_mut() else {
+                    return Err(SpApiError::new(
+                        422,
+                        HttpErrorCode::InvalidRequest,
+                        format!(
+                            "Nested items for relation [{}] must be objects.",
+                            child_op.relation.name
+                        ),
+                    ));
+                };
+                if let Some(fk_val) = owner_val.clone() {
+                    map.insert(child_op.relation.foreign_key.clone(), fk_val);
+                }
+                if child_op.relation.kind == RelationKind::MorphHasMany
+                    && let Some((col, val)) = &child_op.relation.morph_type
                 {
-                    map.entry(child_op.relation.foreign_key.clone())
-                        .or_insert(fk_val);
+                    map.insert(col.clone(), Value::String(val.clone()));
                 }
                 let child_record = self
                     .create_in_tx(tx, &child_schema, item, opts, pending_events)
@@ -1273,7 +1327,10 @@ impl<S: RecordStore> RecordService<S> {
         schema: &TableSchema,
         opts: &WriteOptions,
     ) -> Result<(), SpApiError> {
-        let allowed = self.authorizer.as_ref().is_none_or(|cb| cb(&schema.name, opts));
+        let allowed = self
+            .authorizer
+            .as_ref()
+            .is_none_or(|cb| cb(&schema.name, opts));
         if !schema.auth_write || !allowed {
             return Err(SpApiError::new(
                 403,
@@ -1293,6 +1350,18 @@ impl<S: RecordStore> RecordService<S> {
     }
 }
 
+fn require_soft_deletes(schema: &TableSchema) -> Result<(), SpApiError> {
+    if schema.soft_deletes {
+        Ok(())
+    } else {
+        Err(SpApiError::new(
+            422,
+            HttpErrorCode::InvalidRequest,
+            format!("Soft deletes are not enabled for table [{}].", schema.name),
+        ))
+    }
+}
+
 fn not_found_error(table: &str, id: &Value) -> SpApiError {
     SpApiError::new(
         404,
@@ -1300,4 +1369,3 @@ fn not_found_error(table: &str, id: &Value) -> SpApiError {
         format!("Record [{id}] not found in table [{table}]."),
     )
 }
-

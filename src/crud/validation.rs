@@ -24,6 +24,7 @@ pub struct WriteOptions {
 }
 
 const TIMESTAMP_FIELDS: [&str; 3] = ["created_at", "updated_at", "deleted_at"];
+const USERSTAMP_FIELDS: [&str; 3] = ["created_by", "updated_by", "deleted_by"];
 const VERSION_CONTROL_FIELDS: [&str; 2] = ["expected_version", "_version"];
 
 /// Extracts and normalizes writable column maps from incoming JSON payloads.
@@ -63,6 +64,11 @@ impl RecordPayloadExtractor {
                 return false;
             }
             if !opts.override_timestamps && TIMESTAMP_FIELDS.contains(&key.as_str()) {
+                return false;
+            }
+            if USERSTAMP_FIELDS.contains(&key.as_str())
+                || schema.version_column.as_deref() == Some(key.as_str())
+            {
                 return false;
             }
             if schema.columns.get(key).is_some_and(|col| col.read_only) {
@@ -176,6 +182,8 @@ fn is_required_on_create(col: &crate::schema::ColumnDef, schema: &TableSchema) -
         && col.name != schema.primary_key
         && Some(&col.name) != schema.tenant_column.as_ref()
         && !TIMESTAMP_FIELDS.contains(&col.name.as_str())
+        && !USERSTAMP_FIELDS.contains(&col.name.as_str())
+        && schema.version_column.as_deref() != Some(col.name.as_str())
 }
 
 fn matches_column_type(value: &Value, col_type: ColumnType) -> bool {

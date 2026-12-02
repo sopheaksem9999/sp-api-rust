@@ -41,7 +41,13 @@ impl TenantScopedIncludes {
                 )));
             }
 
-            Self::validate(child_tree, target_schema, registry, tenant_enabled, tenant_id)?;
+            Self::validate(
+                child_tree,
+                target_schema,
+                registry,
+                tenant_enabled,
+                tenant_id,
+            )?;
         }
 
         Ok(())

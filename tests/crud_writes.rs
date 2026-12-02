@@ -1,7 +1,5 @@
 use serde_json::{Value, json};
-use sp_api_rust::crud::service::{
-    ExpectedVersion, check_optimistic_concurrency, parse_if_match,
-};
+use sp_api_rust::crud::service::{ExpectedVersion, check_optimistic_concurrency, parse_if_match};
 use sp_api_rust::crud::validation::{
     DefaultValidator, RecordPayloadExtractor, RecordValidator, WriteAction, WriteOptions,
 };
@@ -67,9 +65,13 @@ fn extractor_strips_timestamps_read_only_and_version_fields_and_applies_userstam
     assert_eq!(extracted.get("title"), Some(&json!("Hello")));
 
     // Update sets updated_by but not created_by
-    let updated =
-        RecordPayloadExtractor::extract(json!({"title": "Updated"}), &schema, WriteAction::Update, &opts)
-            .expect("update payload should extract");
+    let updated = RecordPayloadExtractor::extract(
+        json!({"title": "Updated"}),
+        &schema,
+        WriteAction::Update,
+        &opts,
+    )
+    .expect("update payload should extract");
     assert!(!updated.contains_key("created_by"));
     assert_eq!(updated.get("updated_by"), Some(&json!("user-42")));
 
@@ -110,9 +112,13 @@ fn extractor_rejects_non_object_and_missing_tenant() {
     assert_eq!(non_obj.status_code(), 422);
     assert_eq!(non_obj.error_code(), HttpErrorCode::InvalidRequest);
 
-    let missing_tenant =
-        RecordPayloadExtractor::extract(json!({"title": "A", "views": 1}), &schema, WriteAction::Create, &opts)
-            .expect_err("missing tenant_id must fail");
+    let missing_tenant = RecordPayloadExtractor::extract(
+        json!({"title": "A", "views": 1}),
+        &schema,
+        WriteAction::Create,
+        &opts,
+    )
+    .expect_err("missing tenant_id must fail");
     assert_eq!(missing_tenant.status_code(), 422);
     assert_eq!(missing_tenant.error_code(), HttpErrorCode::InvalidTenantId);
 }
@@ -151,10 +157,7 @@ fn default_validator_returns_422_with_all_field_errors() {
     assert!(body["errors"].get("created_at").is_none());
 
     // Patch does not require omitted non-nullable fields
-    let patch_data = json!({"title": "Valid"})
-        .as_object()
-        .unwrap()
-        .clone();
+    let patch_data = json!({"title": "Valid"}).as_object().unwrap().clone();
     validator
         .validate(&patch_data, &schema, WriteAction::Patch)
         .expect("partial patch should pass");
@@ -218,7 +221,10 @@ fn optimistic_concurrency_returns_409_10016_with_current_record_on_mismatch() {
         .expect_err("stale If-Match must fail");
     assert_eq!(err_if_match.status_code(), 409);
     assert_eq!(err_if_match.error_code(), HttpErrorCode::VersionConflict);
-    assert_eq!(err_if_match.to_json_body("req-409-2")["current_record"], current);
+    assert_eq!(
+        err_if_match.to_json_body("req-409-2")["current_record"],
+        current
+    );
 
     // Invalid If-Match -> 412
     let err_bad = check_optimistic_concurrency(&current, &schema, None, Some("\"unterminated"))
@@ -257,10 +263,10 @@ fn extractor_strips_tenant_column_on_update_and_patch() {
 
 #[tokio::test]
 async fn nested_write_unauthorized_child_table_returns_403_and_rolls_back_parent() {
-    use std::sync::Arc;
     use sp_api_rust::crud::nested::NestedWriteAuthorizer;
     use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
     use sp_api_rust::schema::{RelationDef, RelationKind, TableRegistry};
+    use std::sync::Arc;
 
     let mut registry = TableRegistry::default();
     let posts = posts_schema().relation(RelationDef::new(
@@ -333,10 +339,10 @@ async fn nested_write_unauthorized_child_table_returns_403_and_rolls_back_parent
 
 #[tokio::test]
 async fn record_service_soft_delete_restore_force_delete_and_userstamps() {
-    use std::sync::{Arc, Mutex};
     use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
     use sp_api_rust::schema::TableRegistry;
     use sp_api_rust::triggers::RecordEvent;
+    use std::sync::{Arc, Mutex};
 
     let mut registry = TableRegistry::default();
     registry.register_table(posts_schema());
@@ -345,9 +351,10 @@ async fn record_service_soft_delete_restore_force_delete_and_userstamps() {
     let events_clone = Arc::clone(&events);
 
     let store = InMemoryRecordStore::new();
-    let service = RecordService::new(store.clone(), registry).with_event_sink(Arc::new(move |ev| {
-        events_clone.lock().unwrap().push(ev);
-    }));
+    let service =
+        RecordService::new(store.clone(), registry).with_event_sink(Arc::new(move |ev| {
+            events_clone.lock().unwrap().push(ev);
+        }));
 
     let opts_creator = WriteOptions {
         tenant_enabled: true,
@@ -356,7 +363,11 @@ async fn record_service_soft_delete_restore_force_delete_and_userstamps() {
         ..Default::default()
     };
     let created = service
-        .create("posts", json!({"title": "Lifecycle", "views": 5}), &opts_creator)
+        .create(
+            "posts",
+            json!({"title": "Lifecycle", "views": 5}),
+            &opts_creator,
+        )
         .await
         .expect("create should succeed");
     let id = created["id"].clone();
@@ -409,16 +420,19 @@ async fn record_service_soft_delete_restore_force_delete_and_userstamps() {
     assert!(matches!(recorded[0], RecordEvent::RecordCreated { .. }));
     assert!(matches!(recorded[1], RecordEvent::RecordDeleted { .. }));
     assert!(matches!(recorded[2], RecordEvent::RecordRestored { .. }));
-    assert!(matches!(recorded[3], RecordEvent::RecordForceDeleted { .. }));
+    assert!(matches!(
+        recorded[3],
+        RecordEvent::RecordForceDeleted { .. }
+    ));
 }
 
 #[tokio::test]
 async fn record_service_upsert_and_triggers_work() {
-    use std::sync::{Arc, Mutex};
     use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
     use sp_api_rust::error::SpApiError;
     use sp_api_rust::schema::{IdType, TableRegistry};
     use sp_api_rust::triggers::{RecordTrigger, TriggerFuture};
+    use std::sync::{Arc, Mutex};
 
     struct SlugTrigger {
         log: Arc<Mutex<Vec<String>>>,
@@ -431,9 +445,15 @@ async fn record_service_upsert_and_triggers_work() {
             data: &'a mut serde_json::Map<String, Value>,
         ) -> TriggerFuture<'a> {
             Box::pin(async move {
-                self.log.lock().unwrap().push(format!("before_create:{table}"));
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("before_create:{table}"));
                 if let Some(title) = data.get("title").and_then(Value::as_str) {
-                    data.insert("title".to_owned(), Value::String(format!("{title} [triggered]")));
+                    data.insert(
+                        "title".to_owned(),
+                        Value::String(format!("{title} [triggered]")),
+                    );
                 }
                 Ok(())
             })
@@ -528,7 +548,13 @@ async fn record_service_upsert_and_triggers_work() {
 
     // before_update trigger can abort with 422
     let err = service
-        .patch("items", &res.records[0]["id"], json!({"title": "forbidden"}), &opts, None)
+        .patch(
+            "items",
+            &res.records[0]["id"],
+            json!({"title": "forbidden"}),
+            &opts,
+            None,
+        )
         .await
         .expect_err("trigger should abort update");
     assert_eq!(err.status_code(), 422);
@@ -573,6 +599,7 @@ async fn http_record_handlers_end_to_end() {
     let created = app
         .post("/api/v1/posts")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Actor-Id", "spoofed")
         .json(json!({
             "title": "Hello HTTP",
             "views": 10,
@@ -584,6 +611,8 @@ async fn http_record_handlers_end_to_end() {
     assert_eq!(created_body["data"]["title"], "Hello HTTP");
     assert!(created_body["data"].get("secret_note").is_none());
     assert!(created_body["data"].get("deleted_at").is_none());
+    // X-Actor-Id is untrusted: no authenticated principal, so no userstamp.
+    assert!(created_body["data"].get("created_by").is_none());
     let id = created_body["data"]["id"].as_i64().unwrap();
 
     // GET /api/v1/posts/{id} -> 200
@@ -621,4 +650,304 @@ async fn http_record_handlers_end_to_end() {
         .header("X-Tenant-ID", "t-1")
         .await
         .assert_status(404);
+}
+
+// ---- fix round 1 ----
+
+fn actor_opts(actor: Option<&str>) -> WriteOptions {
+    WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some("t-1".to_owned()),
+        actor_id: actor.map(str::to_owned),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn extractor_always_strips_version_and_userstamp_columns() {
+    let schema = TableSchema::new("notes")
+        .version_column("rev")
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("title", ColumnType::String));
+    let payload = json!({
+        "title": "x", "rev": 99, "created_by": "evil", "updated_by": "evil", "deleted_by": "evil"
+    });
+    for action in [
+        WriteAction::Create,
+        WriteAction::Update,
+        WriteAction::Patch,
+        WriteAction::Upsert,
+    ] {
+        let out =
+            RecordPayloadExtractor::extract(payload.clone(), &schema, action, &actor_opts(None))
+                .unwrap();
+        for k in ["rev", "created_by", "updated_by", "deleted_by"] {
+            assert!(!out.contains_key(k), "{k} must be stripped for {action:?}");
+        }
+        assert_eq!(out.get("title"), Some(&json!("x")));
+    }
+}
+
+#[test]
+fn validator_does_not_require_server_managed_columns_on_create() {
+    let schema = TableSchema::new("notes")
+        .version_column("rev")
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("rev", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("created_by", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("updated_by", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("deleted_by", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("title", ColumnType::String).nullable(false));
+    let data = json!({"title": "t"}).as_object().unwrap().clone();
+    DefaultValidator
+        .validate(&data, &schema, WriteAction::Create)
+        .expect("server-managed columns are not required");
+}
+
+#[tokio::test]
+async fn upsert_update_branch_preserves_created_by() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        TableSchema::new("items")
+            .userstamps(true)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("code", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("title", ColumnType::String).nullable(false)),
+    );
+    let service = RecordService::new(InMemoryRecordStore::new(), registry);
+    let keys = ["code".to_owned()];
+    service
+        .upsert(
+            "items",
+            json!({"code": "A", "title": "1"}),
+            &keys,
+            &actor_opts(Some("alice")),
+        )
+        .await
+        .unwrap();
+    let res = service
+        .upsert(
+            "items",
+            json!({"code": "A", "title": "2"}),
+            &keys,
+            &actor_opts(Some("bob")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.updated_count, 1);
+    assert_eq!(res.records[0]["created_by"], "alice");
+    assert_eq!(res.records[0]["updated_by"], "bob");
+}
+
+#[tokio::test]
+async fn upsert_rejects_unknown_or_hidden_conflict_keys() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        TableSchema::new("items")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("code", ColumnType::String))
+            .column(ColumnDef::new("secret", ColumnType::String).hidden(true)),
+    );
+    let service = RecordService::new(InMemoryRecordStore::new(), registry);
+    for key in ["nope", "secret"] {
+        let err = service
+            .upsert(
+                "items",
+                json!({"code": "A"}),
+                &[key.to_owned()],
+                &actor_opts(None),
+            )
+            .await
+            .expect_err("bad conflict key");
+        assert_eq!(err.status_code(), 422, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn restore_and_force_delete_require_soft_deletes_and_trashed_row() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        TableSchema::new("plain")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("title", ColumnType::String)),
+    );
+    registry.register_table(posts_schema());
+    let service = RecordService::new(InMemoryRecordStore::new(), registry);
+    let opts = actor_opts(None);
+
+    let plain = service
+        .create("plain", json!({"title": "a"}), &opts)
+        .await
+        .unwrap();
+    let id = plain["id"].clone();
+    assert_eq!(
+        service
+            .restore("plain", &id, &opts)
+            .await
+            .unwrap_err()
+            .status_code(),
+        422
+    );
+    assert_eq!(
+        service
+            .force_delete("plain", &id, &opts)
+            .await
+            .unwrap_err()
+            .status_code(),
+        422
+    );
+    assert!(service.show("plain", &id, &opts, false).await.is_ok());
+
+    let post = service
+        .create("posts", json!({"title": "a", "views": 1}), &opts)
+        .await
+        .unwrap();
+    let err = service
+        .restore("posts", &post["id"], &opts)
+        .await
+        .expect_err("restoring a live row must fail");
+    assert_eq!(err.status_code(), 422);
+}
+
+fn nested_registry(
+    kind: sp_api_rust::schema::RelationKind,
+    morph: bool,
+) -> sp_api_rust::schema::TableRegistry {
+    use sp_api_rust::schema::{RelationDef, TableRegistry};
+    let mut rel = RelationDef::new("comments", kind, "comments", "post_id", "id");
+    if morph {
+        rel = rel.morph_type("commentable_type", "posts");
+    }
+    let mut registry = TableRegistry::default();
+    registry.register_table(posts_schema().relation(rel));
+    registry.register_table(
+        TableSchema::new("comments")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("post_id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("commentable_type", ColumnType::String))
+            .column(ColumnDef::new("body", ColumnType::String).nullable(false)),
+    );
+    registry
+}
+
+#[tokio::test]
+async fn nested_children_overwrite_fk_set_morph_type_and_reject_unsupported_kinds() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::RelationKind;
+
+    let store = InMemoryRecordStore::new();
+    let service = RecordService::new(
+        store.clone(),
+        nested_registry(RelationKind::MorphHasMany, true),
+    );
+    let post = service
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1, "comments": [{"body": "c", "post_id": 9999, "commentable_type": "evil"}]}),
+            &actor_opts(None),
+        )
+        .await
+        .unwrap();
+    let child = &post["comments"][0];
+    assert_eq!(child["post_id"], post["id"]);
+    assert_eq!(child["commentable_type"], "posts");
+
+    for kind in [
+        RelationKind::BelongsTo,
+        RelationKind::BelongsToMany,
+        RelationKind::HasManyThrough,
+        RelationKind::MorphToMany,
+    ] {
+        let store = InMemoryRecordStore::new();
+        let service = RecordService::new(store.clone(), nested_registry(kind, false));
+        let err = service
+            .create(
+                "posts",
+                json!({"title": "p", "views": 1, "comments": [{"body": "c"}]}),
+                &actor_opts(None),
+            )
+            .await
+            .expect_err("unsupported nested relation");
+        assert_eq!(err.status_code(), 422, "{kind:?}");
+        assert_eq!(store.count("posts").await, 0);
+        assert_eq!(store.count("comments").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn after_hooks_and_events_see_nested_children() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::RelationKind;
+    use sp_api_rust::triggers::{RecordEvent, RecordTrigger, TriggerFuture};
+    use std::sync::{Arc, Mutex};
+
+    struct Spy(Arc<Mutex<Vec<bool>>>);
+    impl RecordTrigger for Spy {
+        fn after_create<'a>(&'a self, _t: &'a str, record: &'a Value) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(record.get("comments").is_some());
+                Ok(())
+            })
+        }
+        fn after_update<'a>(&'a self, _t: &'a str, record: &'a Value) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(record.get("comments").is_some());
+                Ok(())
+            })
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let events: Arc<Mutex<Vec<RecordEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev = Arc::clone(&events);
+    let mut service = RecordService::new(
+        InMemoryRecordStore::new(),
+        nested_registry(RelationKind::HasMany, false),
+    )
+    .with_event_sink(Arc::new(move |e| ev.lock().unwrap().push(e)));
+    service.register_trigger("posts", Arc::new(Spy(Arc::clone(&seen))));
+
+    let post = service
+        .create(
+            "posts",
+            json!({"title": "p", "views": 1, "comments": [{"body": "c"}]}),
+            &actor_opts(None),
+        )
+        .await
+        .unwrap();
+    service
+        .patch(
+            "posts",
+            &post["id"],
+            json!({"title": "q", "comments": [{"body": "d"}]}),
+            &actor_opts(None),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![true, true]);
+    let recorded = events.lock().unwrap();
+    for e in recorded.iter() {
+        if let RecordEvent::RecordCreated { table, record, .. }
+        | RecordEvent::RecordUpdated { table, record, .. } = e
+            && table == "posts"
+        {
+            assert!(record.get("comments").is_some());
+        }
+    }
 }

@@ -45,6 +45,8 @@ pub struct RelationDef {
     pub target_table: String,
     pub foreign_key: String,
     pub owner_key: String,
+    /// For `MorphHasMany`: `(type column, type value)` set on created children.
+    pub morph_type: Option<(String, String)>,
 }
 
 impl RelationDef {
@@ -61,7 +63,14 @@ impl RelationDef {
             target_table: target_table.into(),
             foreign_key: foreign_key.into(),
             owner_key: owner_key.into(),
+            morph_type: None,
         }
+    }
+
+    /// Sets the polymorphic type column and value for morph relations.
+    pub fn morph_type(mut self, column: impl Into<String>, value: impl Into<String>) -> Self {
+        self.morph_type = Some((column.into(), value.into()));
+        self
     }
 }
 
