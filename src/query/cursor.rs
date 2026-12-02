@@ -3,7 +3,9 @@ use serde_json::Value;
 
 use crate::config::SpRecordConfig;
 use crate::error::{HttpErrorCode, SpApiError};
-use crate::query::select::SortSpec;
+use crate::query::catalog::DbDialect;
+use crate::query::compiler::{BindValue, CompiledWhere};
+use crate::query::select::{SortOrder, SortSpec};
 use crate::schema::TableSchema;
 
 const BASE64URL_ALPHABET: &[u8; 64] =
@@ -106,6 +108,201 @@ pub struct CursorQuery {
     pub cursor_column: String,
     pub per_page: u32,
     pub include_total: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CursorMeta {
+    pub cursor: Option<String>,
+    pub direction: CursorDirection,
+    pub cursor_column: String,
+    pub first_cursor: Option<String>,
+    pub last_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorSqlPlan {
+    pub where_clause: Option<CompiledWhere>,
+    pub order_by: String,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorPage {
+    pub rows: Vec<Value>,
+    pub meta: CursorMeta,
+    pub total_count_header: Option<u64>,
+}
+
+/// Composite keyset SQL compiler and page builder for cursor pagination.
+pub struct CursorPaginator;
+
+impl CursorPaginator {
+    /// Compile composite keyset `WHERE`, `ORDER BY`, and `LIMIT` (`per_page + 1`) for `query`.
+    #[allow(clippy::result_large_err)]
+    pub fn compile_keyset(
+        query: &CursorQuery,
+        sort: &SortSpec,
+        schema: &TableSchema,
+        dialect: DbDialect,
+    ) -> Result<CursorSqlPlan, SpApiError> {
+        let effective_asc = matches!(
+            (sort.order, query.direction),
+            (SortOrder::Asc, CursorDirection::Next) | (SortOrder::Desc, CursorDirection::Prev)
+        );
+        let op = if effective_asc { ">" } else { "<" };
+        let dir_sql = if effective_asc { "ASC" } else { "DESC" };
+
+        let cursor_col = &query.cursor_column;
+        let pk = &schema.primary_key;
+
+        let order_by = if cursor_col == pk {
+            format!("{pk} {dir_sql}")
+        } else {
+            format!("{cursor_col} {dir_sql}, {pk} {dir_sql}")
+        };
+
+        let where_clause = match &query.cursor {
+            Some(tok) => {
+                if tok.col != *cursor_col {
+                    return Err(invalid_request(format!(
+                        "Cursor token column `{}` does not match active cursor column `{cursor_col}`",
+                        tok.col
+                    )));
+                }
+                if cursor_col == pk {
+                    let pk_val = if tok.val.is_null() { &tok.id } else { &tok.val };
+                    let bind = json_to_bind(pk_val)?;
+                    let p1 = placeholder(dialect, 1);
+                    Some(CompiledWhere {
+                        sql: format!("{pk} {op} {p1}"),
+                        binds: vec![bind],
+                    })
+                } else {
+                    let col_bind = json_to_bind(&tok.val)?;
+                    let pk_bind = json_to_bind(&tok.id)?;
+                    let p1 = placeholder(dialect, 1);
+                    let p2 = placeholder(dialect, 2);
+                    let p3 = placeholder(dialect, 3);
+                    Some(CompiledWhere {
+                        sql: format!(
+                            "({cursor_col} {op} {p1} OR ({cursor_col} = {p2} AND {pk} {op} {p3}))"
+                        ),
+                        binds: vec![col_bind.clone(), col_bind, pk_bind],
+                    })
+                }
+            }
+            None => None,
+        };
+
+        Ok(CursorSqlPlan {
+            where_clause,
+            order_by,
+            limit: query.per_page.saturating_add(1),
+        })
+    }
+
+    /// Slice `fetched_rows` (fetched with `per_page + 1`), reverse if `Prev`, and build [`CursorPage`].
+    #[allow(clippy::result_large_err)]
+    pub fn paginate_rows(
+        mut fetched_rows: Vec<Value>,
+        query: &CursorQuery,
+        schema: &TableSchema,
+        total: Option<u64>,
+    ) -> Result<CursorPage, SpApiError> {
+        let limit = query.per_page as usize;
+        let has_more = fetched_rows.len() > limit;
+        fetched_rows.truncate(limit);
+
+        if query.direction == CursorDirection::Prev {
+            fetched_rows.reverse();
+        }
+
+        let first_cursor = fetched_rows
+            .first()
+            .map(|row| encode_row_cursor(row, &query.cursor_column, &schema.primary_key))
+            .transpose()?;
+        let last_cursor = fetched_rows
+            .last()
+            .map(|row| encode_row_cursor(row, &query.cursor_column, &schema.primary_key))
+            .transpose()?;
+
+        let cursor = if has_more {
+            match query.direction {
+                CursorDirection::Next => last_cursor.clone(),
+                CursorDirection::Prev => first_cursor.clone(),
+            }
+        } else {
+            None
+        };
+
+        let resolved_total = if query.include_total { total } else { None };
+
+        Ok(CursorPage {
+            rows: fetched_rows,
+            meta: CursorMeta {
+                cursor,
+                direction: query.direction,
+                cursor_column: query.cursor_column.clone(),
+                first_cursor,
+                last_cursor,
+                total: resolved_total,
+            },
+            total_count_header: resolved_total,
+        })
+    }
+}
+
+fn placeholder(dialect: DbDialect, index: usize) -> String {
+    match dialect {
+        DbDialect::Postgres => format!("${index}"),
+        DbDialect::Mysql | DbDialect::Sqlite => "?".to_owned(),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn json_to_bind(value: &Value) -> Result<BindValue, SpApiError> {
+    match value {
+        Value::Null => Ok(BindValue::Null),
+        Value::Bool(b) => Ok(BindValue::Bool(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(BindValue::Int(i))
+            } else if let Some(u) = n.as_u64() {
+                Ok(i64::try_from(u)
+                    .map(BindValue::Int)
+                    .unwrap_or_else(|_| BindValue::Float(u as f64)))
+            } else if let Some(f) = n.as_f64() {
+                Ok(BindValue::Float(f))
+            } else {
+                Err(invalid_request("Invalid cursor token: unsupported number"))
+            }
+        }
+        Value::String(s) => Ok(BindValue::String(s.clone())),
+        Value::Array(_) | Value::Object(_) => Err(invalid_request(
+            "Invalid cursor token: cursor value must be a scalar",
+        )),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn encode_row_cursor(row: &Value, cursor_column: &str, primary_key: &str) -> Result<String, SpApiError> {
+    let val = row.get(cursor_column).cloned().unwrap_or(Value::Null);
+    let id = row.get(primary_key).cloned().ok_or_else(|| {
+        SpApiError::new(
+            500,
+            HttpErrorCode::InternalServerError,
+            format!("Row is missing primary key `{primary_key}` for cursor encoding"),
+        )
+    })?;
+
+    CursorToken {
+        col: cursor_column.to_owned(),
+        val,
+        id,
+    }
+    .encode()
 }
 
 /// Parse and validate cursor pagination query parameters against `sort`, `schema`, and `opts`.

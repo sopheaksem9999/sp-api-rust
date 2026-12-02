@@ -4,6 +4,7 @@ use crate::query::aggregates::{
 };
 use crate::query::catalog::DbDialect;
 use crate::query::compiler::{BindValue, CompileContext, CompiledWhere, compile_where};
+use crate::query::cursor::{CursorOptions, CursorPaginator, CursorQuery, parse_cursor_params};
 use crate::query::parser::parse_query_filters;
 use crate::query::relations::TenantScopedIncludes;
 use crate::query::select::{SelectParser, SelectTree, SortSpec, parse_sort};
@@ -162,6 +163,55 @@ pub fn apply_request_filters(
         trashed,
         where_clause,
         aggregate,
+    })
+}
+
+/// Combined filter, sort, and keyset cursor pagination plan produced by [`paginate_query`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaginatedQueryPlan {
+    pub list_query: ParsedListQuery,
+    pub cursor_query: CursorQuery,
+    pub where_clause: Option<CompiledWhere>,
+    pub order_by: String,
+    pub limit: u32,
+}
+
+/// Combine [`apply_request_filters`], [`parse_cursor_params`], and [`CursorPaginator::compile_keyset`],
+/// merging filter `WHERE` and keyset `WHERE` with sequential `$1..$N` re-indexing for Postgres.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub fn paginate_query(
+    params: &[(&str, &str)],
+    schema: &TableSchema,
+    registry: Option<&TableRegistry>,
+    dialect: DbDialect,
+    max_depth: usize,
+    tenant_enabled: bool,
+    tenant_id: Option<&str>,
+    cursor_opts: &CursorOptions,
+) -> Result<PaginatedQueryPlan, SpApiError> {
+    let list_query = apply_request_filters(
+        params,
+        schema,
+        registry,
+        dialect,
+        max_depth,
+        tenant_enabled,
+        tenant_id,
+    )?;
+    let cursor_query = parse_cursor_params(params, &list_query.sort, schema, cursor_opts)?;
+    let sql_plan =
+        CursorPaginator::compile_keyset(&cursor_query, &list_query.sort, schema, dialect)?;
+    let where_clause = merge_where_clauses(
+        [list_query.where_clause.clone(), sql_plan.where_clause],
+        dialect,
+    );
+
+    Ok(PaginatedQueryPlan {
+        list_query,
+        cursor_query,
+        where_clause,
+        order_by: sql_plan.order_by,
+        limit: sql_plan.limit,
     })
 }
 
