@@ -335,11 +335,13 @@ pub struct AttachmentRuntime {
     pub resizer: Option<Arc<dyn ImageResizer>>,
     pub authorizer: Option<Arc<dyn AttachmentAuthorizer>>,
     clock: Clock,
-    /// Serialises "is this key free / is this token unused, then insert" so concurrent
-    /// completions of one upload cannot both win; also remembers consumed upload tokens.
-    pub(crate) completions: Arc<tokio::sync::Mutex<ConsumedTokens>>,
+    /// The upload tokens already used. Only ever locked for a map operation, never across
+    /// I/O: the key is inside the signed token, so one winner per token is one winner per key.
+    pub(crate) completions: Arc<std::sync::Mutex<ConsumedTokens>>,
     /// Bounds concurrent image transforms (each runs on the blocking pool).
     pub(crate) resize_slots: Arc<tokio::sync::Semaphore>,
+    /// How long a resize request may wait for a slot before it answers `503`.
+    pub(crate) resize_wait: std::time::Duration,
 }
 
 /// Runs the configured resizer the way the endpoints do: header probe and pixel cap first,
@@ -354,6 +356,9 @@ pub async fn resize_with_limits(
 
 /// Concurrent image transforms allowed at once.
 pub const RESIZE_CONCURRENCY: usize = 4;
+
+/// Default wait for a resize slot before `503`.
+pub const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Upload tokens already used to complete an upload, with their expiry (unix seconds).
 /// In-process: a multi-instance deployment still relies on the unique `(disk, path)` index.
@@ -392,6 +397,7 @@ impl AttachmentRuntime {
             clock: Arc::new(|| Timestamp::now().as_second()),
             completions: Arc::default(),
             resize_slots: Arc::new(tokio::sync::Semaphore::new(RESIZE_CONCURRENCY)),
+            resize_wait: RESIZE_WAIT,
         }
     }
 
@@ -408,6 +414,29 @@ impl AttachmentRuntime {
     pub fn with_authorizer(mut self, authorizer: Arc<dyn AttachmentAuthorizer>) -> Self {
         self.authorizer = Some(authorizer);
         self
+    }
+
+    /// Changes how long a resize waits for a free slot before answering `503`.
+    pub fn with_resize_wait(mut self, wait: std::time::Duration) -> Self {
+        self.resize_wait = wait;
+        self
+    }
+
+    /// Marks an upload token used; `false` when it already was.
+    pub(crate) fn consume_token(&self, token: &str, expires: i64) -> bool {
+        let now = self.now();
+        self.completions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consume(token, expires, now)
+    }
+
+    /// Frees a token whose completion created nothing.
+    pub(crate) fn release_token(&self, token: &str) {
+        self.completions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(token);
     }
 
     /// Replaces the clock (unix seconds). Tests only.

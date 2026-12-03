@@ -854,16 +854,27 @@ pub(super) async fn resize_checked(
         .resizer
         .clone()
         .ok_or_else(|| unavailable("Image resizing is not available on this server"))?;
-    let _slot = rt
-        .resize_slots
-        .acquire()
+    // The permit moves into the blocking task: it is released when the decode ends, not when
+    // the request is dropped (a client disconnect cannot free a slot a decode still uses).
+    // Waiting is bounded, so a burst cannot pile up requests holding their buffers.
+    let slot = tokio::time::timeout(rt.resize_wait, rt.resize_slots.clone().acquire_owned())
         .await
+        .map_err(|_| {
+            SpApiError::new(
+                503,
+                HttpErrorCode::GeneralError,
+                "Image processing is busy, try again shortly.",
+            )
+        })?
         .map_err(|_| server_error())?;
     let spec = *spec;
-    tokio::task::spawn_blocking(move || resizer.resize(&bytes, &spec))
-        .await
-        .map_err(|_| rejected("The image could not be processed"))?
-        .map_err(|_| rejected("The image could not be processed"))
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        resizer.resize(&bytes, &spec)
+    })
+    .await
+    .map_err(|_| rejected("The image could not be processed"))?
+    .map_err(|_| rejected("The image could not be processed"))
 }
 
 pub(super) async fn clone_temp(rt: &Rt, ctx: RpcContext) -> Res<Value> {
@@ -1242,34 +1253,41 @@ pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     let declared = content_type
         .as_deref()
         .or_else(|| file.and_then(|f| f.content_type.as_deref()));
-    // One completion per token and per key at a time: the check and the insert below happen
-    // under this lock, so concurrent completions cannot both win (and nothing a loser does
-    // may touch an object a winner owns).
-    let row = {
-        let mut guard = rt.completions.lock().await;
-        if !guard.consume(&token, expires, rt.now()) {
-            return Err(conflict("This upload has already been completed"));
+    // One completion per token: the token (and so the key inside it) is claimed in a short
+    // in-memory step, and every storage / database call runs outside any shared lock.
+    if !rt.consume_token(&token, expires) {
+        return Err(rejected("This upload has already been completed"));
+    }
+    let row = match complete_single(
+        rt,
+        &ctx,
+        &common,
+        &Single {
+            disk: &disk,
+            path: &path,
+            visibility: &visibility,
+            display_name: &display_name,
+            declared,
+            file,
+        },
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            rt.release_token(&token);
+            return Err(e);
         }
-        let done = complete_single(
-            rt,
-            &ctx,
-            &common,
-            &Single {
-                disk: &disk,
-                path: &path,
-                visibility: &visibility,
-                display_name: &display_name,
-                declared,
-                file,
-            },
-        )
-        .await;
-        if done.is_err() {
-            guard.release(&token);
-        }
-        done?
     };
-    finish_new_attachment(rt, &ctx, &common, row).await
+    match finish_new_attachment(rt, &ctx, &common, row).await {
+        Ok(json) => Ok(json),
+        Err(e) => {
+            // Linking failed and the new attachment (and its object) was discarded: the token
+            // created nothing, so a retry gets the real error.
+            rt.release_token(&token);
+            Err(e)
+        }
+    }
 }
 
 struct Single<'a> {
@@ -1281,7 +1299,7 @@ struct Single<'a> {
     file: Option<&'a UploadedFile>,
 }
 
-/// The body of `complete-upload`, run under the completion lock.
+/// The body of `complete-upload`, run after the token was claimed.
 ///
 /// An object a client put through a presigned URL stays writable through that URL until it
 /// expires, so it is never trusted in place: its bytes are read, checked and copied to a
@@ -1302,7 +1320,7 @@ async fn complete_single(
         file,
     } = single;
     if path_in_use(ctx, disk, path).await? {
-        return Err(conflict("File already exists at key"));
+        return Err(rejected("File already exists at key"));
     }
     let (final_path, mime, size) = if let Some(file) = file {
         // Local / non-presigned disks: the client posts the bytes here.
@@ -1313,7 +1331,7 @@ async fn complete_single(
             .map_err(|e| storage_error(&e))?
             .is_some()
         {
-            return Err(conflict("File already exists at key"));
+            return Err(rejected("File already exists at key"));
         }
         let mime = classify_upload(
             display_name,
@@ -1384,7 +1402,7 @@ async fn complete_single(
     {
         Ok(row) => Ok(row),
         Err(e) => {
-            // Under the lock nothing else owns this key (checked above, fresh for a copy).
+            // The token was claimed by this request alone and the key is fresh or was free.
             let _ = rt.storage.delete(disk, &final_path).await;
             Err(e)
         }
@@ -1643,33 +1661,39 @@ pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<V
     let display_name = sanitize_filename(
         &filename.unwrap_or_else(|| path.rsplit('/').next().unwrap_or("file").to_owned()),
     );
-    // Same rule as `complete-upload`: one completion per token and key at a time.
-    let row = {
-        let mut guard = rt.completions.lock().await;
-        if !guard.consume(&reference.token, reference.expires, rt.now()) {
-            return Err(conflict("This upload has already been completed"));
+    // Same rule as `complete-upload`: the token is claimed in memory, the I/O is lock free.
+    if !rt.consume_token(&reference.token, reference.expires) {
+        return Err(rejected("This upload has already been completed"));
+    }
+    let row = match complete_multipart_locked(
+        rt,
+        &ctx,
+        &common,
+        &disk,
+        &path,
+        &reference.upload_id,
+        &visibility,
+        &display_name,
+        &parts,
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            rt.release_token(&reference.token);
+            return Err(e);
         }
-        let done = complete_multipart_locked(
-            rt,
-            &ctx,
-            &common,
-            &disk,
-            &path,
-            &reference.upload_id,
-            &visibility,
-            &display_name,
-            &parts,
-        )
-        .await;
-        if done.is_err() {
-            guard.release(&reference.token);
-        }
-        done?
     };
-    finish_new_attachment(rt, &ctx, &common, row).await
+    match finish_new_attachment(rt, &ctx, &common, row).await {
+        Ok(json) => Ok(json),
+        Err(e) => {
+            rt.release_token(&reference.token);
+            Err(e)
+        }
+    }
 }
 
-/// Completes the multipart upload and records it, under the completion lock. Once the store
+/// Completes the multipart upload and records it, after the token was claimed. Once the store
 /// has completed the upload its id is closed, so no part URL can change the object later.
 async fn complete_multipart_locked(
     rt: &Rt,
@@ -1683,7 +1707,7 @@ async fn complete_multipart_locked(
     parts: &[PartEtag],
 ) -> Res<Value> {
     if path_in_use(ctx, disk, path).await? {
-        return Err(conflict("File already exists at key"));
+        return Err(rejected("File already exists at key"));
     }
     let done = driver_for(rt, disk)?
         .complete_multipart(disk, path, upload_id, parts)
@@ -1711,7 +1735,7 @@ async fn complete_multipart_locked(
     {
         Ok(row) => Ok(row),
         Err(e) => {
-            // Checked free above and the lock is still held: no other row owns this object.
+            // The key was checked free above and only this token's holder can complete it.
             let _ = rt.storage.delete(disk, path).await;
             Err(e)
         }

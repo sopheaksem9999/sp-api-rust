@@ -119,7 +119,75 @@ impl sp_api_rust::triggers::RecordTrigger for FailLinkDelete {
     }
 }
 
+/// Makes the next storage `put` wait until released (to hold a completion in storage I/O).
+#[derive(Default)]
+struct Gate {
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+struct GateStorage {
+    inner: InMemoryStorage,
+    gate: Arc<Gate>,
+}
+
+impl sp_api_rust::modules::attachments::AttachmentStorage for GateStorage {
+    fn put<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        data: laravel::axum::body::Bytes,
+        content_type: Option<&'a str>,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, ()> {
+        Box::pin(async move {
+            if self.gate.armed.swap(false, Ordering::SeqCst) {
+                self.gate.entered.notify_one();
+                self.gate.release.notified().await;
+            }
+            self.inner.put(disk, key, data, content_type).await
+        })
+    }
+    fn get<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        max_bytes: u64,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, laravel::axum::body::Bytes>
+    {
+        self.inner.get(disk, key, max_bytes)
+    }
+    fn read_prefix<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        n: usize,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, laravel::axum::body::Bytes>
+    {
+        self.inner.read_prefix(disk, key, n)
+    }
+    fn head<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<
+        'a,
+        Option<sp_api_rust::modules::attachments::ObjectMeta>,
+    > {
+        self.inner.head(disk, key)
+    }
+    fn delete<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, ()> {
+        self.inner.delete(disk, key)
+    }
+}
+
 struct Env {
+    gate: Arc<Gate>,
     fail_links: FailLinkDelete,
     app: Application,
     storage: InMemoryStorage,
@@ -167,6 +235,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     let resizer = Arc::new(FakeResizer::default());
     let offset = Arc::new(AtomicI64::new(0));
     let fail_links = FailLinkDelete::default();
+    let gate = Arc::new(Gate::default());
 
     let mut builder = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -176,15 +245,17 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     }
     let app = builder
         .with_providers({
-            let (storage, driver, resizer, offset, fail_links) = (
+            let (storage, driver, resizer, offset, fail_links, gate) = (
                 storage.clone(),
                 driver.clone(),
                 resizer.clone(),
                 offset.clone(),
                 fail_links.clone(),
+                gate.clone(),
             );
             move |providers| {
                 let fail_links = fail_links.clone();
+                let gate = gate.clone();
                 let (storage, driver, resizer, offset) = (
                     storage.clone(),
                     driver.clone(),
@@ -194,7 +265,10 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
                 let perms = store.clone();
                 providers.add(SpApiRustServiceProvider::new(move |reg| {
                     reg.register_table(notes());
-                    reg.attachment_storage(storage.clone());
+                    reg.attachment_storage(GateStorage {
+                        inner: storage.clone(),
+                        gate: gate.clone(),
+                    });
                     reg.attachment_direct_driver(driver.clone());
                     reg.attachment_resizer(SharedResizer(resizer.clone()));
                     reg.attachment_authorizer(Deny);
@@ -230,6 +304,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
         })
         .create();
     Env {
+        gate,
         fail_links,
         app,
         storage,
@@ -994,7 +1069,7 @@ async fn direct_upload_round_trip() {
             complete_body(&start, json!({})),
         )
         .await;
-    assert_eq!(again.status().as_u16(), 409);
+    assert_eq!(again.status().as_u16(), 422);
 }
 
 #[laravel::test]
@@ -2430,7 +2505,7 @@ async fn concurrent_completions_of_one_token_create_exactly_one_attachment() {
         "{statuses:?}"
     );
     assert!(
-        statuses.iter().filter(|s| **s != 200).all(|s| *s == 409),
+        statuses.iter().filter(|s| **s != 200).all(|s| *s == 422),
         "{statuses:?}"
     );
     let winner = [&a, &b, &c, &d, &f]
@@ -3250,4 +3325,210 @@ async fn configured_and_built_in_block_lists_agree() {
     a.sort_unstable();
     b.sort_unstable();
     assert_eq!(a, b);
+}
+
+// ---------------------------------------------------------------------------
+// Second fix round
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn a_completed_token_is_422_not_a_version_conflict() {
+    let e = env_with(DIRECT);
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    let key = start["key"].as_str().unwrap().to_owned();
+    e.storage
+        .seed("s3", &key, &b"hello"[..], Some("text/plain"));
+    let url = format!("{BASE}/complete-upload");
+    let first = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(first.status().as_u16(), 200);
+    let again = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(again.status().as_u16(), 422);
+    assert_eq!(code(&again), 10004);
+    assert!(again.text().contains("already been completed"));
+}
+
+#[laravel::test]
+async fn a_completion_that_fails_while_linking_releases_the_token() {
+    let e = env_with(DIRECT);
+    let n = e.note("t1", "u1").await;
+    let rid = n.to_string();
+    // An old attachment in the collection whose link cannot be removed.
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "u1",
+            "t1",
+            json!({"attachment_id": id, "collection_name": "docs"}),
+        )
+        .await;
+    e.fail_links
+        .0
+        .lock()
+        .unwrap()
+        .push(data(&res)["id"].clone());
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    let key = start["key"].as_str().unwrap().to_owned();
+    e.storage
+        .seed("s3", &key, &b"hello"[..], Some("text/plain"));
+    let url = format!("{BASE}/complete-upload");
+    let body = complete_body(
+        &start,
+        json!({"record_type": "notes", "record_id": rid, "collection_name": "docs", "replace_old": true}),
+    );
+    let res = e.json_call("POST", &url, "u1", "t1", body.clone()).await;
+    assert_eq!(res.status().as_u16(), 500, "{}", res.text());
+    // The attachment was discarded with its object; the retry reports that, not "already completed".
+    let res = e.json_call("POST", &url, "u1", "t1", body).await;
+    assert_eq!(res.status().as_u16(), 404, "{}", res.text());
+}
+
+#[laravel::test]
+async fn a_completion_stuck_in_storage_io_does_not_block_other_completions() {
+    let e = env_with(DIRECT);
+    let slow = start_direct(&e, "u1", "t1", json!({})).await;
+    let fast = start_direct(&e, "adm", "t2", json!({})).await;
+    e.storage.seed(
+        "s3",
+        slow["key"].as_str().unwrap(),
+        &b"slow"[..],
+        Some("text/plain"),
+    );
+    e.storage.seed(
+        "s3",
+        fast["key"].as_str().unwrap(),
+        &b"fast"[..],
+        Some("text/plain"),
+    );
+    let url = format!("{BASE}/complete-upload");
+    // The next storage `put` (the slow completion's copy) hangs until released.
+    e.gate.armed.store(true, Ordering::SeqCst);
+    let slow_call = e.json_call("POST", &url, "u1", "t1", complete_body(&slow, json!({})));
+    let rest = async {
+        e.gate.entered.notified().await;
+        // Another tenant completes while the first is stuck inside storage.
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            e.json_call("POST", &url, "adm", "t2", complete_body(&fast, json!({}))),
+        )
+        .await
+        .expect("a stuck completion must not block the others");
+        assert_eq!(r.status().as_u16(), 200, "{}", r.text());
+        e.gate.release.notify_one();
+    };
+    let (slow_res, ()) = tokio::join!(slow_call, rest);
+    assert_eq!(slow_res.status().as_u16(), 200, "{}", slow_res.text());
+}
+
+struct BlockingResizer {
+    live: AtomicI64,
+    peak: AtomicI64,
+    sleep_ms: u64,
+}
+
+struct SharedBlocking(Arc<BlockingResizer>);
+
+impl ImageResizer for SharedBlocking {
+    fn resize(&self, _data: &[u8], _spec: &ResizeSpec) -> Result<ResizedImage, ResizeError> {
+        let now = self.0.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(self.0.sleep_ms));
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+        Ok(ResizedImage {
+            bytes: png(32, 32),
+            mime: "image/png".to_owned(),
+        })
+    }
+}
+
+fn resize_runtime(resizer: Arc<BlockingResizer>) -> AttachmentRuntime {
+    use sp_api_rust::modules::attachments::AttachmentSettings;
+    AttachmentRuntime::new(
+        AttachmentSettings::default(),
+        Arc::new(InMemoryStorage::new()),
+    )
+    .with_resizer(Arc::new(SharedBlocking(resizer)))
+}
+
+fn spec100() -> ResizeSpec {
+    ResizeSpec {
+        width: Some(100),
+        height: None,
+        fit: Fit::Contain,
+        format: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_requests_do_not_free_resize_slots_while_decodes_run() {
+    use sp_api_rust::modules::attachments::{RESIZE_CONCURRENCY, resize_with_limits};
+    let r = Arc::new(BlockingResizer {
+        live: AtomicI64::new(0),
+        peak: AtomicI64::new(0),
+        sleep_ms: 150,
+    });
+    let rt = resize_runtime(r.clone());
+    let bytes = laravel::axum::body::Bytes::from(png(400, 300));
+    // Start more requests than slots, then drop them all mid-decode (client disconnects).
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let (rt, bytes) = (rt.clone(), bytes.clone());
+        handles.push(tokio::spawn(async move {
+            resize_with_limits(&rt, bytes, &spec100()).await
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    for h in &handles {
+        h.abort();
+    }
+    // New requests arrive while the abandoned decodes still run.
+    let jobs = (0..8).map(|_| {
+        let (rt, bytes) = (rt.clone(), bytes.clone());
+        tokio::spawn(async move { resize_with_limits(&rt, bytes, &spec100()).await })
+    });
+    for j in jobs.collect::<Vec<_>>() {
+        let _ = j.await;
+    }
+    let peak = r.peak.load(Ordering::SeqCst);
+    assert!(peak <= RESIZE_CONCURRENCY as i64, "peak {peak}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resize_waiters_are_bounded_and_answer_503() {
+    use sp_api_rust::modules::attachments::resize_with_limits;
+    let r = Arc::new(BlockingResizer {
+        live: AtomicI64::new(0),
+        peak: AtomicI64::new(0),
+        sleep_ms: 400,
+    });
+    let rt = resize_runtime(r).with_resize_wait(std::time::Duration::from_millis(50));
+    let bytes = laravel::axum::body::Bytes::from(png(400, 300));
+    let jobs: Vec<_> = (0..6)
+        .map(|_| {
+            let (rt, bytes) = (rt.clone(), bytes.clone());
+            tokio::spawn(async move { resize_with_limits(&rt, bytes, &spec100()).await })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for j in jobs {
+        statuses.push(match j.await.unwrap() {
+            Ok(_) => 200,
+            Err(e) => e.status(),
+        });
+    }
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        4,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 503).count(),
+        2,
+        "{statuses:?}"
+    );
 }
