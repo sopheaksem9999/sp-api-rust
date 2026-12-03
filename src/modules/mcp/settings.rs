@@ -98,6 +98,8 @@ pub struct McpSettings {
     /// The record API's RPC prefix: a table named like a reserved route group is not an
     /// MCP table (REST answers 404 for it).
     pub rpc_prefix: String,
+    /// Browser origins allowed to call the HTTP endpoints; empty = same host or loopback.
+    pub allowed_origins: Vec<String>,
     schema_token: Option<String>,
 }
 
@@ -132,6 +134,7 @@ impl Default for McpSettings {
             request_deadline: Duration::from_secs(60),
             schema_failure_limit: 10,
             rpc_prefix: "rpc".to_owned(),
+            allowed_origins: Vec::new(),
             schema_token: None,
         }
     }
@@ -155,6 +158,12 @@ impl McpSettings {
             request_deadline: Duration::from_secs(config.request_deadline_seconds.max(1)),
             schema_failure_limit: config.schema_failure_limit,
             rpc_prefix: "rpc".to_owned(),
+            allowed_origins: config
+                .allowed_origins
+                .iter()
+                .map(|o| o.trim().trim_end_matches('/').to_ascii_lowercase())
+                .filter(|o| !o.is_empty())
+                .collect(),
             schema_token: config.schema_token.clone(),
         }
     }
@@ -188,6 +197,35 @@ impl McpSettings {
         bool::from(a.ct_eq(&b))
     }
 
+    /// DNS-rebinding / cross-site guard for the HTTP transport. `origin` is the `Origin`
+    /// header (`None`: not a browser request, allowed), `host` the `Host` header. Fails
+    /// closed: an origin that does not parse (`null`, a path, no http(s) scheme) is refused.
+    ///
+    /// With [`Self::allowed_origins`] set, only those exact origins pass. Without it the
+    /// origin must be loopback or have the same host as the request (which stops a page on
+    /// another site; behind rebinding the `Host` is attacker chosen too, so a public
+    /// deployment should list its origins).
+    pub fn origin_allowed(&self, origin: Option<&str>, host: Option<&str>) -> bool {
+        let Some(origin) = origin else {
+            return true;
+        };
+        let origin = origin.trim().to_ascii_lowercase();
+        let Some((_scheme, origin_host)) = split_origin(&origin) else {
+            return false;
+        };
+        if !self.allowed_origins.is_empty() {
+            return self
+                .allowed_origins
+                .iter()
+                .any(|allowed| *allowed == origin.trim_end_matches('/'));
+        }
+        if is_loopback_host(&origin_host) {
+            return true;
+        }
+        host.map(|h| strip_port(&h.trim().to_ascii_lowercase()))
+            .is_some_and(|h| !h.is_empty() && h == origin_host)
+    }
+
     /// Whether the key's scopes allow reading (the read or the write scope).
     pub fn can_read(&self, principal: &McpPrincipal) -> bool {
         principal.scopes.iter().any(|s| s == &self.scope_read) || self.can_write(principal)
@@ -200,9 +238,11 @@ impl McpSettings {
 
 /// A fixed-window limiter per key (PHP `ThrottleMcpPrincipal`, in process). Memory is
 /// bounded: at most [`Self::MAX_TRACKED_KEYS`] keys are held. When the map is full the
-/// expired keys are swept (at most once per window, so a flood cannot make every call a
-/// full scan); if it is still full, a key that is not tracked yet is refused until the
-/// window turns, rather than evicting someone's counter or growing without bound.
+/// expired keys are evicted first; a new key is refused only while every tracked key is still
+/// inside its window, and then only until the oldest window ends (never longer, never
+/// evicting someone's live counter or growing without bound). The state remembers the start
+/// of the oldest window, so a full map is scanned only when at least one key has expired
+/// (or the oldest is not known yet), not on every refused call.
 #[derive(Debug, Default)]
 pub struct McpRateLimiter {
     state: Mutex<LimiterState>,
@@ -211,7 +251,8 @@ pub struct McpRateLimiter {
 #[derive(Debug, Default)]
 struct LimiterState {
     windows: HashMap<String, (Instant, u32)>,
-    last_sweep: Option<Instant>,
+    /// A lower bound of the oldest window start; `None` until a sweep has measured it.
+    oldest: Option<Instant>,
     sweeps: usize,
 }
 
@@ -244,36 +285,46 @@ impl McpRateLimiter {
     /// Counts `n` messages for `key`; `Err(seconds)` when the minute's budget is spent.
     /// `per_minute == 0` is off.
     pub fn hit(&self, key: &str, n: u32, per_minute: u32) -> Result<(), u64> {
+        self.hit_at(key, n, per_minute, Instant::now())
+    }
+
+    /// [`Self::hit`] at an explicit instant (a test hook; time must not go backwards).
+    pub fn hit_at(&self, key: &str, n: u32, per_minute: u32, now: Instant) -> Result<(), u64> {
         if per_minute == 0 {
             return Ok(());
         }
-        let now = Instant::now();
         let mut state = self.lock();
         if !state.windows.contains_key(key) && state.windows.len() >= Self::MAX_TRACKED_KEYS {
-            let due = state
-                .last_sweep
-                .is_none_or(|at| now.duration_since(at) >= WINDOW);
-            if due {
+            let may_have_expired = state
+                .oldest
+                .is_none_or(|at| now.saturating_duration_since(at) >= WINDOW);
+            if may_have_expired {
                 state
                     .windows
-                    .retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
-                state.last_sweep = Some(now);
+                    .retain(|_, (start, _)| now.saturating_duration_since(*start) < WINDOW);
+                state.oldest = state.windows.values().map(|(start, _)| *start).min();
                 state.sweeps += 1;
             }
             if state.windows.len() >= Self::MAX_TRACKED_KEYS {
                 let left = state
-                    .last_sweep
-                    .map(|at| WINDOW.saturating_sub(now.duration_since(at)).as_secs())
+                    .oldest
+                    .map(|at| {
+                        WINDOW
+                            .saturating_sub(now.saturating_duration_since(at))
+                            .as_secs()
+                    })
                     .unwrap_or(1);
                 return Err(left.max(1));
             }
         }
         let slot = state.windows.entry(key.to_owned()).or_insert((now, 0));
-        if now.duration_since(slot.0) >= WINDOW {
+        if now.saturating_duration_since(slot.0) >= WINDOW {
             *slot = (now, 0);
         }
         if slot.1.saturating_add(n) > per_minute {
-            let left = WINDOW.saturating_sub(now.duration_since(slot.0)).as_secs();
+            let left = WINDOW
+                .saturating_sub(now.saturating_duration_since(slot.0))
+                .as_secs();
             return Err(left.max(1));
         }
         slot.1 += n;
@@ -334,4 +385,36 @@ impl FailureThrottle {
             _ => *state = (Some(now), 1),
         }
     }
+}
+
+/// `(scheme, host)` of an `http(s)://host[:port]` origin; `None` for anything else.
+fn split_origin(origin: &str) -> Option<(&str, String)> {
+    let (scheme, rest) = origin.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
+        return None;
+    }
+    let host = strip_port(rest);
+    (!host.is_empty()).then_some((scheme, host))
+}
+
+/// `host` without a `:port`; an IPv6 literal keeps its brackets removed.
+fn strip_port(authority: &str) -> String {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or_default().to_owned();
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host.to_owned(),
+        _ => authority.to_owned(),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }

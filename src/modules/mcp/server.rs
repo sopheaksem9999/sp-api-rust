@@ -243,7 +243,7 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
         caller: &McpCaller,
     ) -> Result<Value, ToolError> {
         match method {
-            "initialize" => Ok(self.initialize()),
+            "initialize" => Ok(self.initialize(params)),
             "notifications/initialized" => Ok(Value::Null),
             "ping" => Ok(json!({})),
             "tools/list" => {
@@ -269,14 +269,8 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
             }
             "prompts/list" => Ok(json!({"prompts": []})),
             "prompts/get" => {
-                let name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                Err(ToolError::new(
-                    -32602,
-                    format!("Prompt not found: {}", super::tool::clip(name, 80)),
-                ))
+                // Client input is never echoed back in an error.
+                Err(ToolError::new(-32602, "Prompt not found"))
             }
             _ => Err(ToolError::new(-32601, "Method not found")),
         }
@@ -291,9 +285,9 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
         )
     }
 
-    fn initialize(&self) -> Value {
+    fn initialize(&self, params: &Value) -> Value {
         json!({
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": negotiate_protocol(params.get("protocolVersion")),
             "capabilities": {
                 "resources": {"subscribe": false, "listChanged": false},
                 "tools": {"listChanged": false},
@@ -332,6 +326,20 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
         }
         Ok(wire)
     }
+}
+
+/// Protocol versions this server speaks, newest last. PHP speaks `2024-11-05` only, and so
+/// does the wire contract the clients are tested against.
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 1] = ["2024-11-05"];
+
+/// MCP version negotiation: the client's version when supported, else the newest supported
+/// one (the client then decides whether it can speak it).
+pub fn negotiate_protocol(requested: Option<&Value>) -> &'static str {
+    requested
+        .and_then(Value::as_str)
+        .and_then(|v| SUPPORTED_PROTOCOL_VERSIONS.iter().find(|s| **s == v))
+        .copied()
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[SUPPORTED_PROTOCOL_VERSIONS.len() - 1])
 }
 
 /// The id of a message that would be answered (a notification has none), for the

@@ -47,7 +47,8 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
     }
 
     /// list, read, create, update and delete tools for `tables`. An action a table does not
-    /// allow (its `can_*` flags) is left out.
+    /// allow (its `can_*` flags) is left out, and a table that sets `mcp(false)` gets no tool
+    /// at all (the `mcp` allowlist and `mcp_actions` are the developer's call here).
     pub fn for_tables<T: AsRef<str>>(
         &self,
         tables: impl IntoIterator<Item = T>,
@@ -60,6 +61,17 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
         let all = catalog.data(Some(false), false);
         let mut definitions = Vec::new();
         for table in &tables {
+            // `mcp(false)` is a hard switch (secrets, grants, audit): never a data tool, even
+            // for a table the developer names. The set simply has no tool for it.
+            let hidden = self
+                .shared
+                .service
+                .registry()
+                .get(table)
+                .is_ok_and(|schema| schema.mcp == Some(false));
+            if hidden {
+                continue;
+            }
             for definition in all.iter().filter(|d| d.table.as_deref() == Some(table)) {
                 assert_name(definition)?;
                 definitions.push(definition.clone());

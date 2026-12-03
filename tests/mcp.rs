@@ -73,6 +73,7 @@ fn invoices() -> TableSchema {
         .column(ColumnDef::new("secret", ColumnType::String).nullable(true))
         .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
         .column(ColumnDef::new("created_by_id", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("report_id", ColumnType::Integer).nullable(true))
 }
 
 fn registry_tables(reg: &mut sp_api_rust::SpApiRegistry) {
@@ -2067,6 +2068,35 @@ fn the_limiter_never_tracks_more_than_its_cap_and_sweeps_once_per_window() {
     assert_eq!(limiter.sweeps(), 1);
 }
 
+#[test]
+fn a_full_limiter_evicts_expired_keys_instead_of_refusing_new_ones() {
+    let limiter = McpRateLimiter::new();
+    let t0 = std::time::Instant::now();
+    for n in 0..McpRateLimiter::MAX_TRACKED_KEYS {
+        assert!(limiter.hit_at(&format!("k{n}"), 1, 5, t0).is_ok());
+    }
+    // Full of live keys: refused, and told to wait for the oldest window only.
+    let wait = limiter
+        .hit_at("new", 1, 5, t0 + std::time::Duration::from_secs(10))
+        .unwrap_err();
+    assert!((49..=50).contains(&wait), "{wait}");
+    // Still inside the window, a later call does not rescan the map.
+    let sweeps = limiter.sweeps();
+    assert!(
+        limiter
+            .hit_at("new", 1, 5, t0 + std::time::Duration::from_secs(20))
+            .is_err()
+    );
+    assert_eq!(limiter.sweeps(), sweeps);
+    // The window has ended (not a window after the last sweep): the expired keys go, the new
+    // key is admitted at once and the map stays bounded.
+    let later = t0 + std::time::Duration::from_secs(61);
+    assert!(limiter.hit_at("new", 1, 5, later).is_ok());
+    assert!(limiter.tracked() <= McpRateLimiter::MAX_TRACKED_KEYS);
+    assert_eq!(limiter.tracked(), 1);
+    assert!(limiter.hit_at("other", 1, 5, later).is_ok());
+}
+
 #[laravel::test]
 async fn schema_token_failures_are_throttled_without_a_principal() {
     let app = build(|cfg| {
@@ -2177,6 +2207,282 @@ async fn a_batch_stops_starting_work_after_its_deadline() {
         );
     }
     assert_eq!(items[2]["id"], 3, "every id still gets its answer");
+}
+
+#[laravel::test]
+async fn a_panic_in_one_message_of_a_batch_is_answered_and_the_rest_still_run() {
+    let app = build(writable);
+    let (service, runtime) = direct(&app, Some(Boom("panic"))).await;
+    let server = McpServer::new(&service, &runtime, false);
+    let batch = json!([
+        call(1, "create_invoices", json!({"payload": {"number": "P"}})),
+        msg(2, "ping", json!({})),
+        msg(3, "tools/list", json!({})),
+    ]);
+    let out = server
+        .handle_body(batch.to_string().as_bytes(), &clerk())
+        .await;
+    assert_eq!(out.status, 200);
+    let items = out.body.unwrap();
+    let items = items.as_array().unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert_eq!(items[0]["error"]["code"], -32603);
+    assert_eq!(items[0]["error"]["message"], "Internal error");
+    assert_eq!(items[1]["result"], json!({}));
+    assert!(items[2]["result"]["tools"].is_array());
+    assert!(!json!(items).to_string().contains("exploded"));
+}
+
+#[laravel::test]
+async fn a_truncated_nested_write_keeps_only_the_child_ids() {
+    let app = build(|cfg| {
+        writable(cfg);
+        cfg.section_mut::<SpMcpConfig>().max_result_bytes = 1_500;
+    });
+    let big = "q".repeat(1_000);
+    let res = rpc_as(
+        &app,
+        "c-1",
+        call(
+            1,
+            "create_reports",
+            json!({"payload": {
+                "title": "R",
+                "items": [
+                    {"number": "N-1", "title": big},
+                    {"number": "N-2", "title": big},
+                ],
+            }}),
+        ),
+    )
+    .await;
+    let text = res.text();
+    let response = data_of(&res);
+    assert_eq!(response["meta"]["truncated"], true, "{text}");
+    let items = response["data"]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(items.len(), 2, "{text}");
+    for child in items {
+        let keys: Vec<&String> = child.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["id"],
+            "a child keeps its id and nothing else: {child}"
+        );
+    }
+    assert!(!text.contains("qqqqqqqqqq"), "no child field is echoed");
+}
+
+async fn with_origin(
+    app: &Application,
+    origin: Option<&str>,
+    host: Option<&str>,
+) -> laravel::testing::TestResponse {
+    let mut req = app.post(RPC).header(PRINCIPAL_HEADER, "c-1");
+    if let Some(origin) = origin {
+        req = req.header("Origin", origin);
+    }
+    if let Some(host) = host {
+        req = req.header("Host", host);
+    }
+    req.json(msg(1, "ping", json!({}))).await
+}
+
+#[laravel::test]
+async fn a_browser_origin_must_be_same_host_or_loopback_by_default() {
+    let app = build(enabled);
+    // Not a browser: no Origin header, nothing to check.
+    with_origin(&app, None, None).await.assert_status(200);
+    // Cross-site page: refused, before authentication, without echoing the origin.
+    let evil = with_origin(&app, Some("https://evil.example"), Some("api.example.com")).await;
+    evil.assert_status(403);
+    assert_eq!(evil.json()["error"]["code"], -32000);
+    assert!(!evil.text().contains("evil.example"));
+    // Same host, or loopback.
+    with_origin(
+        &app,
+        Some("https://api.example.com"),
+        Some("api.example.com"),
+    )
+    .await
+    .assert_status(200);
+    with_origin(
+        &app,
+        Some("https://API.example.com:8443"),
+        Some("api.example.com:443"),
+    )
+    .await
+    .assert_status(200);
+    with_origin(&app, Some("http://localhost:5173"), Some("api.example.com"))
+        .await
+        .assert_status(200);
+    with_origin(&app, Some("http://[::1]:3000"), Some("api.example.com"))
+        .await
+        .assert_status(200);
+    // Fail closed on anything that is not an http(s) origin.
+    for bad in [
+        "null",
+        "",
+        "file://x",
+        "https://a.example/path",
+        "https://u@a.example",
+        "garbage",
+    ] {
+        with_origin(&app, Some(bad), Some("a.example"))
+            .await
+            .assert_status(403);
+    }
+    // The schema endpoint is guarded too, ahead of its token check.
+    let schema = app
+        .post("/api/v1/mcp/schema")
+        .header("Origin", "https://evil.example")
+        .header("Host", "api.example.com")
+        .header("Authorization", format!("Bearer {SCHEMA_TOKEN}"))
+        .json(msg(1, "ping", json!({})))
+        .await;
+    schema.assert_status(403);
+}
+
+#[laravel::test]
+async fn a_configured_origin_list_is_exclusive() {
+    let app = build(|cfg| {
+        enabled(cfg);
+        cfg.section_mut::<SpMcpConfig>().allowed_origins =
+            vec!["https://app.example.com/".to_owned()];
+    });
+    with_origin(
+        &app,
+        Some("https://app.example.com"),
+        Some("api.example.com"),
+    )
+    .await
+    .assert_status(200);
+    // Same host and loopback no longer pass once the operator lists origins.
+    with_origin(
+        &app,
+        Some("https://api.example.com"),
+        Some("api.example.com"),
+    )
+    .await
+    .assert_status(403);
+    with_origin(&app, Some("http://localhost:3000"), Some("api.example.com"))
+        .await
+        .assert_status(403);
+    with_origin(
+        &app,
+        Some("http://app.example.com"),
+        Some("api.example.com"),
+    )
+    .await
+    .assert_status(403);
+}
+
+#[laravel::test]
+async fn the_protocol_version_is_negotiated_and_notifications_get_no_content() {
+    let app = build(enabled);
+    for requested in [
+        json!("2024-11-05"),
+        json!("2099-01-01"),
+        json!(7),
+        Value::Null,
+    ] {
+        let res = rpc_as(
+            &app,
+            "c-1",
+            msg(1, "initialize", json!({"protocolVersion": requested})),
+        )
+        .await;
+        assert_eq!(res.json()["result"]["protocolVersion"], "2024-11-05");
+    }
+    let none = rpc_as(&app, "c-1", msg(2, "initialize", json!({}))).await;
+    assert_eq!(none.json()["result"]["protocolVersion"], "2024-11-05");
+    // PHP answers a notification with 204 (not the spec's 202): the contract wins.
+    let note = rpc_as(
+        &app,
+        "c-1",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    note.assert_status(204);
+}
+
+#[laravel::test]
+async fn errors_never_echo_client_input() {
+    let app = build(writable);
+    let marker = "ZZ-CLIENT-INPUT-ZZ";
+    let responses = [
+        rpc_as(&app, "c-1", call(1, marker, json!({}))).await,
+        rpc_as(&app, "c-1", call(2, "list_invoices", json!({marker: 1}))).await,
+        rpc_as(
+            &app,
+            "c-1",
+            call(
+                3,
+                "list_invoices",
+                json!({"queryParams": {marker: {"a": 1}}}),
+            ),
+        )
+        .await,
+        rpc_as(
+            &app,
+            "c-1",
+            msg(
+                4,
+                "resources/read",
+                json!({"uri": format!("schema://{marker}")}),
+            ),
+        )
+        .await,
+        rpc_as(
+            &app,
+            "c-1",
+            msg(
+                5,
+                "resources/read",
+                json!({"uri": format!("bad://{marker}")}),
+            ),
+        )
+        .await,
+        rpc_as(&app, "c-1", msg(6, "prompts/get", json!({"name": marker}))).await,
+        schema_call(
+            &app,
+            Some(&format!("Bearer {SCHEMA_TOKEN}")),
+            call(7, "sp_api_get_endpoint", json!({"endpoint": marker})),
+        )
+        .await,
+        schema_call(
+            &app,
+            Some(&format!("Bearer {SCHEMA_TOKEN}")),
+            call(
+                8,
+                "sp_api_get_endpoint",
+                json!({"endpoint": "invoices", "actions": [marker]}),
+            ),
+        )
+        .await,
+    ];
+    for (n, res) in responses.iter().enumerate() {
+        assert!(!res.text().contains(marker), "#{n}: {}", res.text());
+    }
+}
+
+#[test]
+fn the_stdio_principal_must_be_a_plain_id() {
+    use sp_api_rust::modules::mcp::stdio::valid_principal;
+    assert!(valid_principal("c-1"));
+    assert!(valid_principal("550e8400-e29b-41d4-a716-446655440000"));
+    assert!(valid_principal("user@example.com"));
+    for bad in [
+        "",
+        "two words",
+        "tab\there",
+        "nl\nx",
+        "\u{0}",
+        &"x".repeat(129),
+    ] {
+        assert!(!valid_principal(bad), "{bad:?}");
+    }
 }
 
 #[laravel::test]
@@ -2845,6 +3151,62 @@ mod ai_fixes {
         // An unknown table is an error up front.
         assert!(tools(&app).await.schema(["nope"]).is_err());
         assert!(tools(&app).await.schema(Vec::<String>::new()).is_err());
+    }
+
+    #[laravel::test]
+    async fn ai_data_tools_skip_mcp_false_tables_and_schema_tools_stay_within_what_tools_can_do() {
+        let app = build(|cfg| {
+            writable(cfg);
+            cfg.section_mut::<SpMcpConfig>().mode = "all".to_owned();
+        });
+        // `vault` sets mcp(false): naming it yields no data tool.
+        let vault = tools(&app).await.for_tables(["vault", "invoices"]).unwrap();
+        assert!(
+            vault.names().iter().all(|n| !n.contains("vault")),
+            "{:?}",
+            vault.names()
+        );
+        assert!(vault.names().contains(&"list_invoices".to_owned()));
+        assert!(tools(&app).await.for_tables(["vault"]).unwrap().is_empty());
+
+        let schema = tools(&app)
+            .await
+            .schema(["invoices", "audit_view"])
+            .unwrap()
+            .acting_as(AuthenticatedPrincipal {
+                id: "c-1".to_owned(),
+            });
+        let listed = find(&schema, "sp_api_list_endpoints")
+            .handle(json!({}))
+            .await;
+        // No REST-only action (no tool exists for it), whatever the table allows.
+        for rest_only in ["upsert", "restore", "forceDelete", "bulk"] {
+            assert!(!listed.contains(rest_only), "{rest_only}: {listed}");
+        }
+        // The table's mcp_actions bound what is described: audit_view is list only.
+        assert!(listed.contains("audit_view"), "{listed}");
+        assert!(!listed.contains("audit_view.detail"), "{listed}");
+        assert!(!listed.contains("audit_view.create"), "{listed}");
+        assert!(listed.contains("invoices.create"), "{listed}");
+        let detail = find(&schema, "sp_api_get_endpoint")
+            .handle(json!({"endpoint": "invoices"}))
+            .await;
+        assert!(
+            !detail.contains("forceDelete") && !detail.contains("upsert"),
+            "{detail}"
+        );
+        // The tenant column is server managed (PHP leaves it out of payload schemas): never
+        // marked writable.
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        let body = parsed.get("structuredContent").unwrap_or(&parsed);
+        if let Some(fields) = body["fields"].as_array() {
+            for field in fields.iter().filter(|f| f["name"] == "tenant_id") {
+                assert!(
+                    !field["in"].as_array().unwrap().iter().any(|v| v == "write"),
+                    "{field}"
+                );
+            }
+        }
     }
 
     #[laravel::test]

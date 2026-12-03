@@ -6,6 +6,8 @@
 //!   caller (the host's auth layer sets [`AuthenticatedPrincipal`]);
 //! - `GET {api}/mcp/sse`: `405` with `Allow: POST` (PHP dropped the SSE transport).
 //!
+//! A browser request (one with an `Origin` header) from an origin that is not allowed is
+//! refused with 403 first (`SP_MCP_ALLOWED_ORIGINS`; default same host or loopback).
 //! Authentication runs before the body is read, let alone parsed. The schema token is read
 //! from the `Authorization: Bearer` header only (never the query string), compared in
 //! constant time, and refuses everyone while unset, empty, shorter than 16 bytes or of
@@ -108,6 +110,23 @@ async fn read_body(request: Request, cap: usize) -> Option<Vec<u8>> {
         .map(|b| b.to_vec())
 }
 
+/// Refuses a browser request from an origin that is not allowed (before anything else, the
+/// token and the body included). The origin is never echoed back.
+fn origin_refused(
+    headers: &HeaderMap,
+    settings: &super::settings::McpSettings,
+) -> Option<Response> {
+    let origin = headers
+        .get(header::ORIGIN)
+        .map(|v| v.to_str().unwrap_or("\u{0}"));
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if settings.origin_allowed(origin, host) {
+        None
+    } else {
+        Some(rpc_error(403, -32000, "Origin not allowed"))
+    }
+}
+
 /// `POST {api}/mcp/schema`.
 pub async fn schema(
     runtime: Inject<McpRuntime>,
@@ -117,6 +136,9 @@ pub async fn schema(
 ) -> Response {
     if !runtime.settings.schema_enabled {
         return not_found(&req_id);
+    }
+    if let Some(refused) = origin_refused(request.headers(), &runtime.settings) {
+        return refused;
     }
     // A lockout after too many failed guesses applies before the token is even looked at.
     if let Err(retry) = runtime
@@ -168,6 +190,9 @@ pub async fn data(
 ) -> Response {
     if !runtime.settings.data_enabled {
         return not_found(&req_id);
+    }
+    if let Some(refused) = origin_refused(request.headers(), &runtime.settings) {
+        return refused;
     }
     let principal: Option<AuthenticatedPrincipal> = principal.map(|Extension(p)| p);
     if principal.is_none() {

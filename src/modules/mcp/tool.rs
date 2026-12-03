@@ -115,8 +115,8 @@ impl ToolError {
         Self::new(-32002, "Forbidden")
     }
 
-    pub fn not_found(name: &str) -> Self {
-        Self::new(-32601, format!("Tool not found: {}", clip(name, 80)))
+    pub fn not_found(_name: &str) -> Self {
+        Self::new(-32601, "Tool not found")
     }
 }
 

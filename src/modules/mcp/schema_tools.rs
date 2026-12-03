@@ -13,7 +13,6 @@ use crate::schema::{ColumnType, RelationKind, TableRegistry, TableSchema};
 
 use super::catalog::{reserved_table_name, usable_table_name};
 use super::settings::ExposureMode;
-use super::tool::clip;
 
 /// A schema tool refusal, answered as an `isError` result.
 pub type SchemaToolError = String;
@@ -53,8 +52,16 @@ impl SchemaTools<'_> {
 
     /// Whether an agent can call `action` (`list`, `read`, `create`, `update`, `delete`).
     fn callable(&self, schema: &TableSchema, action: &str) -> bool {
-        if !self.hide_from_agents || self.rest_view {
+        if self.rest_view {
             return true;
+        }
+        if !self.hide_from_agents {
+            // An in-process agent: the developer picks the actions in code, but a table's own
+            // `mcp_actions` still bounds what is described.
+            return schema
+                .mcp_actions
+                .as_ref()
+                .is_none_or(|actions| actions.iter().any(|a| a == action));
         }
         let writes = matches!(action, "create" | "update" | "delete");
         !(writes && self.read_only) && self.mode.allows(schema, action)
@@ -144,8 +151,8 @@ impl SchemaTools<'_> {
                     true,
                 ));
             }
-            // REST-only actions (no tool exists for them) are not described to an agent.
-            if !self.hide_from_agents || self.rest_view {
+            // REST-only actions (no tool exists for them) are described by the schema endpoint only.
+            if self.rest_view {
                 if schema.can_upsert {
                     own.push(ep(
                         format!("{table}.upsert"),
@@ -230,7 +237,7 @@ impl SchemaTools<'_> {
             .get(endpoint)
             .ok()
             .filter(|s| self.visible(s))
-            .ok_or_else(|| format!("Endpoint not found: {}", clip(endpoint, 80)))?;
+            .ok_or_else(|| "Endpoint not found".to_owned())?;
         let table = schema.name.as_str();
         let mut actions = Map::new();
         let mut act = |name: &str, methods: Value, tail: &str, note: Option<&str>| {
@@ -260,8 +267,8 @@ impl SchemaTools<'_> {
         if schema.can_delete && self.callable(schema, "delete") {
             act("delete", json!("DELETE"), &format!("{table}/{{id}}"), None);
         }
-        // REST-only actions (no tool exists for them) are not described to an agent.
-        if !self.hide_from_agents || self.rest_view {
+        // REST-only actions (no tool exists for them) are described by the schema endpoint only.
+        if self.rest_view {
             if schema.can_upsert {
                 act(
                     "upsert",
@@ -294,16 +301,10 @@ impl SchemaTools<'_> {
                 }
                 _ => return Err("Invalid parameter: actions must be a list of action names, for example [\"list\", \"create\"]".to_owned()),
             };
-            let unknown: Vec<String> = names
-                .iter()
-                .filter(|n| !actions.contains_key(**n))
-                .map(|n| clip(n, 40))
-                .collect();
-            if !unknown.is_empty() {
+            if names.iter().any(|n| !actions.contains_key(*n)) {
                 let available: Vec<&str> = actions.keys().map(String::as_str).collect();
                 return Err(format!(
-                    "Unknown action(s): {}. Available: {}",
-                    unknown.join(", "),
+                    "Unknown action requested. Available: {}",
                     available.join(", ")
                 ));
             }

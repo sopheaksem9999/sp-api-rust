@@ -182,6 +182,21 @@ fn push(out: &mut Vec<Finding>, level: Level, message: impl Into<String>) {
     });
 }
 
+/// `http` scheme to a host that is not loopback (`localhost`, `127.0.0.0/8`, `::1`).
+#[cfg(feature = "realtime")]
+fn is_plain_remote_http(scheme: &str, host: &str) -> bool {
+    if !scheme.trim().eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Checks the configuration and the registered tables. Findings name settings and tables,
 /// never their values (except plain numbers and the tenant column name).
 pub fn validate(registry: &TableRegistry, settings: &ConsoleSettings) -> Vec<Finding> {
@@ -328,6 +343,13 @@ pub fn validate(registry: &TableRegistry, settings: &ConsoleSettings) -> Vec<Fin
         ]
         .iter()
         .all(|v| v.as_deref().is_some_and(|v| !v.trim().is_empty()));
+        if is_plain_remote_http(&settings.realtime.scheme, &settings.realtime.host) {
+            push(
+                &mut out,
+                Level::Warning,
+                "Realtime publishes over plain http to a non-loopback host: the signed events and their payloads cross the network unencrypted. Use REVERB_SCHEME=https.",
+            );
+        }
         if configured {
             push(
                 &mut out,
@@ -582,21 +604,35 @@ impl EnablePgsqlRls {
             "Found {} table(s) with a tenant column.",
             plan.statements.len()
         ));
-        for (table, statements) in &plan.statements {
-            for sql in statements {
-                if self.dry_run {
+        if self.dry_run {
+            for (_, statements) in &plan.statements {
+                for sql in statements {
                     console.line(sql);
-                } else if connection
-                    .query(laravel::db::sqlx::AssertSqlSafe(sql.clone()))
-                    .statement()
-                    .await
-                    .is_err()
-                {
-                    console.error(format!("Failed to apply RLS on `{table}`."));
-                    return Ok(1);
                 }
             }
-            if !self.dry_run {
+        } else {
+            // PostgreSQL DDL is transactional: all tables or none, never a half-protected
+            // schema (PHP runs the statements one by one).
+            let statements: Vec<&String> = plan
+                .statements
+                .iter()
+                .flat_map(|(_, statements)| statements)
+                .collect();
+            let applied = connection
+                .transaction(async |tx| {
+                    for sql in &statements {
+                        tx.query(laravel::db::sqlx::AssertSqlSafe((*sql).clone()))
+                            .statement()
+                            .await?;
+                    }
+                    Ok(())
+                })
+                .await;
+            if applied.is_err() {
+                console.error("Failed to apply RLS: nothing was changed (rolled back).");
+                return Ok(1);
+            }
+            for (table, _) in &plan.statements {
                 console.info(format!("Applied RLS on `{table}`."));
             }
         }

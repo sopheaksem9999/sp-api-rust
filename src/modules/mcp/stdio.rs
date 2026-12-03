@@ -120,6 +120,15 @@ where
     Ok(())
 }
 
+/// A principal id the operator may state: 1-128 printable, non-whitespace characters. The id
+/// still goes through the permission pipeline; this only refuses garbage (control characters,
+/// a pasted sentence) so it never becomes a rate-limit key, audit actor or log line.
+pub fn valid_principal(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && id.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
 /// Run the MCP stdio server.
 #[derive(clap::Parser)]
 #[command(name = "sp-api-rust:mcp")]
@@ -168,6 +177,12 @@ impl McpServe {
         if !self.schema_only && principal.is_none() {
             eprintln!(
                 "Refusing to start: --principal <id> is required. The stdio server never runs as an ambient admin."
+            );
+            return Ok(1);
+        }
+        if principal.is_some_and(|id| !valid_principal(id)) {
+            eprintln!(
+                "Refusing to start: --principal is not a valid user id (1-128 printable characters, no whitespace or control characters)."
             );
             return Ok(1);
         }

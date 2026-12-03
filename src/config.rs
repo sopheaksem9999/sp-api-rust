@@ -468,6 +468,12 @@ pub struct SpMcpConfig {
     /// `0` is off (Rust-only bound).
     #[env("SP_MCP_SCHEMA_FAILURE_LIMIT", default = 10)]
     pub schema_failure_limit: u32,
+    /// Origins (`https://app.example.com`, comma separated) a browser may call the MCP
+    /// endpoints from (DNS-rebinding guard; a request without an `Origin` header is not a
+    /// browser and is not checked). Empty = same host as the request's `Host` header or a
+    /// loopback origin; non-empty = exactly these origins and nothing else (Rust-only).
+    #[env("SP_MCP_ALLOWED_ORIGINS", separator = ",", default = Vec::<String>::new())]
+    pub allowed_origins: Vec<String>,
 }
 
 impl std::fmt::Debug for SpMcpConfig {

@@ -205,6 +205,8 @@ pub fn audit_logs_table(id_type: IdType, tenant_column: Option<&str>) -> TableSc
         .pms_name("audit_log")
         .disable_cache(true)
         .never_cached()
+        // Audit rows (and their purge, which PHP does with raw queries) are never announced.
+        .disable_broadcast(true)
         .auth_read(true)
         .auth_write(false)
         .can_read(true)

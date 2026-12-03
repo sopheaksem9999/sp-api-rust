@@ -495,12 +495,9 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
     pub fn read_resource(&self, uri: &str, caller: &McpCaller) -> Result<Value, ToolError> {
         self.require_scope(false, caller)?;
         let Some(table) = uri.strip_prefix("schema://").filter(|_| uri.len() <= 160) else {
-            return Err(ToolError::new(
-                -32603,
-                format!("Invalid resource URI: {}", clip(uri, 80)),
-            ));
+            return Err(ToolError::new(-32603, "Invalid resource URI"));
         };
-        let not_found = || ToolError::new(-32603, format!("Resource not found: {}", clip(uri, 80)));
+        let not_found = || ToolError::new(-32603, "Resource not found");
         let schema = self
             .service
             .registry()
@@ -553,17 +550,14 @@ fn parse_args<'v>(
             );
         }
     };
-    let unknown: Vec<String> = map
+    if map
         .keys()
-        .filter(|k| !matches!(k.as_str(), "id" | "payload" | "queryParams" | "tenantId"))
-        .map(|k| clip(k, 40))
-        .take(5)
-        .collect();
-    if !unknown.is_empty() {
-        return Err(Stop::Tool(format!(
-            "Unknown argument(s): {}. Accepted: id, payload, queryParams, tenantId.",
-            unknown.join(", ")
-        )));
+        .any(|k| !matches!(k.as_str(), "id" | "payload" | "queryParams" | "tenantId"))
+    {
+        // The offending names are client input and are not echoed back.
+        return Err(Stop::Tool(
+            "Unknown argument(s). Accepted: id, payload, queryParams, tenantId.".to_owned(),
+        ));
     }
     let get = |key: &str| map.get(key).filter(|v| !v.is_null());
     let parsed = Args {
@@ -636,17 +630,13 @@ fn query_pairs(value: Option<&Value>) -> Result<Vec<(String, String)>, Stop> {
                     Value::Number(n) => n.to_string(),
                     Value::Bool(b) => b.to_string(),
                     _ => {
-                        return Err(invalid(format!(
-                            "the value of '{}' must be a string, number or boolean",
-                            clip(key, 40)
-                        )));
+                        return Err(invalid(
+                            "every value must be a string, number or boolean".to_owned(),
+                        ));
                     }
                 };
                 if text.len() > MAX_QUERY_VALUE {
-                    return Err(invalid(format!(
-                        "the value of '{}' is too long",
-                        clip(key, 40)
-                    )));
+                    return Err(invalid("a value is too long".to_owned()));
                 }
                 pairs.push((key.clone(), text));
             }

@@ -749,6 +749,60 @@ async fn oversized_payloads_are_dropped_and_counted_with_the_reason() {
 }
 
 #[tokio::test]
+async fn a_rolled_back_batch_broadcasts_nothing_and_no_summary() {
+    use sp_api_rust::error::{HttpErrorCode, SpApiError};
+    let h = harness(true, &[]);
+    let ops = vec![
+        BatchOp::Upsert {
+            payload: json!({"name": "kept?"}),
+            conflict_keys: vec!["name".to_owned()],
+        },
+        BatchOp::Create(json!({"name": "also"})),
+        BatchOp::Patch {
+            id: json!(987_654),
+            payload: json!({"name": "ghost"}),
+        },
+    ];
+    let result = h
+        .service
+        .batch("tasks", ops, &WriteOptions::trusted(), |_, _| {
+            Some(SpApiError::new(
+                404,
+                HttpErrorCode::ResourceNotFound,
+                "missing",
+            ))
+        })
+        .await;
+    assert!(result.is_err());
+    settle().await;
+    assert!(h.bc.messages().is_empty(), "{:?}", h.bc.messages());
+    assert_eq!(h.observer.stats().sent, 0);
+    assert_eq!(h.observer.stats().dropped, 0);
+}
+
+#[tokio::test]
+async fn tenant_id_is_always_a_string_and_the_timestamp_has_one_precision() {
+    let h = harness(true, &[]);
+    for tenant in ["42", "007", "acme"] {
+        h.service
+            .create("notes", json!({"title": "t"}), &opts(tenant))
+            .await
+            .unwrap();
+    }
+    settle().await;
+    let m = h.bc.messages();
+    assert_eq!(m.len(), 3);
+    for (msg, tenant) in m.iter().zip(["42", "007", "acme"]) {
+        assert_eq!(msg.payload["tenant_id"], Value::String(tenant.to_owned()));
+        // PHP `toISOString()`: `Y-m-d\TH:i:s.u\Z`, always six fractional digits.
+        let ts = msg.payload["timestamp"].as_str().unwrap();
+        assert_eq!(ts.len(), 27, "{ts}");
+        assert_eq!(&ts[19..20], ".");
+        assert!(ts.ends_with('Z'));
+    }
+}
+
+#[tokio::test]
 async fn the_last_failure_is_retrievable_without_secrets() {
     let h = harness(true, &[]);
     assert_eq!(h.observer.stats().last_error, None);
@@ -973,6 +1027,73 @@ mod wired {
             findings
                 .iter()
                 .any(|f| f.level == Level::Error && f.message.contains("missing"))
+        );
+    }
+
+    #[laravel::test]
+    async fn validate_warns_about_a_non_loopback_plain_http_realtime_endpoint() {
+        let settings = |host: &str, scheme: &str| {
+            let mut realtime = realtime_cfg();
+            realtime.host = host.to_owned();
+            realtime.scheme = scheme.to_owned();
+            let mut record = serde_record();
+            record.broadcast_events = true;
+            ConsoleSettings {
+                audit_store_acknowledged: true,
+                record,
+                pgsql: pgsql(),
+                audit: audit_cfg(),
+                realtime,
+                #[cfg(feature = "webhooks")]
+                webhooks: Default::default(),
+            }
+        };
+        let warns = |host: &str, scheme: &str| {
+            validate(&registry(), &settings(host, scheme))
+                .iter()
+                .any(|f| f.level == Level::Warning && f.message.contains("plain http"))
+        };
+        assert!(warns("reverb.example.com", "http"));
+        assert!(warns("10.0.0.5", "http"));
+        assert!(!warns("reverb.example.com", "https"));
+        for loopback in ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2"] {
+            assert!(!warns(loopback, "http"), "{loopback}");
+        }
+        // The host name is not echoed back.
+        let text = format!(
+            "{:?}",
+            validate(&registry(), &settings("reverb.example.com", "http"))
+        );
+        assert!(!text.contains("reverb.example.com"));
+    }
+
+    #[laravel::test]
+    async fn purging_audit_logs_never_broadcasts() {
+        let bc = RecordingBroadcaster::new();
+        let app = app_with(Some(bc.clone()), |c| {
+            let r = c.section_mut::<SpRecordConfig>();
+            r.enable_tenant_id = true;
+            r.broadcast_events = true;
+            c.section_mut::<SpAuditConfig>().retention_days = 30;
+        });
+        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        for i in 0..3 {
+            audit_row(
+                &records,
+                "t1",
+                &format!("2020-01-0{}T00:00:00.000000Z", i + 1),
+            )
+            .await;
+        }
+        app.command("sp-api-rust:clean-audit-logs --force")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Successfully deleted 3");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let events: Vec<String> = bc.messages().into_iter().map(|m| m.event).collect();
+        assert!(
+            events.iter().all(|e| !e.starts_with("sp_audit_logs.")),
+            "{events:?}"
         );
     }
 
