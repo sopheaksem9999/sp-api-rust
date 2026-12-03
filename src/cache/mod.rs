@@ -207,7 +207,21 @@ pub trait QueryCacheStore: Send + Sync {
     fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> CacheStoreFuture<'a, ()>;
     /// Stores the integer `value` at `key` for `ttl` only when `key` has no live value;
     /// returns whether it did.
-    fn add<'a>(&'a self, key: &'a str, value: i64, ttl: Duration) -> CacheStoreFuture<'a, bool>;
+    ///
+    /// The default is a `get` followed by a `put`: correct for one writer, but two callers
+    /// can both see a missing key. That is harmless here (the value is only a seed and
+    /// `increment` is what must be atomic), yet override it with the backend's atomic
+    /// "set if absent" when it has one. Provided so adding this method did not break
+    /// existing store implementations.
+    fn add<'a>(&'a self, key: &'a str, value: i64, ttl: Duration) -> CacheStoreFuture<'a, bool> {
+        Box::pin(async move {
+            if self.get(key).await?.is_some() {
+                return Ok(false);
+            }
+            self.put(key, value.to_string(), ttl).await?;
+            Ok(true)
+        })
+    }
     /// Atomically adds one to the integer at `key` (a missing key counts as `0`, kept for
     /// `ttl`) and returns the new value.
     fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64>;
@@ -486,6 +500,10 @@ fn hash128(material: &str) -> String {
     format!("{:016x}{:016x}", half(1), half(2))
 }
 
+/// Any live counter is at least this: seeds are nanoseconds since the epoch (~1.7e18), so a
+/// value below it can only be a counter recreated from zero by an eviction.
+const COUNTER_FLOOR: i64 = 1_000_000_000_000_000;
+
 /// A fresh counter starts at the current time in nanoseconds, so a counter that was lost
 /// never comes back to a value an older entry was keyed with.
 fn counter_seed() -> i64 {
@@ -511,7 +529,33 @@ pub struct QueryCacheService {
     config: Arc<SpCacheConfig>,
     store: Arc<dyn QueryCacheStore>,
     invalidation_failures: Arc<AtomicU64>,
+    flights: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
+
+/// Held by the one caller that fills a missing entry (see [`QueryCacheService::single_flight`]).
+/// Dropping it lets the next waiter proceed.
+#[must_use = "the guard serializes the fill; dropping it at once defeats single-flight"]
+pub struct FlightGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    flights: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    key: String,
+    entry: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map and this guard hold two references; any more is a waiter that will
+        // still need the entry. Counted under the map lock, where waiters clone it.
+        if Arc::strong_count(&self.entry) == 2 {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+/// Longest a caller waits for another caller's fill before reading through itself.
+const FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
 impl fmt::Debug for QueryCacheService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -527,6 +571,7 @@ impl QueryCacheService {
             config: Arc::new(config),
             store: Arc::new(store),
             invalidation_failures: Arc::new(AtomicU64::new(0)),
+            flights: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -630,9 +675,25 @@ impl QueryCacheService {
         if !self.config.enabled {
             return;
         }
+        self.bump_forced(key).await;
+    }
+
+    async fn bump_forced(&self, key: &str) {
         // Seed first so a missing counter jumps to a fresh seed instead of starting at 1.
         let bumped = match self.store.add(key, counter_seed(), NAMESPACE_TTL).await {
-            Ok(_) => self.store.increment(key, NAMESPACE_TTL).await.is_ok(),
+            Ok(_) => match self.store.increment(key, NAMESPACE_TTL).await {
+                // Seeds are nanosecond timestamps. A tiny result means the counter was
+                // evicted between the seed and the increment and was recreated from zero:
+                // that value could repeat one an old entry was keyed with, so move it to a
+                // fresh seed (never below the old one: time only goes forward).
+                Ok(next) if next < COUNTER_FLOOR => self
+                    .store
+                    .put(key, counter_seed().to_string(), NAMESPACE_TTL)
+                    .await
+                    .is_ok(),
+                Ok(_) => true,
+                Err(_) => false,
+            },
             Err(_) => false,
         };
         if !bumped {
@@ -658,6 +719,68 @@ impl QueryCacheService {
             self.bump(&self.namespace_key(table, Some(ALL_TENANTS_SEGMENT)))
                 .await;
         }
+    }
+
+    /// Invalidates every cached read of every table in `registry`, in every tenant, even
+    /// while the cache is disabled. Run it when you switch the cache ON against a store that
+    /// is shared with other instances (or that outlived a previous run): writes made while it
+    /// was off bumped nothing, so entries stored before the toggle may be stale. Returns the
+    /// number of namespace bumps that failed (the store was unreachable for them).
+    pub async fn flush_all(&self, registry: &TableRegistry) -> u64 {
+        let before = self.invalidation_failures();
+        for schema in registry.tables() {
+            self.bump_forced(&self.namespace_key(&schema.name, None))
+                .await;
+        }
+        self.invalidation_failures() - before
+    }
+
+    /// Takes the right to fill `key` after a miss. Callers that miss the same key at the
+    /// same time queue behind the first one; once it has stored the entry they re-read it
+    /// instead of all running the same query (stampede protection). Call it after a miss,
+    /// hold the guard until the entry is stored, then read the key again before querying.
+    ///
+    /// Safe across callers by construction: a [`CacheKey`] already embeds tenant,
+    /// authentication, own-records scope, query and schema, so only callers who would read
+    /// and write the very same entry ever share a flight. A caller waits at most 5 s, then
+    /// reads through on its own. The flights are per process (instances do not coordinate).
+    pub async fn single_flight(&self, key: &CacheKey) -> FlightGuard {
+        let entry = {
+            let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+            flights
+                .entry(key.storage_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let lock = entry.clone().lock_owned();
+        let guard = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::time::timeout(FLIGHT_WAIT, lock).await.ok()
+        } else {
+            Some(lock.await)
+        };
+        FlightGuard {
+            guard,
+            flights: self.flights.clone(),
+            key: key.storage_key.clone(),
+            entry,
+        }
+    }
+
+    /// Reads `key` again after a flight wait: a hit is counted, a miss is not (the first
+    /// read already was).
+    pub async fn get_after_flight<T: serde::de::DeserializeOwned>(
+        &self,
+        ctx: &CacheRequestContext,
+        key: &CacheKey,
+    ) -> Option<T> {
+        let value = self.read_entry::<T>(key).await;
+        if value.is_some() {
+            ctx.count(|stats| {
+                stats.misses = stats.misses.saturating_sub(1);
+                stats.hits += 1;
+            });
+        }
+        value
     }
 
     /// Namespace bumps that failed since start-up (each may leave stale entries until TTL).
@@ -757,12 +880,7 @@ impl QueryCacheService {
         ctx: &CacheRequestContext,
         key: &CacheKey,
     ) -> Option<T> {
-        let stored = self.store.get(&key.storage_key).await.ok().flatten();
-        let value = stored
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter(|entry| entry.get("k").and_then(Value::as_str) == Some(&key.material))
-            .and_then(|mut entry| entry.get_mut("v").map(Value::take))
-            .and_then(|value| serde_json::from_value::<T>(value).ok());
+        let value = self.read_entry::<T>(key).await;
         ctx.count(|stats| {
             if value.is_some() {
                 stats.hits += 1;
@@ -771,6 +889,15 @@ impl QueryCacheService {
             }
         });
         value
+    }
+
+    async fn read_entry<T: serde::de::DeserializeOwned>(&self, key: &CacheKey) -> Option<T> {
+        let stored = self.store.get(&key.storage_key).await.ok().flatten();
+        stored
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|entry| entry.get("k").and_then(Value::as_str) == Some(&key.material))
+            .and_then(|mut entry| entry.get_mut("v").map(Value::take))
+            .and_then(|value| serde_json::from_value::<T>(value).ok())
     }
 
     /// Stores `value` (already sanitized) under `key` for `ttl`. A store error is ignored.

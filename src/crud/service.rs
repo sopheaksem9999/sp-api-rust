@@ -1372,7 +1372,14 @@ impl<S: RecordStore> RecordService<S> {
                         if let Some(hit) = query_cache.get_as::<ListResult>(ctx, &key).await {
                             return Ok(hit);
                         }
-                        Some((query_cache, ctx, key))
+                        // One caller per key fills the entry; the rest wait and re-read.
+                        let flight = query_cache.single_flight(&key).await;
+                        if let Some(hit) =
+                            query_cache.get_after_flight::<ListResult>(ctx, &key).await
+                        {
+                            return Ok(hit);
+                        }
+                        Some((query_cache, ctx, key, flight))
                     }
                     None => None,
                 }
@@ -1425,7 +1432,7 @@ impl<S: RecordStore> RecordService<S> {
             total,
             x_cursor,
         };
-        if let Some((query_cache, ctx, key)) = cached
+        if let Some((query_cache, ctx, key, _flight)) = cached
             && let Ok(value) = serde_json::to_value(&result)
         {
             let ttl = query_cache.ttl_for(
@@ -1479,6 +1486,15 @@ impl<S: RecordStore> RecordService<S> {
         let key = query_cache.key(ctx, &spec).await;
         if let Some(key) = &key
             && let Some(hit) = query_cache.get(ctx, key).await
+        {
+            return Ok(hit);
+        }
+        let _flight = match &key {
+            Some(key) => Some(query_cache.single_flight(key).await),
+            None => None,
+        };
+        if let Some(key) = &key
+            && let Some(hit) = query_cache.get_after_flight(ctx, key).await
         {
             return Ok(hit);
         }
@@ -3177,8 +3193,10 @@ impl<S: RecordStore> RecordService<S> {
         // a bulk write is one task for all its events.
         #[cfg(feature = "audit")]
         if let Some((observer, events, context)) = audit {
-            crate::cache::spawn_detached(async move { observer.observe(events, context).await })
-                .await;
+            // `observe` is called here, before the spawn, so the listener counts the batch as
+            // pending (backpressure, `flush`) the moment the write returns.
+            let work = observer.observe(events, context);
+            crate::cache::spawn_detached(work).await;
         }
         // Same contract for the realtime broadcast.
         #[cfg(feature = "realtime")]

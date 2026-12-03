@@ -1580,3 +1580,225 @@ mod http_layer {
         assert_eq!(titles(&app.get("/api/v1/bulletins").await), ["One", "Two"]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// SPAPI-73 follow-ups
+// ---------------------------------------------------------------------------
+
+/// A store written against the pre-SPAPI-73 trait: `get`, `put` and `increment` only.
+#[derive(Clone, Default)]
+struct MinimalStore {
+    inner: MemoryQueryCacheStore,
+}
+
+impl QueryCacheStore for MinimalStore {
+    fn get<'a>(&'a self, key: &'a str) -> CacheStoreFuture<'a, Option<String>> {
+        self.inner.get(key)
+    }
+
+    fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> CacheStoreFuture<'a, ()> {
+        self.inner.put(key, value, ttl)
+    }
+
+    fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64> {
+        self.inner.increment(key, ttl)
+    }
+}
+
+#[tokio::test]
+async fn a_store_without_add_still_works_through_the_default_implementation() {
+    let store = MinimalStore::default();
+    assert!(store.add("k", 7, Duration::from_secs(60)).await.unwrap());
+    assert!(!store.add("k", 9, Duration::from_secs(60)).await.unwrap());
+    assert_eq!(store.get("k").await.unwrap().as_deref(), Some("7"));
+    // And the whole service runs over it.
+    let cache = QueryCacheService::new(enabled_config(), store);
+    let version = cache.inspect_namespace_version("customers", None).await;
+    assert!(version.is_some());
+    cache.invalidate_table("customers").await;
+    assert!(cache.inspect_namespace_version("customers", None).await > version);
+    assert_eq!(cache.invalidation_failures(), 0);
+}
+
+/// Drops the counter just before `increment` when armed: the eviction window between the
+/// seed and the increment.
+#[derive(Clone, Default)]
+struct EvictingStore {
+    inner: MemoryQueryCacheStore,
+    armed: Arc<AtomicBool>,
+}
+
+impl QueryCacheStore for EvictingStore {
+    fn get<'a>(&'a self, key: &'a str) -> CacheStoreFuture<'a, Option<String>> {
+        self.inner.get(key)
+    }
+
+    fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> CacheStoreFuture<'a, ()> {
+        self.inner.put(key, value, ttl)
+    }
+
+    fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64> {
+        if self.armed.load(Ordering::SeqCst) {
+            self.inner.remove_matching(key);
+        }
+        self.inner.increment(key, ttl)
+    }
+}
+
+#[tokio::test]
+async fn a_counter_evicted_between_seed_and_increment_never_restarts_at_one() {
+    let store = EvictingStore::default();
+    let cache = QueryCacheService::new(enabled_config(), store.clone());
+    let read = |cache: &QueryCacheService| {
+        let cache = cache.clone();
+        async move {
+            cache
+                .inspect_namespace_version("customers", None)
+                .await
+                .unwrap()
+        }
+    };
+    let before = read(&cache).await;
+    store.armed.store(true, Ordering::SeqCst);
+    cache.invalidate_table("customers").await;
+    store.armed.store(false, Ordering::SeqCst);
+    let after = read(&cache).await;
+    assert!(after > before, "{before} -> {after}");
+    assert!(
+        after > 1_000_000,
+        "a recreated counter must not be a small number: {after}"
+    );
+    assert_eq!(cache.invalidation_failures(), 0);
+    // A second eviction cannot land on the same value either.
+    store.armed.store(true, Ordering::SeqCst);
+    cache.invalidate_table("customers").await;
+    store.armed.store(false, Ordering::SeqCst);
+    assert!(read(&cache).await > after);
+}
+
+#[tokio::test]
+async fn flush_all_invalidates_every_table_even_while_the_cache_was_off() {
+    // The cache was off: a write bumped nothing, so entries from before may be stale.
+    let store = MemoryQueryCacheStore::new();
+    let on = QueryCacheService::new(enabled_config(), store.clone());
+    let off = QueryCacheService::new(SpCacheConfig::default(), store.clone());
+    let before = on.inspect_namespace_version("customers", None).await;
+    off.invalidate_table("customers").await;
+    assert_eq!(
+        on.inspect_namespace_version("customers", None).await,
+        before
+    );
+    // Flushing from either service moves every namespace.
+    let failures = off.flush_all(&registry()).await;
+    assert_eq!(failures, 0);
+    assert!(on.inspect_namespace_version("customers", None).await > before);
+}
+
+/// Yields at every read and write, so concurrent callers interleave deterministically on
+/// the single-threaded test runtime.
+#[derive(Clone, Default)]
+struct YieldingStore {
+    inner: MemoryQueryCacheStore,
+}
+
+impl QueryCacheStore for YieldingStore {
+    fn get<'a>(&'a self, key: &'a str) -> CacheStoreFuture<'a, Option<String>> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            self.inner.get(key).await
+        })
+    }
+
+    fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> CacheStoreFuture<'a, ()> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            self.inner.put(key, value, ttl).await
+        })
+    }
+
+    fn add<'a>(&'a self, key: &'a str, value: i64, ttl: Duration) -> CacheStoreFuture<'a, bool> {
+        self.inner.add(key, value, ttl)
+    }
+
+    fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64> {
+        self.inner.increment(key, ttl)
+    }
+}
+
+async fn go(
+    cached: &RecordService<InMemoryRecordStore>,
+    opts: &WriteOptions,
+    ctx: &CacheRequestContext,
+) -> sp_api_rust::crud::service::ListResult {
+    cached
+        .list_cached("customers", &[], opts, &ListOptions::default(), ctx)
+        .await
+        .unwrap()
+}
+
+fn yielding_harness() -> (
+    RecordService<InMemoryRecordStore>,
+    RecordService<InMemoryRecordStore>,
+) {
+    let query_cache = QueryCacheService::new(enabled_config(), YieldingStore::default());
+    let store = InMemoryRecordStore::new();
+    let cached = RecordService::new(store.clone(), registry()).with_query_cache(query_cache);
+    let raw = RecordService::new(store, registry());
+    (cached, raw)
+}
+
+#[tokio::test]
+async fn concurrent_misses_of_one_key_fill_it_once() {
+    let (cached, raw) = yielding_harness();
+    raw.create("customers", json!({"name": "Acme"}), &seed_opts("A", "u1"))
+        .await
+        .unwrap();
+    let opts = http(Some("A"), Some("u1"));
+    let contexts: Vec<CacheRequestContext> =
+        (0..4).map(|_| CacheRequestContext::default()).collect();
+    let pages = tokio::join!(
+        go(&cached, &opts, &contexts[0]),
+        go(&cached, &opts, &contexts[1]),
+        go(&cached, &opts, &contexts[2]),
+        go(&cached, &opts, &contexts[3])
+    );
+    for page in [&pages.0, &pages.1, &pages.2, &pages.3] {
+        assert_eq!(names(&page.rows), ["Acme"]);
+    }
+    let puts: u64 = contexts.iter().map(|c| c.stats().puts).sum();
+    let hits: u64 = contexts.iter().map(|c| c.stats().hits).sum();
+    assert_eq!(puts, 1, "one caller fills the entry");
+    assert_eq!(hits, 3, "the others re-read it");
+}
+
+#[tokio::test]
+async fn single_flight_never_shares_a_result_across_scopes() {
+    let (cached, raw) = yielding_harness();
+    raw.create("customers", json!({"name": "A-Co"}), &seed_opts("A", "u1"))
+        .await
+        .unwrap();
+    raw.create("customers", json!({"name": "B-Co"}), &seed_opts("B", "u1"))
+        .await
+        .unwrap();
+    let (a, b, anon) = (
+        http(Some("A"), Some("u1")),
+        http(Some("B"), Some("u1")),
+        http(Some("A"), None),
+    );
+    let ctxs = [
+        CacheRequestContext::default(),
+        CacheRequestContext::default(),
+        CacheRequestContext::default(),
+    ];
+    let (ra, rb, rn) = tokio::join!(
+        go(&cached, &a, &ctxs[0]),
+        go(&cached, &b, &ctxs[1]),
+        go(&cached, &anon, &ctxs[2])
+    );
+    assert_eq!(names(&ra.rows), ["A-Co"]);
+    assert_eq!(names(&rb.rows), ["B-Co"]);
+    assert_eq!(names(&rn.rows), ["A-Co"]);
+    // Three different keys: three fills, no hit borrowed from another scope.
+    assert_eq!(ctxs.iter().map(|c| c.stats().puts).sum::<u64>(), 3);
+    assert_eq!(ctxs.iter().map(|c| c.stats().hits).sum::<u64>(), 0);
+}

@@ -70,9 +70,13 @@ fn opts(actor: &str, tenant: &str) -> WriteOptions {
     }
 }
 
-/// The audit observer is spawned, not awaited: give it a moment to run.
+/// The audit observer is spawned, not awaited: let the runtime run it. No wall-clock wait:
+/// the spawned work only awaits in-memory futures, so it finishes within a few yields on the
+/// test's single-threaded runtime. Tests with a harness use `LogRecordAuditListener::flush`.
 async fn settle() {
-    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn drain(h: &Harness) {
@@ -924,24 +928,20 @@ async fn laravel_queue_dispatches_an_audit_log_job() {
 // Review round 1
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_slow_or_failing_queue_never_delays_the_write() {
     let h = harness();
     let o = opts("u1", "t1");
     h.queue
         .delay_dispatch(std::time::Duration::from_millis(600));
-    let started = std::time::Instant::now();
     h.service
         .create("notes", json!({"title": "a"}), &o)
         .await
         .unwrap();
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(300),
-        "{:?}",
-        started.elapsed()
-    );
-    // The entry still arrives once the queue accepts it.
-    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    // The write has returned while the slow queue has not accepted the entry yet (paused
+    // clock: the 600 ms only passes once the test waits on the listener).
+    assert!(h.queue.jobs().is_empty());
+    h.listener.flush().await;
     assert_eq!(h.queue.jobs().len(), 1);
     // Failures stay contained.
     h.queue.fail_dispatch(true);
@@ -950,17 +950,16 @@ async fn a_slow_or_failing_queue_never_delays_the_write() {
         .create("notes", json!({"title": "b"}), &o)
         .await
         .unwrap();
-    settle().await;
+    h.listener.flush().await;
     assert_eq!(h.listener.failure_count(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_bulk_write_is_one_spawned_task_not_n_awaits() {
     use sp_api_rust::crud::service::BatchOp;
     let h = harness();
     h.queue
         .delay_dispatch(std::time::Duration::from_millis(200));
-    let started = std::time::Instant::now();
     h.service
         .batch(
             "notes",
@@ -972,11 +971,11 @@ async fn a_bulk_write_is_one_spawned_task_not_n_awaits() {
         )
         .await
         .unwrap();
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(300),
-        "{:?}",
-        started.elapsed()
-    );
+    // One spawned task for all ten events: nothing was dispatched while the write returned.
+    assert_eq!(h.listener.stats().pending, 1);
+    assert!(h.queue.jobs().is_empty());
+    h.listener.flush().await;
+    assert_eq!(h.queue.jobs().len(), 10);
 }
 
 #[tokio::test]
@@ -1135,7 +1134,7 @@ async fn plain_table_reads_of_the_audit_trail_are_limited_to_readable_entities()
             .await
             .assert_status(201);
     }
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    settle().await;
     drain_app(&app, &queue).await;
     // v: view:audit_log + view:note only.
     let list = get(&app, "/api/v1/sp_audit_logs", Some("v"), "t1")
@@ -1228,7 +1227,7 @@ async fn audit_entries_carry_the_request_id_even_when_the_host_installs_no_middl
         .json(json!({"title": "x"}))
         .await
         .assert_status(201);
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    settle().await;
     let jobs = queue.jobs();
     assert_eq!(jobs[0].request_id.as_deref(), Some("rid-pkg"));
     assert_eq!(jobs[0].user_agent.as_deref(), Some("pkg-agent"));
@@ -1273,4 +1272,326 @@ fn dispatch_works_without_a_tokio_runtime() {
     assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
     assert_eq!(queue.jobs().len(), 1);
     assert_eq!(listener.failure_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// SPAPI-73 follow-ups
+// ---------------------------------------------------------------------------
+
+use sp_api_rust::auth::BoxFuture;
+use sp_api_rust::error::SpApiError;
+use sp_api_rust::modules::audit::{AuditLogJob, AuditQueue};
+
+/// A queue that takes 6 s (longer than the listener's 5 s limit) and then records the job.
+struct SlowQueue {
+    time_boxed: bool,
+    done: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AuditQueue for SlowQueue {
+    fn dispatch(&self, _job: AuditLogJob) -> BoxFuture<'_, Result<(), SpApiError>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            self.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn time_boxed(&self) -> bool {
+        self.time_boxed
+    }
+}
+
+fn slow_harness(
+    time_boxed: bool,
+    settings: AuditSettings,
+) -> (Harness, Arc<std::sync::atomic::AtomicUsize>) {
+    let mut registry = TableRegistry::default();
+    registry.register_table(notes());
+    registry.register_table(audit_logs_table(IdType::Integer, Some("tenant_id")));
+    let store = InMemoryRecordStore::new();
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let queue = InMemoryAuditQueue::new();
+    let listener = LogRecordAuditListener::new(
+        registry.clone(),
+        settings.clone(),
+        Arc::new(SlowQueue {
+            time_boxed,
+            done: done.clone(),
+        }),
+    );
+    let audit = AuditLogService::new(store.clone(), registry.clone(), settings);
+    let service =
+        RecordService::new(store, registry).with_audit_observer(Arc::new(listener.clone()));
+    (
+        Harness {
+            service,
+            audit,
+            queue,
+            listener,
+        },
+        done,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_time_boxed_queues_are_cancelled_after_the_dispatch_limit() {
+    // A queue that writes inline (like `SyncAuditQueue`) must never be cancelled mid-flight.
+    let (inline, done) = slow_harness(false, AuditSettings::default());
+    inline
+        .service
+        .create("notes", json!({"title": "a"}), &opts("u", "t"))
+        .await
+        .unwrap();
+    inline.listener.flush().await;
+    assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(inline.listener.stats().failures, 0);
+    assert_eq!(inline.listener.stats().timed_out, 0);
+
+    let (remote, done) = slow_harness(true, AuditSettings::default());
+    remote
+        .service
+        .create("notes", json!({"title": "a"}), &opts("u", "t"))
+        .await
+        .unwrap();
+    remote.listener.flush().await;
+    assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let stats = remote.listener.stats();
+    assert_eq!((stats.failures, stats.timed_out), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn backlog_is_bounded_and_drops_are_counted_then_flush_waits_for_the_rest() {
+    let settings = AuditSettings {
+        max_pending: 2,
+        ..AuditSettings::default()
+    };
+    let (h, done) = slow_harness(false, settings);
+    let o = opts("u", "t");
+    for i in 0..5 {
+        h.service
+            .create("notes", json!({"title": format!("n{i}")}), &o)
+            .await
+            .unwrap();
+    }
+    let stats = h.listener.stats();
+    assert_eq!((stats.pending, stats.dropped), (2, 3));
+    h.listener.flush().await;
+    assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(h.listener.stats().pending, 0);
+}
+
+#[tokio::test]
+async fn oversized_snapshots_are_shortened_then_marked_and_never_drop_the_entry() {
+    let settings = AuditSettings {
+        max_payload_bytes: 400,
+        ..AuditSettings::default()
+    };
+    let mut registry = TableRegistry::default();
+    registry.register_table(notes());
+    registry.register_table(audit_logs_table(IdType::Integer, Some("tenant_id")));
+    let store = InMemoryRecordStore::new();
+    let queue = InMemoryAuditQueue::new();
+    let listener =
+        LogRecordAuditListener::new(registry.clone(), settings.clone(), Arc::new(queue.clone()));
+    let audit = AuditLogService::new(store.clone(), registry.clone(), settings);
+    let service =
+        RecordService::new(store, registry).with_audit_observer(Arc::new(listener.clone()));
+    let o = opts("u1", "t1");
+    // One long value: shortened, entry kept.
+    service
+        .create("notes", json!({"title": "t", "body": "x".repeat(2000)}), &o)
+        .await
+        .unwrap();
+    // Many fields that stay big after shortening is not possible with 3 columns, so a huge
+    // title and body together exceed nothing once shortened; check the marker via persist.
+    listener.flush().await;
+    let jobs = queue.take_jobs();
+    let body = jobs[0].new_data.as_ref().unwrap()["body"].as_str().unwrap();
+    assert!(
+        body.len() < 300 && body.ends_with("...[truncated]"),
+        "{body}"
+    );
+    assert!(jobs[0].truncated);
+    assert_eq!(listener.stats().truncated_payloads, 1);
+    audit.persist(jobs[0].clone()).await.unwrap();
+    // A snapshot that cannot be shortened enough becomes the marker.
+    let mut job = jobs[0].clone();
+    let mut wide = serde_json::Map::new();
+    for i in 0..60 {
+        wide.insert(format!("f{i}"), json!("0123456789"));
+    }
+    job.new_data = Some(Value::Object(wide));
+    job.truncated = false;
+    audit.persist(job).await.unwrap();
+    let rows = service
+        .list(AUDIT_LOGS_TABLE, &[], &o, &Default::default())
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    let marked = rows
+        .iter()
+        .find(|row| row["new_data"]["_truncated"] == json!(true))
+        .expect("marker row");
+    assert!(marked["new_data"]["_original_bytes"].as_u64().unwrap() > 400);
+    assert_eq!(marked["metadata"]["payload_truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn restore_is_not_a_change_of_every_field_and_stays_out_of_timelines() {
+    let h = harness();
+    let o = opts("u1", "t1");
+    h.service
+        .create("notes", json!({"title": "a", "body": "b"}), &o)
+        .await
+        .unwrap();
+    h.service
+        .delete("notes", &json!(1), &o, None)
+        .await
+        .unwrap();
+    h.service.restore("notes", &json!(1), &o).await.unwrap();
+    h.listener.flush().await;
+    let jobs = h.queue.take_jobs();
+    assert!(jobs.last().unwrap().restored);
+    for job in jobs {
+        h.audit.persist(job).await.unwrap();
+    }
+    let rows = h
+        .service
+        .list(AUDIT_LOGS_TABLE, &[], &o, &Default::default())
+        .await
+        .unwrap()
+        .rows;
+    let restore = rows
+        .iter()
+        .find(|row| row["metadata"]["restored"] == json!(true))
+        .expect("restore entry");
+    assert_eq!(restore["metadata"]["field_changes"], json!({}));
+    assert_eq!(
+        restore["metadata"]["change_summary"]["total_fields_changed"],
+        json!(0)
+    );
+    assert_eq!(restore["recap"], json!("Restored Notes"));
+    // `title` changed once (the create); the restore adds nothing to its timeline.
+    let timeline = h
+        .audit
+        .field_timeline("notes", "1", "title", 50, Some("t1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeline.len(),
+        2,
+        "create + delete snapshot only: {timeline:?}"
+    );
+}
+
+#[tokio::test]
+async fn field_changes_carry_change_count_previous_change_and_previous_user() {
+    let h = harness();
+    let first = opts("u1", "t1");
+    let second = opts("u2", "t1");
+    h.service
+        .create("notes", json!({"title": "a"}), &first)
+        .await
+        .unwrap();
+    h.listener.flush().await;
+    for job in h.queue.take_jobs() {
+        h.audit.persist(job).await.unwrap();
+    }
+    for (who, title) in [(&first, "b"), (&second, "c")] {
+        h.service
+            .update("notes", &json!(1), json!({"title": title}), who, None)
+            .await
+            .unwrap();
+        h.listener.flush().await;
+        for job in h.queue.take_jobs() {
+            h.audit.persist(job).await.unwrap();
+        }
+    }
+    let rows = h
+        .service
+        .list(
+            AUDIT_LOGS_TABLE,
+            &[("sortby", "id"), ("order", "asc")],
+            &first,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .rows;
+    let change = |i: usize| rows[i]["metadata"]["field_changes"]["title"].clone();
+    // Create: first entry for the field.
+    assert_eq!(change(0)["change_count"], json!(1));
+    assert_eq!(change(0)["previous_change"], Value::Null);
+    // First update: counts on from the create entry, which was written by u1.
+    assert_eq!(change(1)["change_count"], json!(2));
+    assert_eq!(change(1)["previous_user"], json!("user_u1"));
+    assert!(!change(1)["previous_change"].is_null());
+    // Second update by u2: count 3, previous_user stays the first recorded one.
+    assert_eq!(change(2)["change_count"], json!(3));
+    assert_eq!(change(2)["previous_user"], json!("user_u1"));
+}
+
+#[tokio::test]
+async fn user_relation_helper_embeds_only_what_the_users_schema_exposes() {
+    use sp_api_rust::modules::audit::audit_logs_table_with_user;
+    let users = TableSchema::new("users")
+        .pms_name("user")
+        .hidden(["password"])
+        .column(ColumnDef::new("id", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("name", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("password", ColumnType::String).nullable(true));
+    let mut registry = TableRegistry::default();
+    registry.register_table(notes());
+    registry.register_table(users);
+    registry.register_table(audit_logs_table_with_user(
+        IdType::Integer,
+        Some("tenant_id"),
+        "users",
+    ));
+    let store = InMemoryRecordStore::new();
+    let settings = AuditSettings::default();
+    let audit = AuditLogService::new(store.clone(), registry.clone(), settings);
+    let service = RecordService::new(store, registry);
+    let o = opts("u1", "t1");
+    service
+        .create(
+            "users",
+            json!({"id": "u1", "name": "Ann", "password": "pw"}),
+            &WriteOptions::trusted(),
+        )
+        .await
+        .unwrap();
+    let job = AuditLogJob {
+        event: AuditEvent::Created,
+        entity_name: "notes".into(),
+        entity_type: "notes".into(),
+        entity_id: Some("1".into()),
+        old_data: None,
+        new_data: Some(json!({"id": 1, "title": "a"})),
+        subject: None,
+        recap: None,
+        tenant_id: Some("t1".into()),
+        user_id: Some("u1".into()),
+        ip_address: None,
+        user_agent: None,
+        request_id: None,
+        restored: false,
+        truncated: false,
+    };
+    audit.persist(job).await.unwrap();
+    let rows = service
+        .list(
+            AUDIT_LOGS_TABLE,
+            &[("select", "*,user(id,name,password)")],
+            &o,
+            &Default::default(),
+        )
+        .await;
+    let text = format!("{rows:?}");
+    assert!(!text.contains("\"pw\"") && !text.contains("pw\""), "{text}");
+    let rows = rows.expect("select on the user relation works").rows;
+    assert_eq!(rows[0]["user"]["name"], json!("Ann"));
+    assert!(rows[0]["user"].get("password").is_none());
 }

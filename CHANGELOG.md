@@ -17,6 +17,8 @@ Pre-1.0 minor release: it collects the breaking changes made since 0.1.0 while t
 - **`SpApiRegistry::table_names()` / `table_registry()`** (read from the container) now include the built-in tables the enabled features add (`sp_roles`, `sp_permissions`, `sp_audit_logs`, attachment and webhook tables). A host that iterates `table_names()` to build its own list, export or agent surface must filter them out (they are `mcp(false)` where sensitive).
 - **`PermissionService::flush()`** now also discards loads in flight (generation counter) and is documented as process-local.
 
+- **Audit/cache follow-ups (SPAPI-73).** `AuditLogJob` gained `restored` and `truncated` (serde-defaulted: old queued jobs still load; add them to struct literals). `AuditSettings` / `SpAuditConfig` gained `max_payload_bytes` and `max_pending` (struct literals need them; use `..Default::default()`). `AuditQueue::time_boxed` is a provided method (existing queues keep the 5 s limit; `SyncAuditQueue` is no longer cancellable). `QueryCacheStore::add` now has a default implementation built on `get` + `put`, so external stores written before it existed keep compiling; override it with an atomic set-if-absent when the backend has one. New: `LogRecordAuditListener::{stats, flush}`, `QueryCacheService::{flush_all, single_flight}`, `audit_logs_table_with_user`.
+
 ### Behavior changes
 
 - `sp_roles` follows PHP `Role`: default `guard_name` `api`, slug `key` unique per tenant (empty slug stays empty, as PHP), system roles cannot be deleted (`403`, before any `If-Match` check). `is_system` stays client-settable (PHP `$fillable`).

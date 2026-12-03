@@ -254,6 +254,15 @@ pub struct SpAuditConfig {
     /// PHP `audit.retention_days`; `0` keeps entries forever.
     #[env("SP_AUDIT_RETENTION_DAYS", default = 365)]
     pub retention_days: u32,
+    /// Largest serialized `old_data` / `new_data` kept per entry (Rust-only; PHP stores them
+    /// whole). A larger snapshot has its big values shortened and, if still over the limit,
+    /// is replaced by a `{"_truncated": true, "_original_bytes": n}` marker. `0` = no limit.
+    #[env("SP_AUDIT_MAX_PAYLOAD_BYTES", default = 65_536)]
+    pub max_payload_bytes: u64,
+    /// Most audit batches queued or running in this process at once (Rust-only backpressure);
+    /// beyond it a batch is dropped and counted (`AuditStats::dropped`). `0` = unlimited.
+    #[env("SP_AUDIT_MAX_PENDING", default = 1000)]
+    pub max_pending: u32,
     /// PHP `audit.entity_labels` (`table => label`).
     pub entity_labels: BTreeMap<String, String>,
     /// PHP `audit.main_field_labels` (`column => label`).
