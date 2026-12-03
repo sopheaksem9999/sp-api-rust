@@ -17,6 +17,8 @@ pub struct SpApiRegistry {
     table_registry: TableRegistry,
     rpc: RpcRegistry,
     access: AccessControl,
+    #[cfg(feature = "attachments")]
+    attachment_hooks: crate::modules::attachments::AttachmentHooks,
     #[cfg(feature = "audit")]
     audit_queue: Option<AuditQueueHandle>,
     #[cfg(feature = "audit")]
@@ -117,6 +119,78 @@ impl std::fmt::Debug for AuditQueueHandle {
 }
 
 impl SpApiRegistry {
+    /// Where attachment bytes go instead of the application's `laravel::storage` disks
+    /// (tests, hosts with their own store).
+    #[cfg(feature = "attachments")]
+    pub fn attachment_storage(
+        &mut self,
+        storage: impl crate::modules::attachments::AttachmentStorage + 'static,
+    ) -> &mut Self {
+        self.attachment_hooks.storage = Some(std::sync::Arc::new(storage));
+        self
+    }
+
+    /// The S3 (or compatible) driver for direct and multipart uploads. Without one these
+    /// endpoints answer `422` "not supported for this disk".
+    #[cfg(feature = "attachments")]
+    pub fn attachment_direct_driver(
+        &mut self,
+        driver: impl crate::modules::attachments::DirectUploadDriver + 'static,
+    ) -> &mut Self {
+        self.attachment_hooks.direct = Some(std::sync::Arc::new(driver));
+        self
+    }
+
+    /// The image codec used for upload and read-time resizing. Without one a request that
+    /// needs a resize answers `501`.
+    #[cfg(feature = "attachments")]
+    pub fn attachment_resizer(
+        &mut self,
+        resizer: impl crate::modules::attachments::ImageResizer + 'static,
+    ) -> &mut Self {
+        self.attachment_hooks.resizer = Some(std::sync::Arc::new(resizer));
+        self
+    }
+
+    /// Host policy for attaching to, reading and unlinking record attachments (PHP
+    /// `attachments.access.record_authorizer`); it can only refuse.
+    #[cfg(feature = "attachments")]
+    pub fn attachment_authorizer(
+        &mut self,
+        authorizer: impl crate::modules::attachments::AttachmentAuthorizer + 'static,
+    ) -> &mut Self {
+        self.attachment_hooks.authorizer = Some(std::sync::Arc::new(authorizer));
+        self
+    }
+
+    /// A named image size (PHP `attachments.image_sizes`).
+    #[cfg(feature = "attachments")]
+    pub fn attachment_image_size(
+        &mut self,
+        name: impl Into<String>,
+        size: crate::modules::attachments::ImageSize,
+    ) -> &mut Self {
+        self.attachment_hooks.image_sizes.insert(name.into(), size);
+        self
+    }
+
+    /// The HMAC key of upload tokens and preview signatures, instead of `APP_KEY`.
+    #[cfg(feature = "attachments")]
+    pub fn attachment_signing_key(&mut self, key: impl Into<Vec<u8>>) -> &mut Self {
+        self.attachment_hooks.signing_key = Some(key.into());
+        self
+    }
+
+    /// Replaces the module's clock (unix seconds). Tests only.
+    #[cfg(feature = "attachments")]
+    pub fn attachment_clock(
+        &mut self,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.attachment_hooks.clock = Some(std::sync::Arc::new(clock));
+        self
+    }
+
     /// Where audit jobs go instead of the application's `laravel::queue` (tests, hosts
     /// with their own queue).
     #[cfg(feature = "audit")]
@@ -336,6 +410,29 @@ fn with_audit_table(mut tables: TableRegistry, config: &Config) -> TableRegistry
     tables
 }
 
+/// With the `attachments` feature and `SpAttachmentsConfig::enabled`, the built-in
+/// `sp_attachments`, `sp_attachment_folders` and `sp_attachment_links` tables join the
+/// registry (PHP merges `config('attachments.tables')`). A host table of the same name wins.
+#[cfg(feature = "attachments")]
+fn with_attachment_tables(mut tables: TableRegistry, config: &Config) -> TableRegistry {
+    if !config
+        .section::<crate::config::SpAttachmentsConfig>()
+        .enabled
+    {
+        return tables;
+    }
+    let record = config.section::<SpRecordConfig>();
+    let tenant = record
+        .enable_tenant_id
+        .then_some(record.tenant_column.as_str());
+    for table in crate::modules::attachments::attachment_tables(tenant) {
+        if tables.get(&table.name).is_err() {
+            tables.register_table(table);
+        }
+    }
+    tables
+}
+
 /// With the `webhooks` feature and `SpWebhooksConfig::enabled`, the built-in `sp_webhook_*`
 /// tables join the registry (PHP merges `config('webhooks.tables')`). A host table of the
 /// same name wins.
@@ -398,6 +495,8 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let tables = with_audit_table(tables, app.config());
         #[cfg(feature = "webhooks")]
         let tables = with_webhook_tables(tables, app.config());
+        #[cfg(feature = "attachments")]
+        let tables = with_attachment_tables(tables, app.config());
         app.instance(self.registry.clone());
         app.instance(tables.clone());
         app.instance(self.meta_registry.clone());
@@ -495,6 +594,64 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 records = records
                     .with_webhook_observer(std::sync::Arc::new(trigger))
                     .with_webhook_guard(std::sync::Arc::new(WebhookWriteGuard::new(validator)));
+            }
+        }
+        #[cfg(feature = "attachments")]
+        {
+            use crate::modules::attachments::{
+                AttachmentRuntime, AttachmentSettings, AttachmentTrigger, LaravelDiskStorage,
+                clean_temp_attachments, register_rpc,
+            };
+            use laravel::time::ToSpan as _;
+            let config = app
+                .config()
+                .section::<crate::config::SpAttachmentsConfig>()
+                .clone();
+            if config.enabled {
+                let hooks = self.registry.attachment_hooks.clone();
+                let record = app.config().section::<SpRecordConfig>().clone();
+                let mut settings = AttachmentSettings::from_config(
+                    &config,
+                    &record,
+                    &app.config().app.url,
+                    app.config().app.key.as_deref(),
+                );
+                settings.image_sizes = hooks.image_sizes.clone();
+                if let Some(key) = &hooks.signing_key {
+                    settings.signing_key.clone_from(key);
+                }
+                let storage: std::sync::Arc<dyn crate::modules::attachments::AttachmentStorage> =
+                    hooks
+                        .storage
+                        .clone()
+                        .unwrap_or_else(|| std::sync::Arc::new(LaravelDiskStorage));
+                let mut runtime = AttachmentRuntime::new(settings, storage.clone());
+                runtime.direct = hooks.direct.clone();
+                runtime.resizer = hooks.resizer.clone();
+                runtime.authorizer = hooks.authorizer.clone();
+                if let Some(clock) = hooks.clock.clone() {
+                    runtime = runtime.with_clock(clock);
+                }
+                register_rpc(&mut rpc, &std::sync::Arc::new(runtime.clone()));
+                records.register_trigger(
+                    crate::modules::attachments::SP_ATTACHMENTS,
+                    std::sync::Arc::new(AttachmentTrigger::new(storage)),
+                );
+                app.instance(runtime);
+                app.commands()
+                    .add::<crate::modules::attachments::cleanup::CleanTempAttachments>();
+                // Expired temporary attachments are swept every five minutes.
+                app.ticks()
+                    .every(
+                        5.minutes(),
+                        |runtime: laravel::container::Inject<AttachmentRuntime>,
+                         records: laravel::container::Inject<
+                            RecordService<InMemoryRecordStore>,
+                        >| async move {
+                            let _ = clean_temp_attachments(&runtime, &records, false, None).await;
+                        },
+                    )
+                    .name("sp-api-rust.clean-temp-attachments");
             }
         }
         #[cfg(feature = "openapi")]

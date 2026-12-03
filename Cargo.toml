@@ -16,7 +16,7 @@ bulk = []
 permissions = []
 audit = []
 webhooks = []
-attachments = []
+attachments = ["dep:multer", "dep:uuid", "dep:subtle", "dep:infer"]
 realtime = []
 openapi = []
 mcp = []
@@ -53,6 +53,11 @@ hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
 futures-util = { version = "0.3", default-features = false }
+# Optional, `attachments` only: multipart parsing, ids, constant-time compare, magic-byte sniffing.
+multer = { version = "3", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+subtle = { version = "2", optional = true }
+infer = { version = "0.19", default-features = false, optional = true }
 
 [dev-dependencies]
 sp-api-rust = { path = ".", default-features = false, features = ["testing"] }
@@ -73,3 +78,7 @@ required-features = ["audit"]
 [[test]]
 name = "webhooks"
 required-features = ["webhooks"]
+
+[[test]]
+name = "attachments"
+required-features = ["attachments"]

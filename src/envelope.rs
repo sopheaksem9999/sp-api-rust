@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use laravel::axum::body::Bytes;
 use laravel::http::{IntoResponse, Json, Response};
 use laravel::time::Timestamp;
 use serde::Serialize;
@@ -80,6 +81,10 @@ pub struct ApiResponse<T: Serialize> {
     /// Extra response headers (e.g. `X-Total-Count`, `X-Cursor`); not part of the body.
     #[serde(skip)]
     headers: Vec<(String, String)>,
+    /// A raw (non-JSON) body that replaces the envelope: file downloads such as an
+    /// attachment `view`. `None` for every JSON response.
+    #[serde(skip)]
+    raw_body: Option<Bytes>,
 }
 
 impl<T: Serialize> ApiResponse<T> {
@@ -95,6 +100,7 @@ impl<T: Serialize> ApiResponse<T> {
             }),
             status: 200,
             headers: Vec::new(),
+            raw_body: None,
         }
     }
 
@@ -136,6 +142,13 @@ impl<T: Serialize> ApiResponse<T> {
         self
     }
 
+    /// Sends `body` as is instead of the JSON envelope (binary downloads). The caller sets
+    /// `Content-Type` and the rest of the headers with [`Self::with_header`].
+    pub fn with_raw_body(mut self, body: impl Into<Bytes>) -> Self {
+        self.raw_body = Some(body.into());
+        self
+    }
+
     /// Response headers added with [`Self::with_header`].
     pub fn headers(&self) -> &[(String, String)] {
         &self.headers
@@ -154,6 +167,9 @@ impl<T: Serialize> IntoResponse for ApiResponse<T> {
     fn into_response(mut self) -> Response {
         let status = self.status;
         let headers = std::mem::take(&mut self.headers);
+        if let Some(body) = self.raw_body.take() {
+            return body.with_status(status).with_headers(headers);
+        }
         Json(self).with_status(status).with_headers(headers)
     }
 }

@@ -853,6 +853,8 @@ fn http_app(queue: InMemoryWebhookQueue, sender: FakeWebhookSender) -> Applicati
     store.grant("hooks", "view:permission");
     store.grant("hooks", "view:role");
     store.grant("hooks", "view:audit_log");
+    // Likewise with `--features attachments`.
+    store.grant("hooks", "view:attachment");
     store.grant("viewer", "view:webhook");
     for perm in ["view:webhook", "create:webhook", "update:webhook"] {
         store.grant("nonote", perm);

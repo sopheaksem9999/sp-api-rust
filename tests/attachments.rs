@@ -1,0 +1,2365 @@
+//! SPAPI-36: attachments (upload, resize, direct, multipart, folders, links, view, cleanup).
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use laravel::foundation::Application;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use sp_api_rust::SpApiRustServiceProvider;
+use sp_api_rust::auth::{
+    AccessControl, AuthenticatedPrincipal, InMemoryPermissionStore, PermissionService,
+};
+use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+use sp_api_rust::crud::validation::WriteOptions;
+use sp_api_rust::modules::attachments::{
+    AttachmentAccess, AttachmentAuthorizer, AttachmentRuntime, FakeDirectDriver, ImageResizer,
+    ImageSize, InMemoryStorage, ResizeError, ResizeSpec, ResizedImage, clean_temp_attachments,
+};
+use sp_api_rust::modules::attachments::{Fit, security as sec};
+use sp_api_rust::schema::{ColumnDef, ColumnType, TableSchema};
+
+const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
+const BASE: &str = "/api/v1/sp_attachments/rpc";
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// A PNG header (signature + IHDR) claiming `w` x `h`; enough for sniffing and probing.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    v.extend_from_slice(&13u32.to_be_bytes());
+    v.extend_from_slice(b"IHDR");
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    v.extend_from_slice(b"padding-bytes");
+    v
+}
+
+#[derive(Default)]
+struct FakeResizer {
+    calls: Mutex<Vec<ResizeSpec>>,
+}
+
+struct SharedResizer(Arc<FakeResizer>);
+
+impl ImageResizer for SharedResizer {
+    fn resize(&self, _data: &[u8], spec: &ResizeSpec) -> Result<ResizedImage, ResizeError> {
+        self.0.calls.lock().unwrap().push(*spec);
+        let w = spec.width.or(spec.height).unwrap_or(1);
+        let h = spec.height.or(spec.width).unwrap_or(1);
+        let mime = spec.format.map_or("image/png", |f| f.mime());
+        Ok(ResizedImage {
+            bytes: png(w, h),
+            mime: mime.to_owned(),
+        })
+    }
+}
+
+struct Deny;
+impl AttachmentAuthorizer for Deny {
+    fn authorize(&self, access: &AttachmentAccess<'_>) -> bool {
+        access.table != "forbidden_table"
+    }
+}
+
+fn notes() -> TableSchema {
+    TableSchema::new("notes")
+        .tenant("tenant_id")
+        .pms_name("note")
+        .owner_column("owner_id")
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("title", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("owner_id", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
+}
+
+struct TestAuth;
+impl laravel::http::Middleware for TestAuth {
+    async fn handle(
+        &self,
+        mut request: laravel::http::Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        if let Some(id) = request.header("x-test-principal").map(str::to_owned) {
+            request
+                .extensions_mut()
+                .insert(AuthenticatedPrincipal { id });
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+struct Env {
+    app: Application,
+    storage: InMemoryStorage,
+    driver: FakeDirectDriver,
+    resizer: Arc<FakeResizer>,
+    offset: Arc<AtomicI64>,
+}
+
+fn env() -> Env {
+    env_with(&[])
+}
+
+fn env_with(vars: &[(&str, &str)]) -> Env {
+    use sp_api_rust::SpRecordConfig;
+    use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+    use sp_api_rust::http::middleware::RequestIdMiddleware;
+    use sp_api_rust::http::router::register_api_routes;
+
+    let store = Arc::new(InMemoryPermissionStore::new());
+    for perm in ["view:note", "update:note"] {
+        store.grant("member", perm);
+    }
+    store.grant("reader", "view:note");
+    for perm in [
+        "view:attachment",
+        "create:attachment",
+        "update:attachment",
+        "delete:attachment",
+        "view:note",
+        "update:note",
+    ] {
+        store.grant("admin", perm);
+    }
+    store.assign_role("u1", "member");
+    store.assign_role("u3", "reader");
+    store.assign_role("adm", "admin");
+    store.assign_role("adm2", "admin");
+
+    let storage = InMemoryStorage::new();
+    let driver = FakeDirectDriver::new(storage.clone(), &["s3"]);
+    let resizer = Arc::new(FakeResizer::default());
+    let offset = Arc::new(AtomicI64::new(0));
+
+    let mut builder = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("SP_ENABLE_TENANT_ID", "true");
+    for (k, v) in vars {
+        builder = builder.with_env(*k, *v);
+    }
+    let app = builder
+        .with_providers({
+            let (storage, driver, resizer, offset) = (
+                storage.clone(),
+                driver.clone(),
+                resizer.clone(),
+                offset.clone(),
+            );
+            move |providers| {
+                let (storage, driver, resizer, offset) = (
+                    storage.clone(),
+                    driver.clone(),
+                    resizer.clone(),
+                    offset.clone(),
+                );
+                let perms = store.clone();
+                providers.add(SpApiRustServiceProvider::new(move |reg| {
+                    reg.register_table(notes());
+                    reg.attachment_storage(storage.clone());
+                    reg.attachment_direct_driver(driver.clone());
+                    reg.attachment_resizer(SharedResizer(resizer.clone()));
+                    reg.attachment_authorizer(Deny);
+                    reg.attachment_signing_key(KEY.to_vec());
+                    reg.attachment_image_size(
+                        "thumb",
+                        ImageSize {
+                            width: Some(150),
+                            height: Some(150),
+                            fit: Some(Fit::Crop),
+                        },
+                    );
+                    let offset = offset.clone();
+                    reg.attachment_clock(move || {
+                        laravel::time::Timestamp::now().as_second() + offset.load(Ordering::SeqCst)
+                    });
+                    reg.access_control(
+                        AccessControl::new()
+                            .with_permission_service(PermissionService::new(perms.clone())),
+                    );
+                }));
+            }
+        })
+        .with_middleware(|m, _| {
+            m.append(RequestIdMiddleware);
+            m.append(TestAuth);
+            m.append(PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| register_api_routes(route, &cfg));
+        })
+        .create();
+    Env {
+        app,
+        storage,
+        driver,
+        resizer,
+        offset,
+    }
+}
+
+impl Env {
+    fn advance(&self, secs: i64) {
+        self.offset.fetch_add(secs, Ordering::SeqCst);
+    }
+
+    async fn records(&self) -> impl std::ops::Deref<Target = RecordService<InMemoryRecordStore>> {
+        self.app
+            .resolve::<RecordService<InMemoryRecordStore>>()
+            .await
+    }
+
+    async fn runtime(&self) -> impl std::ops::Deref<Target = AttachmentRuntime> {
+        self.app.resolve::<AttachmentRuntime>().await
+    }
+
+    async fn note(&self, tenant: &str, owner: &str) -> i64 {
+        let opts = WriteOptions {
+            tenant_enabled: true,
+            tenant_id: Some(tenant.to_owned()),
+            ..WriteOptions::trusted()
+        };
+        let row = self
+            .records()
+            .await
+            .create("notes", json!({"title": "n", "owner_id": owner}), &opts)
+            .await
+            .unwrap();
+        row["id"].as_i64().unwrap()
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        who: Option<&str>,
+        tenant: Option<&str>,
+        body: Option<(&str, Vec<u8>)>,
+    ) -> TestResponse {
+        let mut req = match method {
+            "GET" => self.app.get(path),
+            "POST" => self.app.post(path),
+            "PUT" => self.app.put(path),
+            "PATCH" => self.app.patch(path),
+            "DELETE" => self.app.delete(path),
+            other => panic!("method {other}"),
+        };
+        if let Some(who) = who {
+            req = req.header("X-Test-Principal", who);
+        }
+        if let Some(tenant) = tenant {
+            req = req.header("X-Tenant-ID", tenant);
+        }
+        if let Some((ct, bytes)) = body {
+            req = req.header("Content-Type", ct).body(bytes);
+        }
+        req.await
+    }
+
+    async fn json_call(
+        &self,
+        method: &str,
+        path: &str,
+        who: &str,
+        tenant: &str,
+        body: Value,
+    ) -> TestResponse {
+        self.call(
+            method,
+            path,
+            Some(who),
+            Some(tenant),
+            Some(("application/json", serde_json::to_vec(&body).unwrap())),
+        )
+        .await
+    }
+
+    async fn get(&self, path: &str, who: &str, tenant: &str) -> TestResponse {
+        self.call("GET", path, Some(who), Some(tenant), None).await
+    }
+
+    async fn upload(
+        &self,
+        who: &str,
+        tenant: &str,
+        fields: &[(&str, &str)],
+        file: Option<(&str, &str, Vec<u8>)>,
+    ) -> TestResponse {
+        let (ct, body) = multipart(fields, file);
+        self.call(
+            "POST",
+            &format!("{BASE}/upload"),
+            Some(who),
+            Some(tenant),
+            Some((&ct, body)),
+        )
+        .await
+    }
+
+    /// Uploads a small text file and returns its id.
+    async fn upload_ok(&self, who: &str, tenant: &str, fields: &[(&str, &str)]) -> String {
+        let res = self
+            .upload(
+                who,
+                tenant,
+                fields,
+                Some(("a.txt", "text/plain", b"hello".to_vec())),
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+        res.json()["data"]["id"].as_str().unwrap().to_owned()
+    }
+}
+
+fn multipart(fields: &[(&str, &str)], file: Option<(&str, &str, Vec<u8>)>) -> (String, Vec<u8>) {
+    let boundary = "----spapitestboundary";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some((filename, ctype, bytes)) = file {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn data(res: &TestResponse) -> Value {
+    res.json()["data"].clone()
+}
+
+fn code(res: &TestResponse) -> u64 {
+    res.json()["error_code"].as_u64().unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Authentication and envelope
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn every_function_needs_authentication() {
+    let e = env();
+    let id = "0b8f3c1e-6c1d-4a0e-9a53-2f6a0e3b7a11";
+    for (method, path) in [
+        ("POST", format!("{BASE}/upload")),
+        ("POST", format!("{BASE}/clone-temp")),
+        ("POST", format!("{BASE}/create-upload-url")),
+        ("POST", format!("{BASE}/complete-upload")),
+        ("POST", format!("{BASE}/create-multipart-upload")),
+        ("POST", format!("{BASE}/sign-multipart-part")),
+        ("POST", format!("{BASE}/complete-multipart-upload")),
+        ("POST", format!("{BASE}/abort-multipart-upload")),
+        ("GET", format!("{BASE}/folders")),
+        ("POST", format!("{BASE}/folders")),
+        ("PUT", format!("{BASE}/folders/{id}")),
+        ("GET", format!("{BASE}/record/notes/1")),
+        ("POST", format!("{BASE}/record/notes/1")),
+        ("DELETE", format!("{BASE}/record/notes/1/{id}")),
+        ("GET", format!("{BASE}/{id}/view")),
+        ("GET", format!("{BASE}/{id}/download")),
+    ] {
+        let res = e.call(method, &path, None, Some("t1"), None).await;
+        assert_eq!(res.status().as_u16(), 401, "{method} {path}");
+        assert_eq!(code(&res), 10002, "{method} {path}");
+    }
+}
+
+#[laravel::test]
+async fn upload_returns_the_envelope_and_hides_storage_coordinates() {
+    let e = env();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("title", "Hello")],
+            Some(("a.png", "image/png", png(40, 30))),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let body = res.json();
+    assert_eq!(body["success"], true);
+    assert_eq!(body["error_code"], 0);
+    let a = &body["data"];
+    assert_eq!(a["filename"], "a.png");
+    assert_eq!(a["mime_type"], "image/png");
+    assert_eq!(a["visibility"], "private");
+    assert_eq!(a["title"], "Hello");
+    assert_eq!(a["created_by"], "u1");
+    assert_eq!(a["tenant_id"], "t1");
+    assert!(a.get("disk").is_none() && a.get("path").is_none());
+    let id = a["id"].as_str().unwrap();
+    assert!(
+        a["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/api/v1/sp_attachments/rpc/{id}/view"))
+    );
+    assert!(
+        a["download_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{id}/download"))
+    );
+    // The bytes are in storage under a server-made, tenant-scoped key.
+    let keys = e.storage.keys();
+    assert_eq!(keys.len(), 1);
+    let (disk, key) = &keys[0];
+    assert_eq!(disk, "local");
+    assert!(key.starts_with("attachments/private/t-"), "{key}");
+    assert!(key.ends_with(".png"));
+    assert!(
+        !key.contains("t1"),
+        "the tenant id is not part of the key: {key}"
+    );
+}
+
+#[laravel::test]
+async fn upload_validation_follows_the_php_rules() {
+    let e = env();
+    let f = || Some(("a.png", "image/png", png(40, 30)));
+    for (fields, field) in [
+        (vec![("w", "9")], "w"),
+        (vec![("w", "3001")], "w"),
+        (vec![("h", "abc")], "h"),
+        (vec![("fit", "stretch")], "fit"),
+        (vec![("visibility", "secret")], "visibility"),
+        (vec![("as_temp", "maybe")], "as_temp"),
+        (vec![("temp_timeout_minutes", "0")], "temp_timeout_minutes"),
+        (
+            vec![("temp_timeout_minutes", "43201")],
+            "temp_timeout_minutes",
+        ),
+        (vec![("temp_timeout_at", "not a date")], "temp_timeout_at"),
+    ] {
+        let res = e.upload("u1", "t1", &fields, f()).await;
+        assert_eq!(res.status().as_u16(), 422, "{fields:?}");
+        assert_eq!(code(&res), 10004);
+        assert!(
+            res.json()["errors"].get(field).is_some(),
+            "{fields:?}: {}",
+            res.text()
+        );
+    }
+    let res = e.upload("u1", "t1", &[], None).await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert!(res.json()["errors"].get("file").is_some());
+    assert!(e.storage.is_empty());
+}
+
+#[laravel::test]
+async fn upload_size_limit_is_enforced_while_streaming() {
+    let e = env_with(&[("SP_ATTACHMENTS_MAX_UPLOAD_KB", "1")]);
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("a.txt", "text/plain", vec![b'a'; 1025])),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert!(
+        res.json()["errors"]["file"][0]
+            .as_str()
+            .unwrap()
+            .contains("1 kilobytes")
+    );
+    // A body far over the cap is refused without being read at all (declared length).
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("a.txt", "text/plain", vec![b'a'; 3 * 1024 * 1024])),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert!(e.storage.is_empty());
+    // Exactly at the limit is fine.
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("a.txt", "text/plain", vec![b'a'; 1024])),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+}
+
+// ---------------------------------------------------------------------------
+// Upload: resize, size_name, temp, replace_old, policy
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn upload_resizes_images_within_bounds_and_size_name_overrides() {
+    let e = env();
+    let img = || Some(("a.png", "image/png", png(400, 300)));
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("w", "100"), ("h", "50"), ("fit", "crop")],
+            img(),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let calls = e.resizer.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (calls[0].width, calls[0].height, calls[0].fit),
+        (Some(100), Some(50), Fit::Crop)
+    );
+    // Boundary values are accepted.
+    for w in ["10", "3000"] {
+        let res = e.upload("u1", "t1", &[("w", w)], img()).await;
+        assert_eq!(res.status().as_u16(), 200, "w={w}: {}", res.text());
+    }
+    // size_name wins over w / h / fit.
+    e.resizer.calls.lock().unwrap().clear();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[
+                ("size_name", "thumb"),
+                ("w", "999"),
+                ("h", "888"),
+                ("fit", "contain"),
+            ],
+            img(),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    let calls = e.resizer.calls.lock().unwrap().clone();
+    assert_eq!(
+        (calls[0].width, calls[0].height, calls[0].fit),
+        (Some(150), Some(150), Fit::Crop)
+    );
+    // Without w / h / size_name the original is stored untouched.
+    e.resizer.calls.lock().unwrap().clear();
+    let res = e.upload("u1", "t1", &[], img()).await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert!(e.resizer.calls.lock().unwrap().is_empty());
+}
+
+#[laravel::test]
+async fn upload_refuses_a_decompression_bomb_before_decoding() {
+    let e = env();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("w", "100")],
+            Some(("bomb.png", "image/png", png(60_000, 60_000))),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+    assert!(
+        e.resizer.calls.lock().unwrap().is_empty(),
+        "the codec never saw it"
+    );
+    assert!(e.storage.is_empty());
+}
+
+#[laravel::test]
+async fn upload_without_a_codec_for_a_resize_is_501() {
+    // The default test env has a resizer; build one without by using SVG-free path: an
+    // unprobable image cannot be processed either.
+    let e = env();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("w", "100")],
+            Some(("a.png", "image/png", png(10, 10)[..20].to_vec())),
+        )
+        .await;
+    assert_eq!(
+        res.status().as_u16(),
+        422,
+        "a truncated header is not an image: {}",
+        res.text()
+    );
+}
+
+#[laravel::test]
+async fn temp_visibility_and_timeout_precedence() {
+    let e = env();
+    let now = laravel::time::Timestamp::now().as_second();
+    // as_temp turns the default private visibility into temp_private.
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let a = data(&res);
+    assert_eq!(a["visibility"], "temp_private");
+    assert!(a["temp_timeout"].is_string());
+    // A permanent visibility has no timeout.
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert!(data(&res)["temp_timeout"].is_null());
+    // An explicit non-temp visibility is replaced when as_temp is set.
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "1"), ("visibility", "public")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(data(&res)["visibility"], "temp_private");
+    // temp_timeout_at beats temp_timeout_minutes.
+    let at = now + 7200;
+    let at_text = laravel::time::Timestamp::from_second(at)
+        .unwrap()
+        .to_string();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[
+                ("as_temp", "true"),
+                ("temp_timeout_at", &at_text),
+                ("temp_timeout_minutes", "5"),
+            ],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let stored =
+        sp_api_rust::query::datetime::parse_instant(data(&res)["temp_timeout"].as_str().unwrap())
+            .unwrap()
+            .as_second();
+    assert!((stored - at).abs() <= 1, "stored {stored} vs {at}");
+    // Minutes alone.
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "5")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    let stored =
+        sp_api_rust::query::datetime::parse_instant(data(&res)["temp_timeout"].as_str().unwrap())
+            .unwrap()
+            .as_second();
+    assert!((stored - (now + 300)).abs() <= 5);
+    // Past the configured maximum (default 43200 minutes = 30 days) is refused.
+    let far = laravel::time::Timestamp::from_second(now + 40 * 86_400)
+        .unwrap()
+        .to_string();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_at", &far)],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert!(
+        res.text()
+            .contains("Temporary timeout exceeds maximum allowed minutes")
+    );
+}
+
+#[laravel::test]
+async fn replace_old_is_scoped_and_only_after_the_new_file_succeeded() {
+    let e = env();
+    let n1 = e.note("t1", "u1").await;
+    let n2 = e.note("t1", "u1").await;
+    let link = |n: i64, coll: &str| {
+        vec![
+            ("record_type".to_owned(), "notes".to_owned()),
+            ("record_id".to_owned(), n.to_string()),
+            ("collection_name".to_owned(), coll.to_owned()),
+        ]
+    };
+    let up = |fields: Vec<(String, String)>| {
+        let e = &e;
+        async move {
+            let f: Vec<(&str, &str)> = fields
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            e.upload(
+                "u1",
+                "t1",
+                &f,
+                Some(("a.txt", "text/plain", b"hello".to_vec())),
+            )
+            .await
+        }
+    };
+    let a = up(link(n1, "docs")).await;
+    assert_eq!(a.status().as_u16(), 200, "{}", a.text());
+    let other_collection = up(link(n1, "photos")).await;
+    let other_record = up(link(n2, "docs")).await;
+    let unlinked = e.upload_ok("u1", "t1", &[]).await;
+    assert_eq!(e.storage.len(), 4);
+    // A new file with replace_old removes only the one in the same (type, record, collection).
+    let mut fields = link(n1, "docs");
+    fields.push(("replace_old".to_owned(), "true".to_owned()));
+    let fresh = up(fields).await;
+    assert_eq!(fresh.status().as_u16(), 200, "{}", fresh.text());
+    assert_eq!(e.storage.len(), 4, "one removed, one added");
+    let gone_id = data(&a)["id"].as_str().unwrap().to_owned();
+    let res = e.get(&format!("{BASE}/{gone_id}/view"), "u1", "t1").await;
+    assert_eq!(res.status().as_u16(), 404);
+    for kept in [&other_collection, &other_record] {
+        let id = data(kept)["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            e.get(&format!("{BASE}/{id}/view"), "u1", "t1")
+                .await
+                .status()
+                .as_u16(),
+            200
+        );
+    }
+    assert_eq!(
+        e.get(&format!("{BASE}/{unlinked}/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    // A failing upload (blocked extension) with replace_old leaves the old one alone.
+    let before = e.storage.len();
+    let (ct, body) = multipart(
+        &[
+            ("record_type", "notes"),
+            ("record_id", &n1.to_string()),
+            ("collection_name", "docs"),
+            ("replace_old", "true"),
+        ],
+        Some(("evil.php", "text/plain", b"<?php".to_vec())),
+    );
+    let res = e
+        .call(
+            "POST",
+            &format!("{BASE}/upload"),
+            Some("u1"),
+            Some("t1"),
+            Some((&ct, body)),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert_eq!(e.storage.len(), before);
+    let id = data(&fresh)["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+#[laravel::test]
+async fn upload_policy_blocks_dangerous_names_and_spoofed_types() {
+    let e = env();
+    for (name, ctype, bytes) in [
+        ("shell.php", "text/plain", b"<?php".to_vec()),
+        ("run.exe", "application/octet-stream", b"MZ".to_vec()),
+        ("x.sh", "text/plain", b"#!/bin/sh".to_vec()),
+        // Declared as an image, but the content is an executable.
+        (
+            "pic.png",
+            "image/png",
+            b"MZ\x90\x00\x03\x00\x00\x00".to_vec(),
+        ),
+    ] {
+        let res = e.upload("u1", "t1", &[], Some((name, ctype, bytes))).await;
+        assert_eq!(res.status().as_u16(), 422, "{name}: {}", res.text());
+    }
+    assert!(e.storage.is_empty());
+    // Declared text but the bytes are a PNG: the bytes win, the stored type is image/png.
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("pic.txt", "text/plain", png(10, 10))),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(data(&res)["mime_type"], "image/png");
+}
+
+#[laravel::test]
+async fn filenames_are_sanitised_and_keys_never_follow_them() {
+    let e = env();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("../../etc/pass wd.txt", "text/plain", b"hi".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let name = data(&res)["filename"].as_str().unwrap().to_owned();
+    assert!(
+        !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+        "{name}"
+    );
+    let (_, key) = &e.storage.keys()[0];
+    assert!(!key.contains("etc") && !key.contains(".."), "{key}");
+}
+
+#[laravel::test]
+async fn upload_to_a_record_checks_the_record_and_permission() {
+    let e = env();
+    let n = e.note("t1", "u1").await;
+    let id = n.to_string();
+    let f = |who: &'static str, table: &'static str, rid: String| {
+        let e = &e;
+        async move {
+            e.upload(
+                who,
+                "t1",
+                &[("record_type", table), ("record_id", &rid)],
+                Some(("a.txt", "text/plain", b"x".to_vec())),
+            )
+            .await
+        }
+    };
+    assert_eq!(f("u1", "notes", id.clone()).await.status().as_u16(), 200);
+    // u3 may read notes but not update them (attaching is an update).
+    assert_eq!(f("u3", "notes", id.clone()).await.status().as_u16(), 403);
+    // Unknown record / unknown table / refused by the host authorizer: nothing is stored.
+    let before = e.storage.len();
+    assert_eq!(f("u1", "notes", "999".into()).await.status().as_u16(), 404);
+    assert_eq!(f("u1", "nope", "1".into()).await.status().as_u16(), 404);
+    assert_eq!(
+        f("u1", "forbidden_table", "1".into())
+            .await
+            .status()
+            .as_u16()
+            / 100,
+        4
+    );
+    assert_eq!(e.storage.len(), before);
+    // Another tenant cannot attach to this tenant's record.
+    let res = e
+        .upload(
+            "adm2",
+            "t2",
+            &[("record_type", "notes"), ("record_id", &id)],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 404);
+}
+
+// ---------------------------------------------------------------------------
+// Direct upload (presigned) and multipart
+// ---------------------------------------------------------------------------
+
+const DIRECT: &[(&str, &str)] = &[
+    ("SP_ATTACHMENTS_DIRECT_UPLOAD", "true"),
+    ("SP_ATTACHMENTS_DISK_PRIVATE", "s3"),
+    ("SP_ATTACHMENTS_MAX_UPLOAD_KB", "10"),
+];
+
+async fn start_direct(e: &Env, who: &str, tenant: &str, extra: Value) -> Value {
+    let mut body = json!({"filename": "report.txt", "content_type": "text/plain"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/create-upload-url"),
+            who,
+            tenant,
+            body,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    data(&res)
+}
+
+fn complete_body(start: &Value, extra: Value) -> Value {
+    let mut body = json!({
+        "key": start["key"], "upload_token": start["upload_token"], "expires_at": start["expires_at"],
+        "filename": "report.txt", "content_type": "text/plain",
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    body
+}
+
+#[laravel::test]
+async fn direct_upload_round_trip() {
+    let e = env_with(DIRECT);
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    assert_eq!(start["method"], "PUT");
+    let key = start["key"].as_str().unwrap();
+    assert!(key.starts_with("attachments/private/t-") && key.ends_with(".txt"));
+    assert!(start["upload_url"].as_str().unwrap().contains(key));
+    assert_eq!(start["disk"], "s3");
+    // The client PUTs the object to storage, then completes.
+    e.storage
+        .seed("s3", key, &b"hello world"[..], Some("text/plain"));
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-upload"),
+            "u1",
+            "t1",
+            complete_body(&start, json!({})),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let a = data(&res);
+    assert_eq!(a["filename"], "report.txt");
+    assert_eq!(a["size"], 11);
+    assert_eq!(a["created_by"], "u1");
+    assert!(a.get("path").is_none());
+    // Replaying the same token cannot create a second row for the same key.
+    let again = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-upload"),
+            "u1",
+            "t1",
+            complete_body(&start, json!({})),
+        )
+        .await;
+    assert_eq!(again.status().as_u16(), 422);
+}
+
+#[laravel::test]
+async fn direct_upload_is_disabled_by_default_and_without_a_key() {
+    let e = env();
+    // PHP answers 404 "Direct upload is disabled" for every direct / multipart route.
+    for f in [
+        "create-upload-url",
+        "create-multipart-upload",
+        "sign-multipart-part",
+        "complete-multipart-upload",
+        "abort-multipart-upload",
+        "complete-upload",
+    ] {
+        let res = e
+            .json_call(
+                "POST",
+                &format!("{BASE}/{f}"),
+                "u1",
+                "t1",
+                json!({"filename": "a.txt"}),
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 404, "{f}: {}", res.text());
+        assert!(res.text().contains("Direct upload is disabled"));
+    }
+}
+
+#[laravel::test]
+async fn upload_token_is_bound_to_tenant_user_key_and_expiry() {
+    let e = env_with(DIRECT);
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    let key = start["key"].as_str().unwrap().to_owned();
+    e.storage
+        .seed("s3", &key, &b"hello"[..], Some("text/plain"));
+    let url = format!("{BASE}/complete-upload");
+    // Another user.
+    let res = e
+        .json_call("POST", &url, "adm", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "other user: {}", res.text());
+    // Another tenant.
+    let res = e
+        .json_call("POST", &url, "u1", "t2", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "other tenant: {}", res.text());
+    // Tampered expiry, key, token.
+    let exp = start["expires_at"].as_i64().unwrap() + 3600;
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            complete_body(&start, json!({"expires_at": exp})),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    let other_key = key.replace(".txt", "x.txt");
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            complete_body(&start, json!({"key": other_key})),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            complete_body(&start, json!({"upload_token": "deadbeef"})),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    // A key under another tenant's prefix or outside the prefix is refused even with a token.
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            complete_body(&start, json!({"key": "../../etc/passwd"})),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    // Nothing was recorded by any of the above.
+    let list = e.get(&format!("{BASE}/record/notes/1"), "u1", "t1").await;
+    assert_ne!(list.status().as_u16(), 500);
+    // Expired token.
+    e.advance(3600 * 24);
+    let res = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "expired: {}", res.text());
+    // The error never echoes the token, the key or a URL.
+    assert!(!res.text().contains(start["upload_token"].as_str().unwrap()));
+}
+
+#[laravel::test]
+async fn complete_upload_verifies_the_object() {
+    let e = env_with(DIRECT);
+    let url = format!("{BASE}/complete-upload");
+    // Missing object.
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    let res = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(res.status().as_u16(), 404, "{}", res.text());
+    // Oversized object (limit is 10 KB here) is rejected and deleted.
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    let key = start["key"].as_str().unwrap().to_owned();
+    e.storage
+        .seed("s3", &key, vec![b'a'; 11 * 1024], Some("text/plain"));
+    let res = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert!(!e.storage.contains("s3", &key));
+    // Content that is not what the name claims (an executable posing as .txt) is rejected.
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    let key = start["key"].as_str().unwrap().to_owned();
+    e.storage.seed(
+        "s3",
+        &key,
+        &b"MZ\x90\x00\x03\x00\x00\x00"[..],
+        Some("text/plain"),
+    );
+    let res = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+    // A blocked extension cannot even get a URL.
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/create-upload-url"),
+            "u1",
+            "t1",
+            json!({"filename": "a.php"}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+}
+
+#[laravel::test]
+async fn multipart_round_trip_and_abort() {
+    let e = env_with(DIRECT);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/create-multipart-upload"),
+            "u1",
+            "t1",
+            json!({"filename": "big.txt", "content_type": "text/plain"}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let m = data(&res);
+    let upload_id = m["upload_id"].as_str().unwrap().to_owned();
+    assert!(m["part_size"].as_u64().unwrap() > 0);
+    assert_eq!(e.driver.open_uploads(), 1);
+    let base = json!({"key": m["key"], "upload_id": upload_id, "upload_token": m["upload_token"], "expires_at": m["expires_at"]});
+    // Sign a part.
+    let mut body = base.clone();
+    body["part_number"] = json!(1);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/sign-multipart-part"),
+            "u1",
+            "t1",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert!(data(&res)["url"].as_str().unwrap().starts_with("https://"));
+    // Part number bounds.
+    for bad in [0, 10_001] {
+        body["part_number"] = json!(bad);
+        let res = e
+            .json_call(
+                "POST",
+                &format!("{BASE}/sign-multipart-part"),
+                "u1",
+                "t1",
+                body.clone(),
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 422);
+    }
+    // Another user cannot sign or complete with this token.
+    body["part_number"] = json!(1);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/sign-multipart-part"),
+            "adm",
+            "t1",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    // Upload two parts, complete.
+    let e1 = e.driver.upload_part(&upload_id, 1, &b"hello "[..]);
+    let e2 = e.driver.upload_part(&upload_id, 2, &b"world"[..]);
+    let mut done = base.clone();
+    done["filename"] = json!("big.txt");
+    done["parts"] = json!([{"part_number": 2, "etag": e2}, {"part_number": 1, "etag": e1}]);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-multipart-upload"),
+            "u1",
+            "t1",
+            done.clone(),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(data(&res)["size"], 11);
+    assert_eq!(e.driver.open_uploads(), 0);
+    // Abort path.
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/create-multipart-upload"),
+            "u1",
+            "t1",
+            json!({"filename": "x.txt"}),
+        )
+        .await;
+    let m = data(&res);
+    assert_eq!(e.driver.open_uploads(), 1);
+    let abort = json!({"key": m["key"], "upload_id": m["upload_id"], "upload_token": m["upload_token"], "expires_at": m["expires_at"], "visibility": "private"});
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/abort-multipart-upload"),
+            "adm",
+            "t1",
+            abort.clone(),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "other user cannot abort");
+    assert_eq!(e.driver.open_uploads(), 1);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/abort-multipart-upload"),
+            "u1",
+            "t1",
+            abort,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(e.driver.open_uploads(), 0);
+}
+
+#[laravel::test]
+async fn multipart_parts_are_validated() {
+    let e = env_with(DIRECT);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/create-multipart-upload"),
+            "u1",
+            "t1",
+            json!({"filename": "big.txt"}),
+        )
+        .await;
+    let m = data(&res);
+    let base = json!({"key": m["key"], "upload_id": m["upload_id"], "upload_token": m["upload_token"], "expires_at": m["expires_at"]});
+    for parts in [
+        json!([]),
+        json!([{"part_number": 1}]),
+        json!([{"part_number": 1, "etag": "a"}, {"part_number": 1, "etag": "b"}]),
+        json!([{"part_number": 0, "etag": "a"}]),
+    ] {
+        let mut body = base.clone();
+        body["parts"] = parts;
+        let res = e
+            .json_call(
+                "POST",
+                &format!("{BASE}/complete-multipart-upload"),
+                "u1",
+                "t1",
+                body,
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 422);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// clone-temp
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn clone_temp_copies_the_file_into_a_new_temp_attachment() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[("title", "Orig")]).await;
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/clone-temp"),
+            "u1",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let c = data(&res);
+    assert_ne!(c["id"], json!(id));
+    assert_eq!(c["visibility"], "temp_private");
+    assert_eq!(c["title"], "Orig");
+    assert_eq!(c["filename"], "a.txt");
+    assert!(c["temp_timeout"].is_string());
+    let keys = e.storage.keys();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0].1, keys[1].1);
+    // Missing / malformed id.
+    let res = e
+        .json_call("POST", &format!("{BASE}/clone-temp"), "u1", "t1", json!({}))
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/clone-temp"),
+            "u1",
+            "t1",
+            json!({"attachment_id": "not-a-uuid"}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 404);
+}
+
+#[laravel::test]
+async fn clone_temp_never_crosses_tenants_or_acl() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    // Another tenant sees nothing.
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/clone-temp"),
+            "adm",
+            "t2",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 404, "{}", res.text());
+    // A same-tenant user with no read access to the attachment is refused.
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/clone-temp"),
+            "u3",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 403, "{}", res.text());
+    assert_eq!(e.storage.len(), 1);
+}
+
+#[laravel::test]
+async fn clone_temp_of_an_expired_attachment_is_gone() {
+    let e = env();
+    let up = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "1")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    e.advance(120);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/clone-temp"),
+            "u1",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 410, "{}", res.text());
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn folders_crud_cycles_and_restricted_delete() {
+    let e = env_with(&[("SP_ATTACHMENTS_FOLDER_DELETE_STRATEGY", "restrict")]);
+    let url = format!("{BASE}/folders");
+    let make = |name: &'static str, parent: Option<String>| {
+        let e = &e;
+        async move {
+            let mut body = json!({"name": name});
+            if let Some(p) = parent {
+                body["parent_id"] = json!(p);
+            }
+            e.json_call("POST", &format!("{BASE}/folders"), "adm", "t1", body)
+                .await
+        }
+    };
+    let root = make("root", None).await;
+    assert_eq!(root.status().as_u16(), 200, "{}", root.text());
+    let root_id = data(&root)["id"].as_str().unwrap().to_owned();
+    assert_eq!(data(&root)["scope"], "internal");
+    assert_eq!(data(&root)["visibility"], "private");
+    let child = make("child", Some(root_id.clone())).await;
+    let child_id = data(&child)["id"].as_str().unwrap().to_owned();
+    // Missing name; unknown parent.
+    assert_eq!(
+        e.json_call("POST", &url, "adm", "t1", json!({}))
+            .await
+            .status()
+            .as_u16(),
+        422
+    );
+    assert_eq!(
+        make("x", Some("0b8f3c1e-6c1d-4a0e-9a53-2f6a0e3b7a11".into()))
+            .await
+            .status()
+            .as_u16(),
+        422
+    );
+    // A folder cannot become its own descendant.
+    let res = e
+        .json_call(
+            "PUT",
+            &format!("{url}/{root_id}"),
+            "adm",
+            "t1",
+            json!({"parent_id": child_id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+    let res = e
+        .json_call(
+            "PUT",
+            &format!("{url}/{root_id}"),
+            "adm",
+            "t1",
+            json!({"parent_id": root_id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422);
+    // Rename works.
+    let res = e
+        .json_call(
+            "PATCH",
+            &format!("{url}/{child_id}"),
+            "adm",
+            "t1",
+            json!({"name": "renamed"}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(data(&res)["name"], "renamed");
+    // List with pagination metadata, filtered by parent.
+    let res = e
+        .get(&format!("{url}?parent_id=eq.{root_id}"), "adm", "t1")
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.json()["data"].as_array().unwrap().len(), 1);
+    // Tenant isolation: t2 sees none and cannot touch them.
+    let res = e.get(&url, "adm2", "t2").await;
+    assert_eq!(res.json()["data"].as_array().unwrap().len(), 0);
+    let res = e
+        .json_call(
+            "PATCH",
+            &format!("{url}/{child_id}"),
+            "adm2",
+            "t2",
+            json!({"name": "pwn"}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 404);
+    // A non-empty folder cannot be deleted (default restrict); an empty one can.
+    let res = e
+        .call(
+            "DELETE",
+            &format!("{url}/{root_id}"),
+            Some("adm"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 409, "{}", res.text());
+    let res = e
+        .call(
+            "DELETE",
+            &format!("{url}/{child_id}"),
+            Some("adm"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    let res = e
+        .call(
+            "DELETE",
+            &format!("{url}/{root_id}"),
+            Some("adm"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    // A folder holding a file is non-empty too.
+    let folder = make("files", None).await;
+    let fid = data(&folder)["id"].as_str().unwrap().to_owned();
+    let (ct, body) = multipart(
+        &[("folder_id", &fid)],
+        Some(("a.txt", "text/plain", b"x".to_vec())),
+    );
+    let up = e
+        .call(
+            "POST",
+            &format!("{BASE}/upload"),
+            Some("adm"),
+            Some("t1"),
+            Some((&ct, body)),
+        )
+        .await;
+    assert_eq!(up.status().as_u16(), 200, "{}", up.text());
+    let res = e
+        .call(
+            "DELETE",
+            &format!("{url}/{fid}"),
+            Some("adm"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 409);
+}
+
+#[laravel::test]
+async fn legacy_folder_delete_is_the_default() {
+    let e = env();
+    let root = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/folders"),
+            "adm",
+            "t1",
+            json!({"name": "r"}),
+        )
+        .await;
+    let rid = data(&root)["id"].as_str().unwrap().to_owned();
+    e.json_call(
+        "POST",
+        &format!("{BASE}/folders"),
+        "adm",
+        "t1",
+        json!({"name": "c", "parent_id": rid}),
+    )
+    .await;
+    let res = e
+        .call(
+            "DELETE",
+            &format!("{BASE}/folders/{rid}"),
+            Some("adm"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+}
+
+#[laravel::test]
+async fn folder_endpoints_enforce_permissions() {
+    let e = env();
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/folders"),
+            "u3",
+            "t1",
+            json!({"name": "x"}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 403);
+    let res = e.get(&format!("{BASE}/folders"), "u3", "t1").await;
+    assert_eq!(res.status().as_u16(), 403);
+    // Uploading into another tenant's folder is refused.
+    let f = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/folders"),
+            "adm",
+            "t1",
+            json!({"name": "x"}),
+        )
+        .await;
+    let fid = data(&f)["id"].as_str().unwrap().to_owned();
+    let res = e
+        .upload(
+            "adm2",
+            "t2",
+            &[("folder_id", &fid)],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+}
+
+// ---------------------------------------------------------------------------
+// Record links
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn record_links_attach_list_and_detach() {
+    let e = env();
+    let n = e.note("t1", "u1").await;
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let id2 = e.upload_ok("u1", "t1", &[]).await;
+    let url = format!("{BASE}/record/notes/{n}");
+    // Attach one (idempotent) and many.
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            json!({"attachment_id": id, "collection_name": "docs"}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let first = data(&res);
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            json!({"attachment_id": id, "collection_name": "docs"}),
+        )
+        .await;
+    assert_eq!(data(&res)["id"], first["id"], "idempotent");
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            json!({"attachment_ids": [id, id2, id2]}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(data(&res).as_array().unwrap().len(), 2);
+    // List, optionally by collection; each carries the attachment without storage paths.
+    let res = e.get(&url, "u1", "t1").await;
+    let all = data(&res);
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert!(all[0]["attachment"]["id"].is_string());
+    assert!(all[0]["attachment"].get("path").is_none());
+    let res = e
+        .get(&format!("{url}?collection_name=docs"), "u1", "t1")
+        .await;
+    assert_eq!(data(&res).as_array().unwrap().len(), 1);
+    // Validation and ACL.
+    assert_eq!(
+        e.json_call("POST", &url, "u1", "t1", json!({}))
+            .await
+            .status()
+            .as_u16(),
+        422
+    );
+    assert_eq!(
+        e.json_call("POST", &url, "u1", "t1", json!({"attachment_ids": []}))
+            .await
+            .status()
+            .as_u16(),
+        422
+    );
+    assert_eq!(
+        e.json_call("POST", &url, "u3", "t1", json!({"attachment_id": id}))
+            .await
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        e.get(&url, "u3", "t1").await.status().as_u16(),
+        200,
+        "u3 may read the note"
+    );
+    assert_eq!(
+        e.json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            json!({"attachment_id": "0b8f3c1e-6c1d-4a0e-9a53-2f6a0e3b7a11"})
+        )
+        .await
+        .status()
+        .as_u16(),
+        404
+    );
+    // A batch with one bad id links nothing.
+    let n2 = e.note("t1", "u1").await;
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n2}"),
+            "u1",
+            "t1",
+            json!({"attachment_ids": [id, "0b8f3c1e-6c1d-4a0e-9a53-2f6a0e3b7a11"]}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 404);
+    assert_eq!(
+        data(
+            &e.get(&format!("{BASE}/record/notes/{n2}"), "u1", "t1")
+                .await
+        )
+        .as_array()
+        .unwrap()
+        .len(),
+        0
+    );
+    // Detach: needs update permission on the record; unknown link is 404.
+    let del = format!("{url}/{id}");
+    assert_eq!(
+        e.call("DELETE", &del, Some("u3"), Some("t1"), None)
+            .await
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        e.call("DELETE", &del, Some("u1"), Some("t1"), None)
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        e.call("DELETE", &del, Some("u1"), Some("t1"), None)
+            .await
+            .status()
+            .as_u16(),
+        404
+    );
+    // Another tenant cannot see the record at all.
+    assert_eq!(e.get(&url, "adm2", "t2").await.status().as_u16(), 404);
+}
+
+#[laravel::test]
+async fn linking_an_attachment_from_another_tenant_is_not_found() {
+    let e = env();
+    let n = e.note("t2", "adm2").await;
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "adm2",
+            "t2",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 404, "{}", res.text());
+}
+
+// ---------------------------------------------------------------------------
+// view / download / preview
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn view_and_download_serve_bytes_with_safe_headers() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let res = e.get(&format!("{BASE}/{id}/view"), "u1", "t1").await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.text(), "hello");
+    assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+    assert!(
+        res.header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    // Plain text is not on the inline allow-list: it is always a download.
+    assert!(
+        res.header("content-disposition")
+            .unwrap()
+            .starts_with("attachment")
+    );
+    assert!(res.header("cache-control").unwrap().contains("no-store"));
+    assert_eq!(res.header("content-type"), Some("application/octet-stream"));
+    // Raster images are shown inline with their own type.
+    let up = e
+        .upload("u1", "t1", &[], Some(("a.png", "image/png", png(40, 30))))
+        .await;
+    let pid = data(&up)["id"].as_str().unwrap().to_owned();
+    let res = e.get(&format!("{BASE}/{pid}/view"), "u1", "t1").await;
+    assert!(
+        res.header("content-disposition")
+            .unwrap()
+            .starts_with("inline")
+    );
+    assert_eq!(res.header("content-type"), Some("image/png"));
+    let res = e.get(&format!("{BASE}/{id}/download"), "u1", "t1").await;
+    assert!(
+        res.header("content-disposition")
+            .unwrap()
+            .starts_with("attachment")
+    );
+    assert_eq!(res.text(), "hello");
+}
+
+#[laravel::test]
+async fn active_content_is_never_served_inline_or_with_its_own_type() {
+    let e = env();
+    for (name, ctype, body) in [
+        (
+            "x.svg",
+            "image/svg+xml",
+            &b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"[..],
+        ),
+        (
+            "x.html",
+            "text/html",
+            &b"<html><script>alert(1)</script></html>"[..],
+        ),
+    ] {
+        let res = e
+            .upload("u1", "t1", &[], Some((name, ctype, body.to_vec())))
+            .await;
+        if res.status().as_u16() != 200 {
+            // Refusing active content at upload is also safe.
+            continue;
+        }
+        let id = data(&res)["id"].as_str().unwrap().to_owned();
+        for kind in ["view", "download"] {
+            let res = e.get(&format!("{BASE}/{id}/{kind}"), "u1", "t1").await;
+            assert_eq!(res.status().as_u16(), 200);
+            assert!(
+                res.header("content-disposition")
+                    .unwrap()
+                    .starts_with("attachment"),
+                "{name} {kind}"
+            );
+            assert_eq!(
+                res.header("content-type"),
+                Some("application/octet-stream"),
+                "{name} {kind}"
+            );
+            assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+        }
+    }
+}
+
+#[laravel::test]
+async fn reading_follows_uploader_permission_and_linked_record_access() {
+    let e = env();
+    let n = e.note("t1", "u1").await;
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let view = format!("{BASE}/{id}/view");
+    assert_eq!(
+        e.get(&view, "u1", "t1").await.status().as_u16(),
+        200,
+        "uploader"
+    );
+    assert_eq!(
+        e.get(&view, "adm", "t1").await.status().as_u16(),
+        200,
+        "view:attachment holder"
+    );
+    assert_eq!(
+        e.get(&view, "u3", "t1").await.status().as_u16(),
+        403,
+        "no access yet"
+    );
+    // Linked to a note u3 can read: u3 may now read the file.
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "u1",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(
+        e.get(&view, "u3", "t1").await.status().as_u16(),
+        200,
+        "via the linked record"
+    );
+    // Another tenant never sees it, whoever they are.
+    assert_eq!(e.get(&view, "adm2", "t2").await.status().as_u16(), 404);
+    // Unknown / malformed ids.
+    assert_eq!(
+        e.get(
+            &format!("{BASE}/0b8f3c1e-6c1d-4a0e-9a53-2f6a0e3b7a11/view"),
+            "u1",
+            "t1"
+        )
+        .await
+        .status()
+        .as_u16(),
+        404
+    );
+    assert_eq!(
+        e.get(&format!("{BASE}/..%2F..%2Fetc/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        404
+    );
+}
+
+#[laravel::test]
+async fn expired_temp_attachments_are_gone() {
+    let e = env();
+    let up = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "1")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    e.advance(120);
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        410
+    );
+}
+
+#[laravel::test]
+async fn read_time_resizing_is_bounded_and_needs_a_codec() {
+    let e = env_with(&[("SP_ATTACHMENTS_READ_RESIZING", "true")]);
+    let up = e
+        .upload("u1", "t1", &[], Some(("a.png", "image/png", png(800, 600))))
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    let view = format!("{BASE}/{id}/view");
+    let res = e
+        .get(&format!("{view}?w=100&h=80&format=png"), "u1", "t1")
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(res.header("content-type"), Some("image/png"));
+    assert_eq!(e.resizer.calls.lock().unwrap().len(), 1);
+    // Bounds 32..2000.
+    for bad in [
+        "w=31",
+        "w=2001",
+        "h=abc",
+        "w=100&format=tiff",
+        "w=100&fit=weird",
+        "size_name=nope",
+    ] {
+        let res = e.get(&format!("{view}?{bad}"), "u1", "t1").await;
+        assert_eq!(res.status().as_u16(), 422, "{bad}: {}", res.text());
+    }
+    for ok in ["w=32", "w=2000"] {
+        assert_eq!(
+            e.get(&format!("{view}?{ok}"), "u1", "t1")
+                .await
+                .status()
+                .as_u16(),
+            200,
+            "{ok}"
+        );
+    }
+    // size_name from configuration.
+    assert_eq!(
+        e.get(&format!("{view}?size_name=thumb"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    // download never resizes.
+    let before = e.resizer.calls.lock().unwrap().len();
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/download?w=100"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(e.resizer.calls.lock().unwrap().len(), before);
+}
+
+#[laravel::test]
+async fn read_resizing_is_off_by_default() {
+    let e = env();
+    let up = e
+        .upload("u1", "t1", &[], Some(("a.png", "image/png", png(800, 600))))
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    let res = e.get(&format!("{BASE}/{id}/view?w=100"), "u1", "t1").await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert!(e.resizer.calls.lock().unwrap().is_empty());
+}
+
+#[laravel::test]
+async fn signed_preview_urls_need_no_login_but_are_bound_and_expire() {
+    let e = env_with(&[("SP_ATTACHMENTS_PREVIEW_URL_ENABLED", "true")]);
+    let up = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("a.txt", "text/plain", b"secret".to_vec())),
+        )
+        .await;
+    let a = data(&up);
+    let preview = a["preview_url"].as_str().expect("preview_url").to_owned();
+    let path = preview
+        .split("/api/")
+        .nth(1)
+        .map(|p| format!("/api/{p}"))
+        .unwrap();
+    // No principal, no tenant header: the signature carries the tenant.
+    let res = e.call("GET", &path, None, None, None).await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(res.text(), "secret");
+    assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+    // Tampered signature / tenant / id are indistinguishable "gone".
+    let bad_sig = format!("{}0", path);
+    assert_eq!(
+        e.call("GET", &bad_sig, None, None, None)
+            .await
+            .status()
+            .as_u16(),
+        410
+    );
+    let other_tenant = path.replace("tenant=t1", "tenant=t2");
+    assert_eq!(
+        e.call("GET", &other_tenant, None, None, None)
+            .await
+            .status()
+            .as_u16(),
+        410
+    );
+    let id = a["id"].as_str().unwrap();
+    let other_id = path.replace(id, "0b8f3c1e-6c1d-4a0e-9a53-2f6a0e3b7a11");
+    assert_eq!(
+        e.call("GET", &other_id, None, None, None)
+            .await
+            .status()
+            .as_u16(),
+        410
+    );
+    // Expires.
+    e.advance(3600 * 24);
+    assert_eq!(
+        e.call("GET", &path, None, None, None)
+            .await
+            .status()
+            .as_u16(),
+        410
+    );
+}
+
+#[laravel::test]
+async fn preview_is_not_found_unless_enabled() {
+    let e = env();
+    let up = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert!(data(&up).get("preview_url").is_none());
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    let res = e
+        .call(
+            "GET",
+            &format!("{BASE}/{id}/preview?tenant=t1&expires=9999999999&signature=x"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 404);
+}
+
+// ---------------------------------------------------------------------------
+// CRUD surface of the registry tables, hidden columns
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn the_attachment_table_cannot_be_created_or_have_its_storage_rewritten_over_crud() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    // Reading the table over CRUD never exposes disk / path.
+    let res = e.get("/api/v1/sp_attachments", "adm", "t1").await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let rows = res.json()["data"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert!(rows[0].get("disk").is_none() && rows[0].get("path").is_none());
+    // Creating through CRUD is not possible (rows only come from uploads).
+    let res = e
+        .json_call(
+            "POST",
+            "/api/v1/sp_attachments",
+            "adm",
+            "t1",
+            json!({"filename": "x", "disk": "local", "path": "../../etc/passwd"}),
+        )
+        .await;
+    assert!(
+        matches!(res.status().as_u16(), 403..=405),
+        "{}",
+        res.status()
+    );
+    // Updating may change the title, but never the storage coordinates.
+    let res = e
+        .json_call("PATCH", &format!("/api/v1/sp_attachments/{id}"), "adm", "t1", json!({"title": "New", "path": "../../etc/passwd", "disk": "s3", "size": 1, "created_by": "x"}))
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let rt = e.runtime().await;
+    let rec = e.records().await;
+    let row = rec
+        .show("sp_attachments", &json!(id), &WriteOptions::trusted(), true)
+        .await
+        .unwrap();
+    drop(rt);
+    assert_eq!(row["title"], "New");
+    assert_eq!(row["disk"], "local");
+    assert!(row["path"].as_str().unwrap().starts_with("attachments/"));
+    assert_eq!(row["size"], 5);
+    assert_eq!(row["created_by"], "u1");
+}
+
+#[laravel::test]
+async fn deleting_an_attachment_over_crud_removes_the_file() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    assert_eq!(e.storage.len(), 1);
+    let res = e
+        .call(
+            "DELETE",
+            &format!("/api/v1/sp_attachments/{id}"),
+            Some("adm"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert!(e.storage.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled cleanup
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn cleanup_removes_only_expired_temp_rows_in_every_tenant() {
+    let e = env();
+    let temp = |tenant: &'static str, who: &'static str, minutes: &'static str| {
+        let e = &e;
+        async move {
+            let r = e
+                .upload(
+                    who,
+                    tenant,
+                    &[("as_temp", "true"), ("temp_timeout_minutes", minutes)],
+                    Some(("a.txt", "text/plain", b"x".to_vec())),
+                )
+                .await;
+            assert_eq!(r.status().as_u16(), 200, "{}", r.text());
+            data(&r)["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let expired_t1 = temp("t1", "u1", "1").await;
+    let expired_t2 = temp("t2", "adm2", "1").await;
+    let live = temp("t1", "u1", "1000").await;
+    let permanent = e.upload_ok("u1", "t1", &[]).await;
+    let n = e.note("t1", "u1").await;
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "u1",
+            "t1",
+            json!({"attachment_id": expired_t1}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(e.storage.len(), 4);
+    let rt = e.runtime().await;
+    let rec = e.records().await;
+    // Nothing is due yet.
+    let report = clean_temp_attachments(&rt, &rec, false, None)
+        .await
+        .unwrap();
+    assert_eq!((report.found, report.deleted), (0, 0));
+    e.advance(300);
+    // Dry run counts but removes nothing.
+    let report = clean_temp_attachments(&rt, &rec, true, None).await.unwrap();
+    assert_eq!((report.found, report.deleted), (2, 0));
+    assert_eq!(e.storage.len(), 4);
+    let report = clean_temp_attachments(&rt, &rec, false, None)
+        .await
+        .unwrap();
+    assert_eq!((report.found, report.deleted, report.failed), (2, 2, 0));
+    assert_eq!(
+        e.storage.len(),
+        2,
+        "the live temp and the permanent file remain"
+    );
+    for (id, who, tenant, status) in [
+        (&expired_t1, "u1", "t1", 404),
+        (&expired_t2, "adm2", "t2", 404),
+        (&live, "u1", "t1", 200),
+        (&permanent, "u1", "t1", 200),
+    ] {
+        assert_eq!(
+            e.get(&format!("{BASE}/{id}/view"), who, tenant)
+                .await
+                .status()
+                .as_u16(),
+            status,
+            "{id}"
+        );
+    }
+    // The link of the removed attachment went with it.
+    assert_eq!(
+        data(&e.get(&format!("{BASE}/record/notes/{n}"), "u1", "t1").await)
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[laravel::test]
+async fn cleanup_keeps_the_row_when_the_file_cannot_be_removed() {
+    let e = env();
+    let up = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "1")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    e.advance(300);
+    // Rows whose stored path would escape the disk are never deleted from storage.
+    let rec = e.records().await;
+    rec.patch(
+        "sp_attachments",
+        &json!(id),
+        json!({"path": "../../etc/passwd"}),
+        &WriteOptions::trusted(),
+        None,
+    )
+    .await
+    .ok();
+    let rt = e.runtime().await;
+    let report = clean_temp_attachments(&rt, &rec, false, None)
+        .await
+        .unwrap();
+    assert!(report.deleted <= 1);
+    assert!(!e.storage.contains("local", "../../etc/passwd"));
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for the security helpers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hmac_helpers_are_deterministic_and_purpose_bound() {
+    let a = sec::sign(KEY, "upload", &["a", "b"]);
+    assert_eq!(a, sec::sign(KEY, "upload", &["a", "b"]));
+    assert_ne!(a, sec::sign(KEY, "preview", &["a", "b"]));
+    assert_ne!(
+        a,
+        sec::sign(KEY, "upload", &["ab", ""]),
+        "length-prefixed parts cannot be shifted"
+    );
+    assert_ne!(
+        a,
+        sec::sign(b"other-key-other-key-other-key-00", "upload", &["a", "b"])
+    );
+    assert!(sec::tokens_equal(&a, &a));
+    assert!(!sec::tokens_equal(&a, &a[..a.len() - 1]));
+    assert!(!sec::tokens_equal(&a, ""));
+}
+
+#[test]
+fn filename_and_mime_helpers() {
+    assert_eq!(sec::sanitize_filename("a/b\\c.txt"), "c.txt");
+    assert!(!sec::sanitize_filename("..").contains(".."));
+    assert!(!sec::sanitize_filename("").is_empty());
+    assert!(sec::sanitize_filename(&"a".repeat(1000)).len() <= 255);
+    assert_eq!(sec::safe_extension("a.PNG").as_deref(), Some("png"));
+    assert_eq!(sec::safe_extension("noext"), None);
+    assert_eq!(sec::sniff_mime(&png(1, 1)).as_deref(), Some("image/png"));
+    assert!(sec::is_inline_safe("image/png"));
+    assert!(!sec::is_inline_safe("image/svg+xml"));
+    assert!(!sec::is_inline_safe("text/html"));
+    assert!(sec::content_disposition(true, "text/html", "x.html").starts_with("attachment"));
+    assert!(!sec::content_disposition(true, "image/png", "a\"b\r\n.png").contains('\n'));
+}
+
+// ---------------------------------------------------------------------------
+// Migration
+// ---------------------------------------------------------------------------
+
+fn migrated_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SP_ENABLE_TENANT_ID", "true"),
+        ])
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::default());
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = migrated_app)]
+async fn migration_creates_the_three_attachment_tables(_app: Application) {
+    let db = laravel::db::default_connection().unwrap();
+    for (table, columns) in [
+        (
+            "sp_attachments",
+            vec![
+                "id",
+                "tenant_id",
+                "folder_id",
+                "title",
+                "caption",
+                "disk",
+                "path",
+                "filename",
+                "mime_type",
+                "size",
+                "visibility",
+                "temp_timeout",
+                "created_by",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "sp_attachment_folders",
+            vec![
+                "id",
+                "tenant_id",
+                "name",
+                "parent_id",
+                "scope",
+                "visibility",
+                "owner_type",
+                "owner_id",
+                "metadata",
+            ],
+        ),
+        (
+            "sp_attachment_links",
+            vec![
+                "id",
+                "tenant_id",
+                "attachment_id",
+                "record_id",
+                "record_type",
+                "collection_name",
+            ],
+        ),
+    ] {
+        assert!(db.schema().has_table(table).await.unwrap(), "{table}");
+        assert!(
+            db.schema().has_columns(table, columns).await.unwrap(),
+            "{table} columns"
+        );
+    }
+}

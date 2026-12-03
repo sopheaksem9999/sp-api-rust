@@ -1,0 +1,2056 @@
+//! The `sp_attachments` functions (PHP `AttachmentUploadController`).
+
+use laravel::axum::body::Bytes;
+use laravel::time::Timestamp;
+use serde_json::{Map, Value, json};
+
+use super::form::{Input, UploadedFile, Validator};
+use super::image::{Fit, ImageFormat, ResizeSpec, probe_dimensions, within_pixel_cap};
+use super::multipart::PartEtag;
+use super::security::{
+    UploadReject, UploadTokenClaims, classify_upload, file_headers, issue_upload_token,
+    safe_extension, sanitize_filename, verify_preview, verify_upload_token,
+};
+use super::storage::{StorageError, generate_key, is_valid_key};
+use super::{
+    AttachmentAccess, AttachmentRuntime, SP_ATTACHMENT_FOLDERS, SP_ATTACHMENT_LINKS,
+    SP_ATTACHMENTS, TargetAction, VISIBILITIES, is_temp_visibility,
+};
+use crate::auth::{Action, AuthenticatedPrincipal, forbidden, unauthenticated};
+use crate::crud::sanitize::sanitize_record;
+use crate::crud::service::ListOptions;
+use crate::crud::validation::WriteOptions;
+use crate::error::{HttpErrorCode, SpApiError};
+use crate::http::handlers::records::parse_path_id;
+use crate::modules::rpc::{JsonReply, RawReply, RpcContext};
+use crate::query::datetime::format_instant;
+
+type Rt = AttachmentRuntime;
+type Res<T> = Result<T, SpApiError>;
+
+// ---------------------------------------------------------------------------
+// Errors and small helpers
+// ---------------------------------------------------------------------------
+
+fn rejected(message: impl Into<String>) -> SpApiError {
+    SpApiError::new(422, HttpErrorCode::InvalidRequest, message)
+}
+
+fn not_found(message: impl Into<String>) -> SpApiError {
+    SpApiError::new(404, HttpErrorCode::ResourceNotFound, message)
+}
+
+fn conflict(message: impl Into<String>) -> SpApiError {
+    SpApiError::new(409, HttpErrorCode::GeneralError, message)
+}
+
+fn gone(message: impl Into<String>) -> SpApiError {
+    SpApiError::new(410, HttpErrorCode::GeneralError, message)
+}
+
+fn unavailable(message: impl Into<String>) -> SpApiError {
+    SpApiError::new(501, HttpErrorCode::GeneralError, message)
+}
+
+fn server_error() -> SpApiError {
+    SpApiError::new(
+        500,
+        HttpErrorCode::InternalServerError,
+        "The server could not complete the request.",
+    )
+}
+
+fn storage_error(error: &StorageError) -> SpApiError {
+    match error {
+        StorageError::NotFound => not_found("File not found on disk"),
+        StorageError::TooLarge => rejected("The file is too large."),
+        StorageError::Failed => server_error(),
+    }
+}
+
+fn principal(ctx: &RpcContext) -> Res<AuthenticatedPrincipal> {
+    ctx.user
+        .as_ref()
+        .map(|user| AuthenticatedPrincipal {
+            id: user.id.clone(),
+        })
+        .ok_or_else(unauthenticated)
+}
+
+/// The caller's own options: tenant, own-records scope, userstamp.
+fn caller_opts(ctx: &RpcContext) -> WriteOptions {
+    ctx.write_options()
+}
+
+/// Internal reads and writes: tenant scoped but not narrowed to the caller's own rows (the
+/// handlers do their own access decision first).
+fn tenant_opts(ctx: &RpcContext) -> WriteOptions {
+    WriteOptions {
+        scope_own_records: false,
+        ..ctx.write_options()
+    }
+}
+
+fn valid_uuid(value: &str) -> bool {
+    value.len() == 36 && uuid::Uuid::parse_str(value).is_ok()
+}
+
+/// A storage path read back from a row: relative, no `..`, no NUL, no backslash.
+pub(super) fn is_safe_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains(['\0', '\\'])
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn s(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn row_id(row: &Value) -> Res<String> {
+    row.get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(server_error)
+}
+
+async fn find_row(
+    ctx: &RpcContext,
+    table: &str,
+    id: Value,
+    opts: &WriteOptions,
+) -> Res<Option<Value>> {
+    match ctx.records().show(table, &id, opts, false).await {
+        Ok(row) => Ok(Some(row)),
+        Err(e) if e.status() == 404 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Every row of `table` matching `filters`, following the cursor (rows are sanitised: hidden
+/// columns are absent, so callers needing them `find_row` the id afterwards).
+async fn list_rows(
+    ctx: &RpcContext,
+    table: &str,
+    filters: &[(&str, String)],
+    opts: &WriteOptions,
+) -> Res<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut cursor = String::new();
+    for _ in 0..200 {
+        let mut params: Vec<(&str, &str)> = filters.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        params.push(("per_page", "500"));
+        params.push(("skip_total", "true"));
+        if !cursor.is_empty() {
+            params.push(("cursor", cursor.as_str()));
+        }
+        let page = ctx
+            .records()
+            .list(table, &params, opts, &ListOptions::default())
+            .await?;
+        let next = page.x_cursor.clone();
+        out.extend(page.rows);
+        if next.is_empty() {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(out)
+}
+
+fn eq(value: &str) -> String {
+    format!("eq.{value}")
+}
+
+fn attachment_json(rt: &Rt, ctx: &RpcContext, row: Value) -> Value {
+    let id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let visibility = s(&row, "visibility");
+    let tenant = rt
+        .settings
+        .tenant_column
+        .as_deref()
+        .map(|col| s(&row, col))
+        .unwrap_or_default();
+    let mut out = match ctx.records().registry().get(SP_ATTACHMENTS) {
+        Ok(schema) => sanitize_record(row, schema, ctx.records().registry()),
+        Err(_) => row,
+    };
+    if let Some(map) = out.as_object_mut() {
+        // The coordinates of the file in storage never leave the server.
+        map.remove("disk");
+        map.remove("path");
+        map.insert(
+            "download_url".to_owned(),
+            Value::String(rt.settings.attachment_url(&id, "download")),
+        );
+        map.insert(
+            "url".to_owned(),
+            Value::String(rt.settings.attachment_url(&id, "view")),
+        );
+        let previewable = rt.settings.preview_url_enabled
+            && !rt.settings.signing_key.is_empty()
+            && visibility != "public"
+            && (visibility != "temp_public" || rt.settings.protect_temp_public_via_download);
+        if previewable {
+            let expires = rt.now()
+                + i64::try_from(rt.settings.preview_url_ttl_seconds).unwrap_or(i64::MAX / 4);
+            let signature =
+                super::security::preview_signature(&rt.settings.signing_key, &id, &tenant, expires);
+            map.insert(
+                "preview_url".to_owned(),
+                Value::String(format!(
+                    "{}?tenant={}&expires={expires}&signature={signature}",
+                    rt.settings.attachment_url(&id, "preview"),
+                    percent_encode(&tenant),
+                )),
+            );
+        }
+    }
+    out
+}
+
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn sanitize_row(ctx: &RpcContext, table: &str, row: Value) -> Value {
+    match ctx.records().registry().get(table) {
+        Ok(schema) => sanitize_record(row, schema, ctx.records().registry()),
+        Err(_) => row,
+    }
+}
+
+fn require_signing_key(rt: &Rt) -> Res<()> {
+    if rt.settings.signing_key.is_empty() {
+        return Err(server_error());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Authorization
+// ---------------------------------------------------------------------------
+
+/// Whether the caller may touch the attachments of record `table`/`record_id`: the host
+/// authorizer, the table permission pipeline (`read`, or `update` to link/unlink) and the
+/// record itself (tenant, own-records). `403` before `404`, as in PHP.
+async fn authorize_target(
+    rt: &Rt,
+    ctx: &RpcContext,
+    action: TargetAction,
+    table: &str,
+    record_id: &str,
+) -> Res<()> {
+    let principal = principal(ctx)?;
+    if let Some(authorizer) = &rt.authorizer
+        && !authorizer.authorize(&AttachmentAccess {
+            principal: &principal.id,
+            action,
+            table,
+            record_id,
+            tenant: ctx.tenant.as_deref(),
+        })
+    {
+        return Err(forbidden());
+    }
+    let registry = ctx.records().registry();
+    let schema = registry
+        .get(table)
+        .map_err(|_| not_found("Target record not found"))?
+        .clone();
+    let acted = match action {
+        TargetAction::Read => Action::Read,
+        TargetAction::Link | TargetAction::Unlink => Action::Update,
+    };
+    ctx.records()
+        .access()
+        .authorize_action(&schema, acted, Some(&principal), ctx.tenant.as_deref())
+        .await?;
+    let id = parse_path_id(record_id, &schema);
+    match ctx
+        .records()
+        .show(table, &id, &caller_opts(ctx), false)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.status() == 404 => Err(not_found("Target record not found")),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the caller may read the attachment `row` (already loaded within the tenant): its
+/// uploader, a reader of any record it is linked to, or a holder of the table's read
+/// permission.
+async fn can_read_attachment(rt: &Rt, ctx: &RpcContext, row: &Value) -> Res<bool> {
+    let principal = principal(ctx)?;
+    let tenant = ctx.tenant.as_deref();
+    if row
+        .get("created_by")
+        .and_then(Value::as_str)
+        .is_some_and(|owner| owner == principal.id)
+    {
+        return Ok(true);
+    }
+    let registry = ctx.records().registry();
+    if let Ok(schema) = registry.get(SP_ATTACHMENTS)
+        && ctx
+            .records()
+            .access()
+            .authorize_action(schema, Action::Read, Some(&principal), tenant)
+            .await
+            .is_ok()
+    {
+        return Ok(true);
+    }
+    let id = row_id(row)?;
+    let links = list_rows(
+        ctx,
+        SP_ATTACHMENT_LINKS,
+        &[("attachment_id", eq(&id))],
+        &tenant_opts(ctx),
+    )
+    .await?;
+    for link in links {
+        let (table, record_id) = (s(&link, "record_type"), s(&link, "record_id"));
+        if authorize_target(rt, ctx, TargetAction::Read, &table, &record_id)
+            .await
+            .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn load_attachment(ctx: &RpcContext, id: &str) -> Res<Value> {
+    if !valid_uuid(id) {
+        return Err(not_found("Attachment not found"));
+    }
+    find_row(ctx, SP_ATTACHMENTS, json!(id), &tenant_opts(ctx))
+        .await?
+        .ok_or_else(|| not_found("Attachment not found"))
+}
+
+// ---------------------------------------------------------------------------
+// Shared request fields
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct Common {
+    folder_id: Option<String>,
+    title: Option<String>,
+    caption: Option<String>,
+    record_id: Option<String>,
+    record_type: Option<String>,
+    collection_name: Option<String>,
+    replace_old: bool,
+    as_temp: Option<bool>,
+    visibility: Option<String>,
+    temp_at: Option<Timestamp>,
+    temp_minutes: Option<i64>,
+}
+
+fn read_common(v: &mut Validator<'_>, rt: &Rt) -> Common {
+    let max_minutes = i64::try_from(rt.settings.max_temp_timeout_minutes).unwrap_or(i64::MAX);
+    Common {
+        folder_id: v.string("folder_id", 255),
+        title: v.string("title", 255),
+        caption: v.string("caption", 65_535),
+        record_id: v.string("record_id", 255),
+        record_type: v.string("record_type", 255),
+        collection_name: v.string("collection_name", 255),
+        replace_old: v.boolean("replace_old").unwrap_or(false),
+        as_temp: v.boolean("as_temp"),
+        visibility: v.one_of("visibility", &VISIBILITIES),
+        temp_at: v.date("temp_timeout_at"),
+        temp_minutes: v.integer("temp_timeout_minutes", 1, max_minutes),
+    }
+}
+
+impl Common {
+    fn link_target(&self) -> Option<(&str, &str)> {
+        match (&self.record_type, &self.record_id) {
+            (Some(t), Some(i)) => Some((t, i)),
+            _ => None,
+        }
+    }
+
+    /// PHP `resolveVisibility`: `as_temp` replaces a non-temp visibility with the default
+    /// temporary one.
+    fn visibility(&self, rt: &Rt, default: &str, default_as_temp: bool) -> String {
+        let as_temp = self.as_temp.unwrap_or(default_as_temp);
+        match &self.visibility {
+            Some(requested) if as_temp && !is_temp_visibility(requested) => {
+                rt.settings.default_temp_visibility.clone()
+            }
+            Some(requested) => requested.clone(),
+            None if as_temp => rt.settings.default_temp_visibility.clone(),
+            None => default.to_owned(),
+        }
+    }
+
+    /// PHP `resolveTempTimeout`.
+    fn temp_timeout(&self, rt: &Rt, visibility: &str) -> Option<String> {
+        if !is_temp_visibility(visibility) {
+            return None;
+        }
+        let secs = if let Some(at) = self.temp_at {
+            at.as_second()
+        } else if let Some(minutes) = self.temp_minutes {
+            rt.now().saturating_add(minutes.saturating_mul(60))
+        } else {
+            let lifetime =
+                i64::try_from(rt.settings.temp_lifetime_minutes.max(1)).unwrap_or(i64::MAX / 120);
+            rt.now().saturating_add(lifetime.saturating_mul(60))
+        };
+        Timestamp::from_second(secs).ok().map(format_instant)
+    }
+
+    fn timeout_exceeds_maximum(&self, rt: &Rt) -> bool {
+        let max =
+            i64::try_from(rt.settings.max_temp_timeout_minutes.max(1)).unwrap_or(i64::MAX / 120);
+        self.temp_at
+            .is_some_and(|at| at.as_second() > rt.now().saturating_add(max.saturating_mul(60)))
+    }
+}
+
+async fn check_folder(ctx: &RpcContext, folder_id: Option<&str>) -> Res<()> {
+    let Some(folder_id) = folder_id else {
+        return Ok(());
+    };
+    if !valid_uuid(folder_id) {
+        return Err(rejected("Folder not found"));
+    }
+    match find_row(
+        ctx,
+        SP_ATTACHMENT_FOLDERS,
+        json!(folder_id),
+        &tenant_opts(ctx),
+    )
+    .await?
+    {
+        Some(_) => Ok(()),
+        None => Err(rejected("Folder not found")),
+    }
+}
+
+async fn check_requested_link(rt: &Rt, ctx: &RpcContext, common: &Common) -> Res<()> {
+    if let Some((table, id)) = common.link_target() {
+        authorize_target(rt, ctx, TargetAction::Link, table, id).await?;
+    }
+    Ok(())
+}
+
+fn reject_message(reject: &UploadReject) -> SpApiError {
+    rejected(reject.message())
+}
+
+// ---------------------------------------------------------------------------
+// Row creation, linking, replace_old
+// ---------------------------------------------------------------------------
+
+struct NewFile<'a> {
+    disk: &'a str,
+    path: &'a str,
+    filename: &'a str,
+    mime: &'a str,
+    size: u64,
+    visibility: &'a str,
+}
+
+async fn insert_attachment(
+    ctx: &RpcContext,
+    common: &Common,
+    rt: &Rt,
+    file: &NewFile<'_>,
+) -> Res<Value> {
+    let mut payload = Map::new();
+    payload.insert("folder_id".into(), json!(common.folder_id));
+    payload.insert("title".into(), json!(common.title));
+    payload.insert("caption".into(), json!(common.caption));
+    payload.insert("disk".into(), json!(file.disk));
+    payload.insert("path".into(), json!(file.path));
+    payload.insert("filename".into(), json!(file.filename));
+    payload.insert("mime_type".into(), json!(file.mime));
+    payload.insert("size".into(), json!(file.size));
+    payload.insert("visibility".into(), json!(file.visibility));
+    payload.insert(
+        "temp_timeout".into(),
+        json!(common.temp_timeout(rt, file.visibility)),
+    );
+    ctx.records()
+        .create(SP_ATTACHMENTS, Value::Object(payload), &caller_opts(ctx))
+        .await
+}
+
+/// Removes an attachment row, its links and its file (best effort on the file).
+async fn discard_attachment(rt: &Rt, ctx: &RpcContext, id: &str) {
+    let opts = tenant_opts(ctx);
+    if let Ok(Some(row)) = find_row(ctx, SP_ATTACHMENTS, json!(id), &opts).await {
+        let (disk, path) = (s(&row, "disk"), s(&row, "path"));
+        if is_safe_relative_path(&path) {
+            let _ = rt.storage.delete(&disk, &path).await;
+        }
+        if let Ok(links) = list_rows(
+            ctx,
+            SP_ATTACHMENT_LINKS,
+            &[("attachment_id", eq(id))],
+            &opts,
+        )
+        .await
+        {
+            for link in links {
+                if let Some(link_id) = link.get("id") {
+                    let _ = ctx
+                        .records()
+                        .delete(SP_ATTACHMENT_LINKS, link_id, &opts, None)
+                        .await;
+                }
+            }
+        }
+        let _ = ctx
+            .records()
+            .delete(SP_ATTACHMENTS, &json!(id), &opts, None)
+            .await;
+    }
+}
+
+async fn create_link(
+    ctx: &RpcContext,
+    attachment_id: &str,
+    table: &str,
+    record_id: &str,
+    collection: &str,
+) -> Res<Value> {
+    ctx.records()
+        .create(
+            SP_ATTACHMENT_LINKS,
+            json!({
+                "attachment_id": attachment_id,
+                "record_id": record_id,
+                "record_type": table,
+                "collection_name": collection,
+            }),
+            &tenant_opts(ctx),
+        )
+        .await
+}
+
+/// Links a new attachment to the requested record and, with `replace_old`, then removes the
+/// other links of the same `(record_type, record_id, collection_name)` and the attachments
+/// nothing else links to. The old rows go only after the new link exists; on a failure the
+/// new attachment is discarded and the old ones are untouched.
+async fn link_if_requested(
+    rt: &Rt,
+    ctx: &RpcContext,
+    common: &Common,
+    attachment_id: &str,
+) -> Res<()> {
+    let Some((table, record_id)) = common.link_target() else {
+        return Ok(());
+    };
+    let collection = common.collection_name.as_deref().unwrap_or("default");
+    let new_link = match create_link(ctx, attachment_id, table, record_id, collection).await {
+        Ok(link) => link,
+        Err(e) => {
+            discard_attachment(rt, ctx, attachment_id).await;
+            return Err(e);
+        }
+    };
+    if !common.replace_old {
+        return Ok(());
+    }
+    let opts = tenant_opts(ctx);
+    let new_link_id = new_link.get("id").cloned();
+    let old_links = list_rows(
+        ctx,
+        SP_ATTACHMENT_LINKS,
+        &[
+            ("record_type", eq(table)),
+            ("record_id", eq(record_id)),
+            ("collection_name", eq(collection)),
+        ],
+        &opts,
+    )
+    .await?;
+    for old in old_links {
+        let Some(old_id) = old.get("id").cloned() else {
+            continue;
+        };
+        if Some(&old_id) == new_link_id.as_ref() {
+            continue;
+        }
+        ctx.records()
+            .delete(SP_ATTACHMENT_LINKS, &old_id, &opts, None)
+            .await?;
+        let old_attachment = s(&old, "attachment_id");
+        if old_attachment.is_empty() || old_attachment == attachment_id {
+            continue;
+        }
+        let others = list_rows(
+            ctx,
+            SP_ATTACHMENT_LINKS,
+            &[("attachment_id", eq(&old_attachment))],
+            &opts,
+        )
+        .await?;
+        if others.is_empty() {
+            discard_attachment(rt, ctx, &old_attachment).await;
+        }
+    }
+    Ok(())
+}
+
+async fn finish_new_attachment(
+    rt: &Rt,
+    ctx: &RpcContext,
+    common: &Common,
+    row: Value,
+) -> Res<Value> {
+    let id = row_id(&row)?;
+    link_if_requested(rt, ctx, common, &id).await?;
+    Ok(attachment_json(rt, ctx, row))
+}
+
+// ---------------------------------------------------------------------------
+// upload / clone-temp
+// ---------------------------------------------------------------------------
+
+fn kilobytes(rt: &Rt) -> u64 {
+    rt.settings.max_upload_bytes / 1024
+}
+
+fn require_file<'a>(rt: &Rt, v: &mut Validator<'_>, input: &'a Input) -> Option<&'a UploadedFile> {
+    if input.file_too_large {
+        v.fail(
+            "file",
+            format!(
+                "The file may not be greater than {} kilobytes.",
+                kilobytes(rt)
+            ),
+        );
+        return None;
+    }
+    if input.file.is_none() {
+        v.fail("file", "The file field is required.");
+    }
+    input.file.as_ref()
+}
+
+pub(super) async fn upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    let input = Input::from_ctx(&ctx, rt.settings.max_upload_bytes).await?;
+    let mut v = Validator::new(&input);
+    let file = require_file(rt, &mut v, &input);
+    let size_name = v.string("size_name", 255);
+    let width = v.integer("w", 10, 3000);
+    let height = v.integer("h", 10, 3000);
+    let fit = v.one_of("fit", &["crop", "contain"]);
+    let common = read_common(&mut v, rt);
+    v.finish()?;
+    let file = file.ok_or_else(server_error)?;
+    if common.timeout_exceeds_maximum(rt) {
+        return Err(rejected(
+            "Temporary timeout exceeds maximum allowed minutes",
+        ));
+    }
+
+    let filename = sanitize_filename(&file.name);
+    let head = &file.bytes[..file.bytes.len().min(8192)];
+    let mime = classify_upload(
+        &file.name,
+        file.content_type.as_deref(),
+        head,
+        &rt.settings.blocked_extensions,
+        &rt.settings.allowed_extensions,
+    )
+    .map_err(|r| reject_message(&r))?;
+
+    check_folder(&ctx, common.folder_id.as_deref()).await?;
+    check_requested_link(rt, &ctx, &common).await?;
+
+    let visibility = common.visibility(rt, "private", false);
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+
+    // size_name overrides w / h / fit (PHP: only where the configured size sets them).
+    let mut width = width.and_then(|w| u32::try_from(w).ok());
+    let mut height = height.and_then(|h| u32::try_from(h).ok());
+    let mut fit = fit.as_deref().and_then(Fit::parse).unwrap_or(Fit::Contain);
+    if let Some(name) = size_name
+        && let Some(size) = rt.settings.image_sizes.get(&name)
+    {
+        width = size.width.or(width);
+        height = size.height.or(height);
+        fit = size.fit.unwrap_or(fit);
+    }
+
+    let mut bytes = file.bytes.clone();
+    let mut mime = mime;
+    if mime.starts_with("image/")
+        && mime != "image/svg+xml"
+        && (width.is_some() || height.is_some())
+    {
+        let spec = ResizeSpec {
+            width,
+            height,
+            fit,
+            format: None,
+        };
+        let resized = resize_checked(rt, &bytes, &spec)?;
+        bytes = Bytes::from(resized.bytes);
+        mime = resized.mime;
+    }
+
+    let secs = rt.now();
+    let key = generate_key(
+        &rt.settings.storage_prefix,
+        matches!(visibility.as_str(), "public" | "temp_public"),
+        ctx.tenant.as_deref(),
+        rt.ymd(secs),
+        safe_extension(&file.name).as_deref(),
+    );
+    let size = bytes.len() as u64;
+    rt.storage
+        .put(&disk, &key, bytes, Some(&mime))
+        .await
+        .map_err(|e| storage_error(&e))?;
+    let row = match insert_attachment(
+        &ctx,
+        &common,
+        rt,
+        &NewFile {
+            disk: &disk,
+            path: &key,
+            filename: &filename,
+            mime: &mime,
+            size,
+            visibility: &visibility,
+        },
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            let _ = rt.storage.delete(&disk, &key).await;
+            return Err(e);
+        }
+    };
+    finish_new_attachment(rt, &ctx, &common, row).await
+}
+
+/// Probes the header, enforces the pixel cap, then hands the bytes to the resizer.
+fn resize_checked(rt: &Rt, bytes: &[u8], spec: &ResizeSpec) -> Res<super::image::ResizedImage> {
+    let Some((w, h)) = probe_dimensions(bytes) else {
+        return Err(rejected("The image could not be processed"));
+    };
+    if !within_pixel_cap(w, h, rt.settings.max_image_pixels) {
+        return Err(rejected("The image dimensions exceed the allowed maximum"));
+    }
+    let resizer = rt
+        .resizer
+        .as_ref()
+        .ok_or_else(|| unavailable("Image resizing is not available on this server"))?;
+    resizer
+        .resize(bytes, spec)
+        .map_err(|_| rejected("The image could not be processed"))
+}
+
+pub(super) async fn clone_temp(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let mut v = Validator::new(&input);
+    let source_id = v.required_string("attachment_id", 255);
+    let common = read_common(&mut v, rt);
+    v.finish()?;
+    let source_id = source_id.ok_or_else(server_error)?;
+    if common.timeout_exceeds_maximum(rt) {
+        return Err(rejected(
+            "Temporary timeout exceeds maximum allowed minutes",
+        ));
+    }
+    check_folder(&ctx, common.folder_id.as_deref()).await?;
+    check_requested_link(rt, &ctx, &common).await?;
+
+    // Tenant scoped lookup: another tenant's attachment is simply not found.
+    let source = load_attachment(&ctx, &source_id).await?;
+    if !can_read_attachment(rt, &ctx, &source).await? {
+        return Err(forbidden());
+    }
+    if has_expired(rt, &source) {
+        return Err(gone("Attachment has expired"));
+    }
+    let source_disk = s(&source, "disk");
+    let source_path = s(&source, "path");
+    if !is_safe_relative_path(&source_path) {
+        return Err(not_found("File not found on disk"));
+    }
+
+    let visibility = common.visibility(rt, &s(&source, "visibility"), true);
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+    let source_filename = s(&source, "filename");
+    let data = rt
+        .storage
+        .get(&source_disk, &source_path, rt.settings.max_upload_bytes)
+        .await
+        .map_err(|e| match e {
+            StorageError::TooLarge => rejected("The file is too large to clone."),
+            other => storage_error(&other),
+        })?;
+    let key = generate_key(
+        &rt.settings.storage_prefix,
+        matches!(visibility.as_str(), "public" | "temp_public"),
+        ctx.tenant.as_deref(),
+        rt.ymd(rt.now()),
+        safe_extension(&source_filename)
+            .or_else(|| safe_extension(&source_path))
+            .as_deref(),
+    );
+    let size = data.len() as u64;
+    let mime = s(&source, "mime_type");
+    rt.storage
+        .put(&disk, &key, data, Some(&mime))
+        .await
+        .map_err(|e| storage_error(&e))?;
+    let merged = Common {
+        folder_id: common
+            .folder_id
+            .clone()
+            .or_else(|| opt_s(&source, "folder_id")),
+        title: common.title.clone().or_else(|| opt_s(&source, "title")),
+        caption: common.caption.clone().or_else(|| opt_s(&source, "caption")),
+        ..common
+    };
+    let filename = if source_filename.is_empty() {
+        "file".to_owned()
+    } else {
+        source_filename
+    };
+    let row = match insert_attachment(
+        &ctx,
+        &merged,
+        rt,
+        &NewFile {
+            disk: &disk,
+            path: &key,
+            filename: &filename,
+            mime: if mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                &mime
+            },
+            size,
+            visibility: &visibility,
+        },
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            let _ = rt.storage.delete(&disk, &key).await;
+            return Err(e);
+        }
+    };
+    finish_new_attachment(rt, &ctx, &merged, row).await
+}
+
+fn opt_s(row: &Value, key: &str) -> Option<String> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn has_expired(rt: &Rt, row: &Value) -> bool {
+    super::cleanup::is_expired(rt, row, rt.now(), None)
+}
+
+// ---------------------------------------------------------------------------
+// Direct upload: create-upload-url / complete-upload
+// ---------------------------------------------------------------------------
+
+fn direct_enabled(rt: &Rt) -> Res<()> {
+    if rt.settings.direct_upload_enabled {
+        Ok(())
+    } else {
+        Err(not_found("Direct upload is disabled"))
+    }
+}
+
+fn ttl(rt: &Rt) -> i64 {
+    i64::try_from(rt.settings.presign_ttl_seconds.max(1)).unwrap_or(i64::MAX / 4)
+}
+
+fn tenant_str(ctx: &RpcContext) -> &str {
+    ctx.tenant.as_deref().unwrap_or("")
+}
+
+fn claims<'a>(
+    rt: &Rt,
+    ctx: &'a RpcContext,
+    key: &'a str,
+    disk: &'a str,
+    upload_id: &'a str,
+    user: &'a str,
+    expires: i64,
+    max_bytes: u64,
+) -> UploadTokenClaims<'a> {
+    let _ = rt;
+    UploadTokenClaims {
+        key,
+        disk,
+        tenant: tenant_str(ctx),
+        user,
+        upload_id,
+        max_bytes,
+        expires,
+    }
+}
+
+fn new_key(rt: &Rt, ctx: &RpcContext, visibility: &str, filename: &str) -> String {
+    generate_key(
+        &rt.settings.storage_prefix,
+        matches!(visibility, "public" | "temp_public"),
+        ctx.tenant.as_deref(),
+        rt.ymd(rt.now()),
+        safe_extension(filename).as_deref(),
+    )
+}
+
+/// The extension rules of [`classify_upload`] applied to a name alone (a presigned upload
+/// has no bytes yet).
+fn check_name(rt: &Rt, filename: &str) -> Res<()> {
+    classify_upload(
+        filename,
+        None,
+        &[],
+        &rt.settings.blocked_extensions,
+        &rt.settings.allowed_extensions,
+    )
+    .map(|_| ())
+    .map_err(|r| reject_message(&r))
+}
+
+pub(super) async fn create_upload_url(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    direct_enabled(rt)?;
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let mut v = Validator::new(&input);
+    let filename = v.required_string("filename", 255);
+    let content_type = v.string("content_type", 255);
+    let common = read_common(&mut v, rt);
+    v.finish()?;
+    let filename = filename.ok_or_else(server_error)?;
+    require_signing_key(rt)?;
+    let user = principal(&ctx)?.id;
+    check_folder(&ctx, common.folder_id.as_deref()).await?;
+    check_name(rt, &filename)?;
+
+    let visibility = common.visibility(rt, "private", false);
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+    let key = new_key(rt, &ctx, &visibility, &filename);
+    let expires = rt.now() + ttl(rt);
+    let token = issue_upload_token(
+        &rt.settings.signing_key,
+        &claims(
+            rt,
+            &ctx,
+            &key,
+            &disk,
+            "",
+            &user,
+            expires,
+            rt.settings.max_upload_bytes,
+        ),
+    );
+
+    if let Some(driver) = rt.direct.as_ref().filter(|d| d.supports(&disk)) {
+        let signed = driver
+            .presign_put(&disk, &key, content_type.as_deref(), expires)
+            .await
+            .map_err(|e| rejected(e.0))?;
+        return Ok(json!({
+            "key": key,
+            "upload_url": signed.url,
+            "headers": signed.headers,
+            "method": "PUT",
+            "disk": disk,
+            "upload_token": token,
+            "expires_at": expires,
+        }));
+    }
+    Ok(json!({
+        "key": key,
+        "upload_url": null,
+        "method": "POST",
+        "disk": disk,
+        "upload_token": token,
+        "expires_at": expires,
+        "complete_endpoint": rt.settings.function_url("complete-upload"),
+    }))
+}
+
+/// Checks `key`, the visibility/key agreement and the token; shared by every completion.
+fn verify_token_for(
+    rt: &Rt,
+    ctx: &RpcContext,
+    key: &str,
+    disk: &str,
+    visibility: &str,
+    upload_id: &str,
+    expires: i64,
+    token: &str,
+    max_bytes: u64,
+) -> Res<()> {
+    require_signing_key(rt)?;
+    let public_key = key.split('/').nth(1) == Some("public");
+    let public_visibility = matches!(visibility, "public" | "temp_public");
+    if !is_valid_key(&rt.settings.storage_prefix, ctx.tenant.as_deref(), key)
+        || public_key != public_visibility
+    {
+        return Err(rejected("Invalid upload key"));
+    }
+    let user = principal(ctx)?.id;
+    if !verify_upload_token(
+        &rt.settings.signing_key,
+        &claims(rt, ctx, key, disk, upload_id, &user, expires, max_bytes),
+        token,
+        rt.now(),
+    ) {
+        return Err(rejected("Invalid or expired upload token"));
+    }
+    Ok(())
+}
+
+async fn path_in_use(ctx: &RpcContext, disk: &str, path: &str) -> Res<bool> {
+    let records = ctx.records();
+    let schema = records.registry().get(SP_ATTACHMENTS)?.clone();
+    let opts = tenant_opts(ctx);
+    let mut data = Map::new();
+    data.insert("disk".into(), json!(disk));
+    data.insert("path".into(), json!(path));
+    let keys = ["disk".to_owned(), "path".to_owned()];
+    let _ = opts;
+    use crate::crud::service::RecordStore as _;
+    let store = records.store();
+    let mut tx = store.begin_tx().await?;
+    let found = store
+        .find_all_by_keys(&mut tx, &schema, &data, &keys, None, false)
+        .await;
+    store.rollback(tx).await?;
+    Ok(!found?.is_empty())
+}
+
+pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    direct_enabled(rt)?;
+    let input = Input::from_ctx(&ctx, rt.settings.max_upload_bytes).await?;
+    let mut v = Validator::new(&input);
+    let key = v.required_string("key", 1024);
+    let token = v.required_string("upload_token", 1024);
+    let expires = v.integer("expires_at", i64::MIN, i64::MAX);
+    if input.get("expires_at").is_none() {
+        v.fail("expires_at", "The expires_at field is required.");
+    }
+    let filename = v.string("filename", 255);
+    let content_type = v.string("content_type", 255);
+    let file = if input.file_too_large {
+        v.fail(
+            "file",
+            format!(
+                "The file may not be greater than {} kilobytes.",
+                kilobytes(rt)
+            ),
+        );
+        None
+    } else {
+        input.file.as_ref()
+    };
+    let common = read_common(&mut v, rt);
+    v.finish()?;
+    let (key, token, expires) = (
+        key.ok_or_else(server_error)?,
+        token.ok_or_else(server_error)?,
+        expires.ok_or_else(server_error)?,
+    );
+    if common.timeout_exceeds_maximum(rt) {
+        return Err(rejected(
+            "Temporary timeout exceeds maximum allowed minutes",
+        ));
+    }
+
+    let visibility = common.visibility(rt, "private", false);
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+    let path = key.trim_start_matches('/').to_owned();
+    // Token first, before any lookup, so a caller without one cannot probe folders or records.
+    verify_token_for(
+        rt,
+        &ctx,
+        &path,
+        &disk,
+        &visibility,
+        "",
+        expires,
+        &token,
+        rt.settings.max_upload_bytes,
+    )?;
+    check_folder(&ctx, common.folder_id.as_deref()).await?;
+    check_requested_link(rt, &ctx, &common).await?;
+    if path_in_use(&ctx, &disk, &path).await? {
+        return Err(rejected("File already exists at key"));
+    }
+
+    let display_name = sanitize_filename(
+        &filename
+            .clone()
+            .or_else(|| file.map(|f| f.name.clone()))
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("file").to_owned()),
+    );
+    let (mime, size) = if let Some(file) = file {
+        // Local / non-presigned disks: the client posts the bytes here.
+        if rt
+            .storage
+            .head(&disk, &path)
+            .await
+            .map_err(|e| storage_error(&e))?
+            .is_some()
+        {
+            return Err(rejected("File already exists at key"));
+        }
+        let mime = classify_upload(
+            &display_name,
+            content_type.as_deref().or(file.content_type.as_deref()),
+            &file.bytes[..file.bytes.len().min(8192)],
+            &rt.settings.blocked_extensions,
+            &rt.settings.allowed_extensions,
+        )
+        .map_err(|r| reject_message(&r))?;
+        rt.storage
+            .put(&disk, &path, file.bytes.clone(), Some(&mime))
+            .await
+            .map_err(|e| storage_error(&e))?;
+        (mime, file.bytes.len() as u64)
+    } else {
+        let meta = rt
+            .storage
+            .head(&disk, &path)
+            .await
+            .map_err(|e| storage_error(&e))?
+            .ok_or_else(|| not_found("File not found on disk"))?;
+        // A presigned PUT cannot carry a size limit: enforce it on the stored object.
+        if meta.size > rt.settings.max_upload_bytes {
+            let _ = rt.storage.delete(&disk, &path).await;
+            return Err(rejected("File exceeds the maximum allowed size"));
+        }
+        let mime = verify_object(
+            rt,
+            &disk,
+            &path,
+            &display_name,
+            content_type.as_deref().or(meta.content_type.as_deref()),
+        )
+        .await?;
+        (mime, meta.size)
+    };
+    let row = match insert_attachment(
+        &ctx,
+        &common,
+        rt,
+        &NewFile {
+            disk: &disk,
+            path: &path,
+            filename: &display_name,
+            mime: &mime,
+            size,
+            visibility: &visibility,
+        },
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            let _ = rt.storage.delete(&disk, &path).await;
+            return Err(e);
+        }
+    };
+    finish_new_attachment(rt, &ctx, &common, row).await
+}
+
+/// Sniffs the stored object and applies the upload policy; a refused object is deleted.
+async fn verify_object(
+    rt: &Rt,
+    disk: &str,
+    path: &str,
+    filename: &str,
+    declared: Option<&str>,
+) -> Res<String> {
+    let head = rt
+        .storage
+        .read_prefix(disk, path, 8192)
+        .await
+        .map_err(|e| storage_error(&e))?;
+    match classify_upload(
+        filename,
+        declared,
+        &head,
+        &rt.settings.blocked_extensions,
+        &rt.settings.allowed_extensions,
+    ) {
+        Ok(mime) => Ok(mime),
+        Err(reject) => {
+            let _ = rt.storage.delete(disk, path).await;
+            Err(reject_message(&reject))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multipart
+// ---------------------------------------------------------------------------
+
+fn driver_for<'a>(
+    rt: &'a Rt,
+    disk: &str,
+) -> Res<&'a std::sync::Arc<dyn super::multipart::DirectUploadDriver>> {
+    rt.direct
+        .as_ref()
+        .filter(|d| d.supports(disk))
+        .ok_or_else(|| rejected("Multipart upload is not supported for this disk"))
+}
+
+pub(super) async fn create_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    direct_enabled(rt)?;
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let mut v = Validator::new(&input);
+    let filename = v.required_string("filename", 255);
+    let content_type = v.string("content_type", 255);
+    let common = read_common(&mut v, rt);
+    v.finish()?;
+    let filename = filename.ok_or_else(server_error)?;
+    require_signing_key(rt)?;
+    let user = principal(&ctx)?.id;
+    check_folder(&ctx, common.folder_id.as_deref()).await?;
+    check_name(rt, &filename)?;
+
+    let visibility = common.visibility(rt, "private", false);
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+    let key = new_key(rt, &ctx, &visibility, &filename);
+    let driver = driver_for(rt, &disk)?;
+    let upload_id = driver
+        .create_multipart(&disk, &key, content_type.as_deref())
+        .await
+        .map_err(|e| rejected(e.0))?;
+    let expires = rt.now() + ttl(rt);
+    let token = issue_upload_token(
+        &rt.settings.signing_key,
+        &claims(
+            rt,
+            &ctx,
+            &key,
+            &disk,
+            &upload_id,
+            &user,
+            expires,
+            rt.settings.max_multipart_bytes,
+        ),
+    );
+    Ok(json!({
+        "key": key,
+        "upload_id": upload_id,
+        "disk": disk,
+        "part_size": rt.settings.multipart_part_size,
+        "upload_token": token,
+        "expires_at": expires,
+    }))
+}
+
+struct MultipartRef {
+    key: String,
+    upload_id: String,
+    expires: i64,
+    token: String,
+}
+
+fn read_multipart_ref(v: &mut Validator<'_>, input: &Input) -> Option<MultipartRef> {
+    let key = v.required_string("key", 1024);
+    let upload_id = v.required_string("upload_id", 1024);
+    let token = v.required_string("upload_token", 1024);
+    let expires = v.integer("expires_at", i64::MIN, i64::MAX);
+    if input.get("expires_at").is_none() {
+        v.fail("expires_at", "The expires_at field is required.");
+    }
+    Some(MultipartRef {
+        key: key?,
+        upload_id: upload_id?,
+        expires: expires?,
+        token: token?,
+    })
+}
+
+pub(super) async fn sign_multipart_part(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    direct_enabled(rt)?;
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let mut v = Validator::new(&input);
+    let reference = read_multipart_ref(&mut v, &input);
+    let part_number = v.integer("part_number", 1, 10_000);
+    if input.get("part_number").is_none() {
+        v.fail("part_number", "The part_number field is required.");
+    }
+    let common = read_common(&mut v, rt);
+    v.finish()?;
+    let (reference, part_number) = (
+        reference.ok_or_else(server_error)?,
+        part_number.ok_or_else(server_error)?,
+    );
+    let visibility = common.visibility(rt, "private", false);
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+    let path = reference.key.trim_start_matches('/').to_owned();
+    verify_token_for(
+        rt,
+        &ctx,
+        &path,
+        &disk,
+        &visibility,
+        &reference.upload_id,
+        reference.expires,
+        &reference.token,
+        rt.settings.max_multipart_bytes,
+    )
+    .map_err(|e| {
+        if e.status() == 500 {
+            e
+        } else {
+            rejected("Invalid or expired upload token")
+        }
+    })?;
+    let expires = rt.now() + ttl(rt);
+    let signed = driver_for(rt, &disk)?
+        .presign_part(
+            &disk,
+            &path,
+            &reference.upload_id,
+            u32::try_from(part_number).unwrap_or(1),
+            expires,
+        )
+        .await
+        .map_err(|e| rejected(e.0))?;
+    Ok(json!({
+        "url": signed.url,
+        "headers": signed.headers,
+        "part_number": part_number,
+        "expires_at": expires,
+    }))
+}
+
+pub(super) async fn abort_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    direct_enabled(rt)?;
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let mut v = Validator::new(&input);
+    let reference = read_multipart_ref(&mut v, &input);
+    if input.get("visibility").is_none() {
+        v.fail("visibility", "The visibility field is required.");
+    }
+    let visibility = v.one_of("visibility", &VISIBILITIES);
+    v.finish()?;
+    let (reference, visibility) = (
+        reference.ok_or_else(server_error)?,
+        visibility.ok_or_else(server_error)?,
+    );
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+    let path = reference.key.trim_start_matches('/').to_owned();
+    verify_token_for(
+        rt,
+        &ctx,
+        &path,
+        &disk,
+        &visibility,
+        &reference.upload_id,
+        reference.expires,
+        &reference.token,
+        rt.settings.max_multipart_bytes,
+    )
+    .map_err(|e| {
+        if e.status() == 500 {
+            e
+        } else {
+            rejected("Invalid or expired upload token")
+        }
+    })?;
+    driver_for(rt, &disk)?
+        .abort_multipart(&disk, &path, &reference.upload_id)
+        .await
+        .map_err(|e| rejected(e.0))?;
+    Ok(Value::Null)
+}
+
+pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    direct_enabled(rt)?;
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let mut v = Validator::new(&input);
+    let reference = read_multipart_ref(&mut v, &input);
+    let filename = v.string("filename", 255);
+    let common = read_common(&mut v, rt);
+    let parts = read_parts(&mut v, &input);
+    v.finish()?;
+    let (reference, parts) = (
+        reference.ok_or_else(server_error)?,
+        parts.ok_or_else(server_error)?,
+    );
+    if common.timeout_exceeds_maximum(rt) {
+        return Err(rejected(
+            "Temporary timeout exceeds maximum allowed minutes",
+        ));
+    }
+    let visibility = common.visibility(rt, "private", false);
+    let disk = rt.settings.disk_for(&visibility).to_owned();
+    let path = reference.key.trim_start_matches('/').to_owned();
+    verify_token_for(
+        rt,
+        &ctx,
+        &path,
+        &disk,
+        &visibility,
+        &reference.upload_id,
+        reference.expires,
+        &reference.token,
+        rt.settings.max_multipart_bytes,
+    )
+    .map_err(|e| {
+        if e.status() == 500 {
+            e
+        } else {
+            rejected("Invalid or expired upload token")
+        }
+    })?;
+    check_folder(&ctx, common.folder_id.as_deref()).await?;
+    check_requested_link(rt, &ctx, &common).await?;
+    if path_in_use(&ctx, &disk, &path).await? {
+        return Err(rejected("File already exists at key"));
+    }
+
+    let display_name = sanitize_filename(
+        &filename.unwrap_or_else(|| path.rsplit('/').next().unwrap_or("file").to_owned()),
+    );
+    let done = driver_for(rt, &disk)?
+        .complete_multipart(&disk, &path, &reference.upload_id, &parts)
+        .await
+        .map_err(|e| rejected(e.0))?;
+    if done.content_length > rt.settings.max_multipart_bytes {
+        let _ = rt.storage.delete(&disk, &path).await;
+        return Err(rejected("File exceeds the maximum allowed size"));
+    }
+    let mime = verify_object(rt, &disk, &path, &display_name, Some(&done.content_type)).await?;
+    let row = match insert_attachment(
+        &ctx,
+        &common,
+        rt,
+        &NewFile {
+            disk: &disk,
+            path: &path,
+            filename: &display_name,
+            mime: &mime,
+            size: done.content_length,
+            visibility: &visibility,
+        },
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            let _ = rt.storage.delete(&disk, &path).await;
+            return Err(e);
+        }
+    };
+    finish_new_attachment(rt, &ctx, &common, row).await
+}
+
+fn read_parts(v: &mut Validator<'_>, input: &Input) -> Option<Vec<PartEtag>> {
+    let Some(Value::Array(items)) = input.get("parts") else {
+        v.fail("parts", "The parts field is required.");
+        return None;
+    };
+    if items.is_empty() || items.len() > 10_000 {
+        v.fail("parts", "The parts must have between 1 and 10000 items.");
+        return None;
+    }
+    let mut parts = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let number = item.get("part_number").and_then(|n| match n {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        });
+        let etag = item
+            .get("etag")
+            .and_then(Value::as_str)
+            .filter(|e| !e.is_empty());
+        match (number.filter(|n| (1..=10_000).contains(n)), etag) {
+            (Some(n), Some(etag)) => parts.push(PartEtag {
+                part_number: u32::try_from(n).unwrap_or(1),
+                etag: etag.to_owned(),
+            }),
+            (None, _) => v.fail(
+                &format!("parts.{i}.part_number"),
+                "The part number must be between 1 and 10000.",
+            ),
+            (_, None) => v.fail(&format!("parts.{i}.etag"), "The etag field is required."),
+        }
+    }
+    parts.sort_by_key(|p| p.part_number);
+    if parts
+        .windows(2)
+        .any(|w| w[0].part_number == w[1].part_number)
+    {
+        v.fail("parts", "Part numbers must be unique.");
+    }
+    Some(parts)
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+// ---------------------------------------------------------------------------
+
+async fn authorize_table(ctx: &RpcContext, table: &str, action: Action) -> Res<()> {
+    let principal = principal(ctx)?;
+    let schema = ctx.records().registry().get(table)?.clone();
+    ctx.records()
+        .access()
+        .authorize_action(&schema, action, Some(&principal), ctx.tenant.as_deref())
+        .await
+}
+
+pub(super) async fn folders(rt: &Rt, ctx: RpcContext) -> Res<JsonReply> {
+    let _ = rt;
+    if ctx.method == laravel::axum::http::Method::GET {
+        authorize_table(&ctx, SP_ATTACHMENT_FOLDERS, Action::Read).await?;
+        let params: Vec<(&str, &str)> = ctx
+            .query
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let page = ctx
+            .records()
+            .list(
+                SP_ATTACHMENT_FOLDERS,
+                &params,
+                &caller_opts(&ctx),
+                &ListOptions::default(),
+            )
+            .await?;
+        let mut reply = JsonReply {
+            data: Value::Array(page.rows),
+            ..JsonReply::default()
+        };
+        if let Ok(Value::Object(meta)) = serde_json::to_value(&page.meta) {
+            reply.meta.extend(meta);
+        }
+        if let Some(total) = page.total {
+            reply
+                .headers
+                .push(("X-Total-Count".to_owned(), total.to_string()));
+        }
+        reply.headers.push(("X-Cursor".to_owned(), page.x_cursor));
+        return Ok(reply);
+    }
+    authorize_table(&ctx, SP_ATTACHMENT_FOLDERS, Action::Create).await?;
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let fields = folder_fields(&input, true)?;
+    check_parent(&ctx, fields.get("parent_id"), None).await?;
+    let mut payload = fields;
+    payload
+        .entry("scope".to_owned())
+        .or_insert_with(|| json!("internal"));
+    payload
+        .entry("visibility".to_owned())
+        .or_insert_with(|| json!("private"));
+    let row = ctx
+        .records()
+        .create(
+            SP_ATTACHMENT_FOLDERS,
+            Value::Object(payload),
+            &caller_opts(&ctx),
+        )
+        .await?;
+    Ok(JsonReply {
+        data: sanitize_row(&ctx, SP_ATTACHMENT_FOLDERS, row),
+        ..JsonReply::default()
+    })
+}
+
+fn folder_fields(input: &Input, create: bool) -> Res<Map<String, Value>> {
+    let mut v = Validator::new(input);
+    let name = if create {
+        v.required_string("name", 255)
+    } else {
+        v.string("name", 255)
+    };
+    let parent_id = v.string("parent_id", 255);
+    let scope = v.string("scope", 64);
+    let visibility = v.one_of("visibility", &VISIBILITIES);
+    let owner_type = v.string("owner_type", 255);
+    let owner_id = v.string("owner_id", 255);
+    let metadata = match input.get("metadata") {
+        None => None,
+        Some(m @ (Value::Object(_) | Value::Array(_))) => Some(m.clone()),
+        Some(_) => {
+            v.fail("metadata", "The metadata must be an array.");
+            None
+        }
+    };
+    v.finish()?;
+    let mut out = Map::new();
+    let mut put = |key: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            out.insert(key.to_owned(), value);
+        }
+    };
+    put("name", name.map(Value::String));
+    put("parent_id", parent_id.map(Value::String));
+    put("scope", scope.map(Value::String));
+    put("visibility", visibility.map(Value::String));
+    put("owner_type", owner_type.map(Value::String));
+    put("owner_id", owner_id.map(Value::String));
+    put("metadata", metadata);
+    // An explicit null parent moves a folder to the root.
+    if input.fields.get("parent_id").is_some_and(Value::is_null) {
+        out.insert("parent_id".to_owned(), Value::Null);
+    }
+    Ok(out)
+}
+
+/// The parent must exist in the tenant, must not be the folder itself and must not be one of
+/// its descendants (no cycles).
+async fn check_parent(ctx: &RpcContext, parent: Option<&Value>, folder: Option<&str>) -> Res<()> {
+    let Some(parent) = parent.and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if !valid_uuid(parent) {
+        return Err(rejected("Parent folder not found"));
+    }
+    let opts = tenant_opts(ctx);
+    let mut current = parent.to_owned();
+    for _ in 0..100 {
+        if folder == Some(current.as_str()) {
+            return Err(rejected("A folder cannot be moved into itself"));
+        }
+        let Some(row) = find_row(ctx, SP_ATTACHMENT_FOLDERS, json!(current), &opts).await? else {
+            return Err(rejected("Parent folder not found"));
+        };
+        match opt_s(&row, "parent_id") {
+            Some(next) if folder.is_some() => current = next,
+            _ => return Ok(()),
+        }
+    }
+    Err(rejected("The folder hierarchy is too deep"))
+}
+
+pub(super) async fn folder_item(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    let id = ctx
+        .params
+        .get("id")
+        .cloned()
+        .ok_or_else(|| not_found("Folder not found"))?;
+    if !valid_uuid(&id) {
+        return Err(not_found("Folder not found"));
+    }
+    if ctx.method == laravel::axum::http::Method::DELETE {
+        authorize_table(&ctx, SP_ATTACHMENT_FOLDERS, Action::Delete).await?;
+        if rt.settings.restrict_folder_delete {
+            let opts = tenant_opts(&ctx);
+            let children = list_rows(
+                &ctx,
+                SP_ATTACHMENT_FOLDERS,
+                &[("parent_id", eq(&id))],
+                &opts,
+            )
+            .await?;
+            let files = list_rows(&ctx, SP_ATTACHMENTS, &[("folder_id", eq(&id))], &opts).await?;
+            if !children.is_empty() || !files.is_empty() {
+                return Err(conflict("Folder is not empty"));
+            }
+        }
+        ctx.records()
+            .delete(SP_ATTACHMENT_FOLDERS, &json!(id), &caller_opts(&ctx), None)
+            .await?;
+        return Ok(Value::Null);
+    }
+    authorize_table(&ctx, SP_ATTACHMENT_FOLDERS, Action::Update).await?;
+    let input = Input::from_ctx(&ctx, 0).await?;
+    let fields = folder_fields(&input, false)?;
+    check_parent(&ctx, fields.get("parent_id"), Some(&id)).await?;
+    let row = if ctx.method == laravel::axum::http::Method::PUT {
+        ctx.records()
+            .update(
+                SP_ATTACHMENT_FOLDERS,
+                &json!(id),
+                Value::Object(fields),
+                &caller_opts(&ctx),
+                None,
+            )
+            .await?
+    } else {
+        ctx.records()
+            .patch(
+                SP_ATTACHMENT_FOLDERS,
+                &json!(id),
+                Value::Object(fields),
+                &caller_opts(&ctx),
+                None,
+            )
+            .await?
+    };
+    Ok(sanitize_row(&ctx, SP_ATTACHMENT_FOLDERS, row))
+}
+
+// ---------------------------------------------------------------------------
+// Record links
+// ---------------------------------------------------------------------------
+
+fn path_params(ctx: &RpcContext) -> Res<(String, String)> {
+    match (ctx.params.get("table"), ctx.params.get("record_id")) {
+        (Some(t), Some(r)) => Ok((t.clone(), r.clone())),
+        _ => Err(not_found("Target record not found")),
+    }
+}
+
+pub(super) async fn record(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    let (table, record_id) = path_params(&ctx)?;
+    if ctx.method == laravel::axum::http::Method::GET {
+        return get_for_record(rt, &ctx, &table, &record_id).await;
+    }
+    link_to_record(rt, &ctx, &table, &record_id).await
+}
+
+async fn get_for_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str) -> Res<Value> {
+    authorize_target(rt, ctx, TargetAction::Read, table, record_id).await?;
+    let mut filters = vec![("record_type", eq(table)), ("record_id", eq(record_id))];
+    if let Some(collection) = ctx.query.get("collection_name").filter(|c| !c.is_empty()) {
+        filters.push(("collection_name", eq(collection)));
+    }
+    let opts = tenant_opts(ctx);
+    let links = list_rows(ctx, SP_ATTACHMENT_LINKS, &filters, &opts).await?;
+    let mut out = Vec::with_capacity(links.len());
+    for link in links {
+        let attachment = match opt_s(&link, "attachment_id") {
+            Some(id) if valid_uuid(&id) => find_row(ctx, SP_ATTACHMENTS, json!(id), &opts)
+                .await?
+                .map(|row| attachment_json(rt, ctx, row)),
+            _ => None,
+        };
+        let mut link = sanitize_row(ctx, SP_ATTACHMENT_LINKS, link);
+        if let Some(map) = link.as_object_mut() {
+            map.insert("attachment".to_owned(), attachment.unwrap_or(Value::Null));
+        }
+        out.push(link);
+    }
+    Ok(Value::Array(out))
+}
+
+async fn link_to_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str) -> Res<Value> {
+    let input = Input::from_ctx(ctx, 0).await?;
+    let mut v = Validator::new(&input);
+    let single = v.string("attachment_id", 255);
+    let collection = v.string("collection_name", 255);
+    let many = match input.get("attachment_ids") {
+        None => None,
+        Some(Value::Array(items)) if !items.is_empty() => {
+            let mut ids = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(s) if !s.is_empty() => ids.push(s.clone()),
+                    Value::Number(n) => ids.push(n.to_string()),
+                    _ => v.fail("attachment_ids", "Each attachment id must be a string."),
+                }
+            }
+            Some(ids)
+        }
+        Some(_) => {
+            v.fail(
+                "attachment_ids",
+                "The attachment_ids must be a non-empty array.",
+            );
+            None
+        }
+    };
+    if single.is_none() && many.is_none() {
+        v.fail(
+            "attachment_id",
+            "The attachment_id field is required when attachment_ids is not present.",
+        );
+    }
+    v.finish()?;
+    authorize_target(rt, ctx, TargetAction::Link, table, record_id).await?;
+    let collection = collection.unwrap_or_else(|| "default".to_owned());
+
+    let Some(ids) = many else {
+        let id = single.ok_or_else(server_error)?;
+        let link = link_attachment(rt, ctx, &id, table, record_id, &collection)
+            .await?
+            .ok_or_else(|| not_found("Attachment not found"))?;
+        return Ok(sanitize_row(ctx, SP_ATTACHMENT_LINKS, link));
+    };
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    // Every id is checked first, so a bad id never leaves a partial batch linked.
+    for id in &unique {
+        let row = load_attachment(ctx, id).await.map_err(|e| {
+            if e.status() == 404 {
+                not_found("Attachment not found")
+            } else {
+                e
+            }
+        })?;
+        if !can_read_attachment(rt, ctx, &row).await? {
+            return Err(forbidden());
+        }
+    }
+    let mut links = Vec::new();
+    for id in &unique {
+        if let Some(link) = link_attachment(rt, ctx, id, table, record_id, &collection).await? {
+            links.push(sanitize_row(ctx, SP_ATTACHMENT_LINKS, link));
+        }
+    }
+    Ok(Value::Array(links))
+}
+
+/// Idempotently links one attachment; `None` when it does not exist in the tenant.
+async fn link_attachment(
+    rt: &Rt,
+    ctx: &RpcContext,
+    attachment_id: &str,
+    table: &str,
+    record_id: &str,
+    collection: &str,
+) -> Res<Option<Value>> {
+    let Ok(row) = load_attachment(ctx, attachment_id).await else {
+        return Ok(None);
+    };
+    if !can_read_attachment(rt, ctx, &row).await? {
+        return Err(forbidden());
+    }
+    let existing = list_rows(
+        ctx,
+        SP_ATTACHMENT_LINKS,
+        &[
+            ("attachment_id", eq(attachment_id)),
+            ("record_type", eq(table)),
+            ("record_id", eq(record_id)),
+            ("collection_name", eq(collection)),
+        ],
+        &tenant_opts(ctx),
+    )
+    .await?;
+    if let Some(first) = existing.into_iter().next() {
+        return Ok(Some(first));
+    }
+    create_link(ctx, attachment_id, table, record_id, collection)
+        .await
+        .map(Some)
+}
+
+pub(super) async fn unlink_from_record(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    let (table, record_id) = path_params(&ctx)?;
+    let attachment_id = ctx
+        .params
+        .get("attachment_id")
+        .cloned()
+        .ok_or_else(|| not_found("Link not found"))?;
+    authorize_target(rt, &ctx, TargetAction::Unlink, &table, &record_id).await?;
+    let mut filters = vec![
+        ("attachment_id", eq(&attachment_id)),
+        ("record_type", eq(&table)),
+        ("record_id", eq(&record_id)),
+    ];
+    if let Some(collection) = ctx.query.get("collection_name").filter(|c| !c.is_empty()) {
+        filters.push(("collection_name", eq(collection)));
+    }
+    let opts = tenant_opts(&ctx);
+    let links = list_rows(&ctx, SP_ATTACHMENT_LINKS, &filters, &opts).await?;
+    if links.is_empty() {
+        return Err(not_found("Link not found"));
+    }
+    for link in links {
+        if let Some(id) = link.get("id") {
+            ctx.records()
+                .delete(SP_ATTACHMENT_LINKS, id, &opts, None)
+                .await?;
+        }
+    }
+    Ok(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// view / download / preview
+// ---------------------------------------------------------------------------
+
+struct ReadResize {
+    spec: ResizeSpec,
+}
+
+/// PHP `resolveReadResize`: `None` when no transformation is asked for or possible.
+fn resolve_read_resize(rt: &Rt, ctx: &RpcContext, mime: &str) -> Res<Option<ReadResize>> {
+    if !rt.settings.read_resizing || !mime.starts_with("image/") || mime == "image/svg+xml" {
+        return Ok(None);
+    }
+    let q = &ctx.query;
+    if !["w", "h", "format", "size_name"]
+        .iter()
+        .any(|k| q.contains_key(*k))
+    {
+        return Ok(None);
+    }
+    let mut width = q.get("w").cloned();
+    let mut height = q.get("h").cloned();
+    let mut fit = q
+        .get("fit")
+        .cloned()
+        .unwrap_or_else(|| "contain".to_owned());
+    let format = q.get("format").cloned().unwrap_or_default();
+    let size_name = q.get("size_name").cloned().unwrap_or_default();
+    if !size_name.is_empty() {
+        let size = rt
+            .settings
+            .image_sizes
+            .get(&size_name)
+            .ok_or_else(|| rejected("Unknown size_name"))?;
+        if let Some(w) = size.width {
+            width = Some(w.to_string());
+        }
+        if let Some(h) = size.height {
+            height = Some(h.to_string());
+        }
+        if let Some(f) = size.fit {
+            fit = if f == Fit::Crop { "crop" } else { "contain" }.to_owned();
+        }
+    }
+    let fit = Fit::parse(&fit).ok_or_else(|| rejected("Invalid fit value"))?;
+    let (min, max) = (rt.settings.read_resizing_min, rt.settings.read_resizing_max);
+    let dimension = |value: Option<String>| -> Res<Option<u32>> {
+        let Some(raw) = value.filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        raw.parse::<u32>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .map(Some)
+            .ok_or_else(|| rejected(format!("Dimension must be between {min} and {max}")))
+    };
+    let (width, height) = (dimension(width)?, dimension(height)?);
+    if width.is_none() && height.is_none() {
+        return Ok(None);
+    }
+    let format = if format.is_empty() {
+        "jpg".to_owned()
+    } else {
+        format
+    };
+    if !rt.settings.read_resizing_formats.contains(&format) {
+        return Err(rejected("Invalid format value"));
+    }
+    let format = ImageFormat::parse(&format).ok_or_else(|| rejected("Invalid format value"))?;
+    Ok(Some(ReadResize {
+        spec: ResizeSpec {
+            width,
+            height,
+            fit,
+            format: Some(format),
+        },
+    }))
+}
+
+pub(super) async fn serve(rt: &Rt, ctx: RpcContext, inline: bool) -> Res<RawReply> {
+    let id = ctx.params.get("id").cloned().unwrap_or_default();
+    let row = load_attachment(&ctx, &id).await?;
+    if !can_read_attachment(rt, &ctx, &row).await? {
+        return Err(forbidden());
+    }
+    serve_row(rt, &ctx, &row, inline).await
+}
+
+pub(super) async fn preview(rt: &Rt, ctx: RpcContext) -> Res<RawReply> {
+    if !rt.settings.preview_url_enabled {
+        return Err(not_found("Attachment not found"));
+    }
+    require_signing_key(rt)?;
+    let id = ctx.params.get("id").cloned().unwrap_or_default();
+    let tenant = ctx.query.get("tenant").cloned().unwrap_or_default();
+    let expires = ctx
+        .query
+        .get("expires")
+        .and_then(|e| e.parse::<i64>().ok())
+        .unwrap_or(0);
+    let signature = ctx.query.get("signature").cloned().unwrap_or_default();
+    // Verified before any lookup, so the route never reveals whether an attachment exists.
+    if !verify_preview(
+        &rt.settings.signing_key,
+        &id,
+        &tenant,
+        expires,
+        &signature,
+        rt.now(),
+    ) {
+        return Err(gone("Invalid or expired preview URL"));
+    }
+    let row = load_attachment(&ctx, &id).await?;
+    // A signed link cannot reach a public-by-design file through a different visibility.
+    serve_row(rt, &ctx, &row, true).await
+}
+
+async fn serve_row(rt: &Rt, ctx: &RpcContext, row: &Value, inline: bool) -> Res<RawReply> {
+    if has_expired(rt, row) {
+        return Err(gone("Attachment has expired"));
+    }
+    let (disk, path) = (s(row, "disk"), s(row, "path"));
+    if !is_safe_relative_path(&path) {
+        return Err(not_found("File not found on disk"));
+    }
+    let mime = {
+        let m = s(row, "mime_type");
+        if m.is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            m
+        }
+    };
+    let filename = s(row, "filename");
+    let resize = if inline {
+        resolve_read_resize(rt, ctx, &mime)?
+    } else {
+        None
+    };
+    let data = rt
+        .storage
+        .get(&disk, &path, rt.settings.max_multipart_bytes)
+        .await
+        .map_err(|e| storage_error(&e))?;
+    if let Some(resize) = resize {
+        let resized = resize_checked(rt, &data, &resize.spec)?;
+        return Ok(RawReply {
+            status: 200,
+            headers: file_headers(true, &resized.mime, &filename, resized.bytes.len()),
+            body: Bytes::from(resized.bytes),
+        });
+    }
+    Ok(RawReply {
+        status: 200,
+        headers: file_headers(inline, &mime, &filename, data.len()),
+        body: data,
+    })
+}

@@ -220,6 +220,35 @@ pub type RpcFuture = Pin<Box<dyn Future<Output = Result<Value, SpApiError>> + Se
 /// Type-erased function handler.
 pub type RpcHandler = Arc<dyn Fn(RpcContext) -> RpcFuture + Send + Sync>;
 
+/// A non-JSON reply (a file download): sent as is, without the envelope.
+#[derive(Debug, Clone)]
+pub struct RawReply {
+    pub status: u16,
+    /// Response headers (`Content-Type`, `Content-Disposition`, ...); each replaces a
+    /// header of the same name.
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+}
+
+/// A JSON reply that also sets `meta` entries and response headers (a paginated list).
+#[derive(Debug, Clone, Default)]
+pub struct JsonReply {
+    pub data: Value,
+    /// Added to the envelope's `meta` (`next_cursor`, `total`, ...).
+    pub meta: Vec<(String, Value)>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Boxed future a [`JsonReply`] handler returns.
+pub type JsonReplyFuture = Pin<Box<dyn Future<Output = Result<JsonReply, SpApiError>> + Send>>;
+/// Type-erased [`JsonReply`] handler.
+pub type JsonReplyHandler = Arc<dyn Fn(RpcContext) -> JsonReplyFuture + Send + Sync>;
+
+/// Boxed future a raw handler returns.
+pub type RawRpcFuture = Pin<Box<dyn Future<Output = Result<RawReply, SpApiError>> + Send>>;
+/// Type-erased raw handler.
+pub type RawRpcHandler = Arc<dyn Fn(RpcContext) -> RawRpcFuture + Send + Sync>;
+
 /// One registered function: its handler, accepted methods and whether it is public.
 ///
 /// Functions are **not** public by default (PHP `isPublic = false`): a call without an
@@ -227,6 +256,10 @@ pub type RpcHandler = Arc<dyn Fn(RpcContext) -> RpcFuture + Send + Sync>;
 #[derive(Clone)]
 pub struct RpcFunction {
     handler: RpcHandler,
+    raw_handler: Option<RawRpcHandler>,
+    reply_handler: Option<JsonReplyHandler>,
+    max_body_bytes: Option<usize>,
+    tenant_query_param: Option<String>,
     methods: Vec<Method>,
     public: bool,
     pms_name: Vec<String>,
@@ -241,11 +274,54 @@ impl RpcFunction {
     {
         Self {
             handler: Arc::new(move |ctx| Box::pin(handler(ctx))),
+            raw_handler: None,
+            reply_handler: None,
+            max_body_bytes: None,
+            tenant_query_param: None,
             methods: DEFAULT_METHODS.to_vec(),
             public: false,
             pms_name: Vec::new(),
             description: None,
         }
+    }
+
+    /// A function that answers with a raw body (a file) instead of the JSON envelope. Errors
+    /// the handler returns are still rendered as envelopes.
+    pub fn new_raw<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(RpcContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<RawReply, SpApiError>> + Send + 'static,
+    {
+        let mut function = Self::new(|_| async { Ok(Value::Null) });
+        function.raw_handler = Some(Arc::new(move |ctx| Box::pin(handler(ctx))));
+        function
+    }
+
+    /// A function whose JSON reply also sets `meta` entries and headers (cursor pagination).
+    pub fn new_reply<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(RpcContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<JsonReply, SpApiError>> + Send + 'static,
+    {
+        let mut function = Self::new(|_| async { Ok(Value::Null) });
+        function.reply_handler = Some(Arc::new(move |ctx| Box::pin(handler(ctx))));
+        function
+    }
+
+    /// Reads the tenant from this query parameter when the tenant header is absent. Only for
+    /// functions that verify a signature binding the tenant (a signed preview link opened
+    /// by a browser cannot send headers); the value is otherwise client-controlled.
+    pub fn tenant_query_param(mut self, name: impl Into<String>) -> Self {
+        self.tenant_query_param = Some(name.into());
+        self
+    }
+
+    /// Caps the request body this function reads. The body is read through a limit, so an
+    /// oversized one is refused (`422` / `10004`) as soon as it crosses the cap, and a
+    /// declared `Content-Length` over it is refused before any byte is read.
+    pub fn max_body_bytes(mut self, limit: usize) -> Self {
+        self.max_body_bytes = Some(limit);
+        self
     }
 
     /// Restricts the accepted methods (default `GET`, `POST`, `PUT`, `PATCH`, `DELETE`).
@@ -596,7 +672,7 @@ async fn dispatch(
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let tenant = TenantId(header_str(request.headers(), &config.tenant_header).map(str::to_owned));
-    let tenant_enabled = config.enable_tenant_id || tenant.is_some();
+    let mut tenant = tenant;
 
     let table = match scope {
         Scope::Global => None,
@@ -611,6 +687,17 @@ async fn dispatch(
         Some(_) => None,
         None => rpc.find_global(requested),
     };
+
+    if tenant.0.is_none()
+        && let Some(param) = resolved
+            .as_ref()
+            .and_then(|r| r.function.tenant_query_param.as_deref())
+        && let Ok(Query(pairs)) = Query::<BTreeMap<String, String>>::try_from_uri(request.uri())
+        && let Some(value) = pairs.get(param).filter(|v| !v.is_empty())
+    {
+        tenant = TenantId(Some(value.clone()));
+    }
+    let tenant_enabled = config.enable_tenant_id || tenant.is_some();
 
     // 1. Authentication first. PHP's controller checks the table, tenant and function
     //    before `executeCustomFunction` authenticates, relying on the host's
@@ -707,14 +794,36 @@ async fn dispatch(
             .with_request_id(request_id.clone())
         })?;
     let headers = request.headers().clone();
-    let raw_body = Bytes::from_request(request, &()).await.map_err(|_| {
-        SpApiError::new(
-            422,
-            HttpErrorCode::InvalidRequest,
-            "Unreadable request body.",
-        )
-        .with_request_id(request_id.clone())
-    })?;
+    let raw_body = match resolved.function.max_body_bytes {
+        Some(limit) => {
+            let too_large = || {
+                SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidRequest,
+                    "The request body is too large.",
+                )
+                .with_request_id(request_id.clone())
+            };
+            let declared = headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            if declared.is_some_and(|n| n > limit as u64) {
+                return Err(too_large());
+            }
+            laravel::axum::body::to_bytes(request.into_body(), limit)
+                .await
+                .map_err(|_| too_large())?
+        }
+        None => Bytes::from_request(request, &()).await.map_err(|_| {
+            SpApiError::new(
+                422,
+                HttpErrorCode::InvalidRequest,
+                "Unreadable request body.",
+            )
+            .with_request_id(request_id.clone())
+        })?,
+    };
     let body = parse_body(&headers, &raw_body, &request_id)?;
 
     // Record scope: load the row as the caller before the handler runs: within its tenant
@@ -756,6 +865,31 @@ async fn dispatch(
         records: service,
     };
 
+    if let Some(raw) = &resolved.function.raw_handler {
+        let reply = raw(ctx)
+            .await
+            .map_err(|e| e.with_request_id(request_id.clone()))?;
+        let mut response = ApiResponse::ok(Value::Null, request_id)
+            .with_status(reply.status)
+            .with_raw_body(reply.body);
+        for (name, value) in reply.headers {
+            response = response.with_header(name, value);
+        }
+        return Ok(response);
+    }
+    if let Some(reply_handler) = &resolved.function.reply_handler {
+        let reply = reply_handler(ctx)
+            .await
+            .map_err(|e| e.with_request_id(request_id.clone()))?;
+        let mut response = ApiResponse::ok(reply.data, request_id).with_meta_registry(meta);
+        for (key, value) in reply.meta {
+            response = response.with_meta(key, value);
+        }
+        for (name, value) in reply.headers {
+            response = response.with_header(name, value);
+        }
+        return Ok(response);
+    }
     let data = (resolved.function.handler)(ctx)
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;

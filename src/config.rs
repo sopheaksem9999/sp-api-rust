@@ -96,14 +96,92 @@ pub struct SpPgsqlConfig {
     pub tenant_column_type: String,
 }
 
+/// Attachments (PHP `config/sp-attachments.php`). See [`crate::modules::attachments`].
 #[derive(Debug, Clone, Section)]
 pub struct SpAttachmentsConfig {
+    /// PHP `attachments.enabled` (default `true`). With the `attachments` Cargo feature, the
+    /// three built-in tables and the `sp_attachments` functions are registered when on.
+    #[env("SP_ATTACHMENTS_ENABLED", default = true)]
+    pub enabled: bool,
+    /// PHP `attachments.max_upload_size` (kilobytes, default 10240). Enforced while the body
+    /// streams in, and again at `complete-upload`.
     #[env("SP_ATTACHMENTS_MAX_UPLOAD_KB", default = 10_240)]
     pub max_upload_kb: u64,
     #[env("SP_ATTACHMENTS_DEFAULT_TEMP_VISIBILITY", default = "temp_private")]
     pub default_temp_visibility: String,
     #[env("SP_ATTACHMENTS_MAX_TEMP_TIMEOUT_MINUTES", default = 43_200)]
     pub max_temp_timeout_minutes: u64,
+    /// PHP `attachments.temp_lifetime` (minutes, default 1440): the expiry of a temporary
+    /// attachment without an explicit timeout.
+    #[env("SP_ATTACHMENTS_TEMP_LIFETIME", default = 1_440)]
+    pub temp_lifetime_minutes: u64,
+    /// Disk of `public` / `temp_public` attachments (PHP `disk_public`).
+    #[env("SP_ATTACHMENTS_DISK_PUBLIC", default = "public")]
+    pub disk_public: String,
+    /// Disk of `private` / `temp_private` attachments (PHP `disk_private`).
+    #[env("SP_ATTACHMENTS_DISK_PRIVATE", default = "local")]
+    pub disk_private: String,
+    /// PHP `attachments.protect_temp_public_via_download`.
+    #[env("SP_ATTACHMENTS_PROTECT_TEMP_PUBLIC", default = false)]
+    pub protect_temp_public_via_download: bool,
+    /// PHP `attachments.preview_url_enabled`.
+    #[env("SP_ATTACHMENTS_PREVIEW_URL_ENABLED", default = false)]
+    pub preview_url_enabled: bool,
+    /// PHP `attachments.preview_url_ttl_seconds`.
+    #[env("SP_ATTACHMENTS_PREVIEW_URL_TTL", default = 300)]
+    pub preview_url_ttl_seconds: u64,
+    /// PHP `attachments.read_resizing`.
+    #[env("SP_ATTACHMENTS_READ_RESIZING", default = false)]
+    pub read_resizing: bool,
+    #[env("SP_ATTACHMENTS_READ_RESIZING_MIN", default = 32)]
+    pub read_resizing_min: u32,
+    #[env("SP_ATTACHMENTS_READ_RESIZING_MAX", default = 2_000)]
+    pub read_resizing_max: u32,
+    #[env(
+        "SP_ATTACHMENTS_READ_RESIZING_FORMATS",
+        separator = ",",
+        default = vec!["webp".to_owned(), "jpg".to_owned(), "jpeg".to_owned(), "png".to_owned(), "gif".to_owned()]
+    )]
+    pub read_resizing_formats: Vec<String>,
+    /// PHP `attachments.folder_delete_strategy`: `legacy` | `restrict`.
+    #[env("SP_ATTACHMENTS_FOLDER_DELETE_STRATEGY", default = "legacy")]
+    pub folder_delete_strategy: String,
+    /// PHP `attachments.direct_upload.enabled`.
+    #[env("SP_ATTACHMENTS_DIRECT_UPLOAD", default = false)]
+    pub direct_upload_enabled: bool,
+    /// PHP `direct_upload.presign_ttl_seconds`.
+    #[env("SP_ATTACHMENTS_PRESIGN_TTL", default = 1_800)]
+    pub presign_ttl_seconds: u64,
+    /// PHP `direct_upload.min_multipart_size_bytes`: the `part_size` answered to clients.
+    #[env("SP_ATTACHMENTS_MULTIPART_PART_SIZE", default = 104_857_600)]
+    pub multipart_part_size: u64,
+    /// Largest object a multipart upload may complete into, in megabytes (Rust-only bound;
+    /// PHP has none).
+    #[env("SP_ATTACHMENTS_MAX_MULTIPART_MB", default = 5_120)]
+    pub max_multipart_mb: u64,
+    /// PHP `direct_upload.storage_prefix`.
+    #[env("SP_ATTACHMENTS_STORAGE_PREFIX", default = "attachments")]
+    pub storage_prefix: String,
+    /// PHP `attachments.blocked_extensions`.
+    #[env(
+        "SP_ATTACHMENTS_BLOCKED_EXTENSIONS",
+        separator = ",",
+        default = vec![
+            "php", "php3", "php4", "php5", "php7", "php8", "phtml", "phar", "sh", "bash", "exe",
+            "bat", "cmd", "cgi", "pl", "py", "jsp", "asp", "aspx", "pht",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    )]
+    pub blocked_extensions: Vec<String>,
+    /// PHP `attachments.allowed_extensions`; empty allows every non-blocked extension.
+    #[env("SP_ATTACHMENTS_ALLOWED_EXTENSIONS", separator = ",", default = Vec::<String>::new())]
+    pub allowed_extensions: Vec<String>,
+    /// Largest image (width x height) the module will hand to a resizer. A header claiming
+    /// more is refused before any decode (decompression-bomb guard; Rust-only).
+    #[env("SP_ATTACHMENTS_MAX_IMAGE_PIXELS", default = 50_000_000)]
+    pub max_image_pixels: u64,
 }
 
 /// Audit trail (PHP `config/sp-audit.php`). See [`crate::modules::audit`].

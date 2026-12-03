@@ -1,5 +1,7 @@
 //! Built-in API modules mounted next to the dynamic CRUD routes.
 
+#[cfg(feature = "attachments")]
+pub mod attachments;
 #[cfg(feature = "audit")]
 pub mod audit;
 #[cfg(feature = "bulk")]
