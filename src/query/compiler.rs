@@ -365,20 +365,15 @@ fn compile_single_op(
             let placeholders = push_typed_list(values, col_type, state)?;
             Ok(format!("{col_ref} NOT IN ({})", placeholders.join(", ")))
         }
-        FilterOperator::Like => {
-            let pat = normalize_like_pattern(first_value(values, operator)?);
+        FilterOperator::Like | FilterOperator::Contains => {
+            let pat = contains_pattern(first_value(values, operator)?);
             let p = state.push_bind(BindValue::String(pat));
             Ok(format!("{col_ref} LIKE {p}"))
         }
         FilterOperator::NotLike => {
-            let pat = normalize_like_pattern(first_value(values, operator)?);
+            let pat = contains_pattern(first_value(values, operator)?);
             let p = state.push_bind(BindValue::String(pat));
             Ok(format!("{col_ref} NOT LIKE {p}"))
-        }
-        FilterOperator::Contains => {
-            let pat = format!("%{}%", first_value(values, operator)?);
-            let p = state.push_bind(BindValue::String(pat));
-            Ok(format!("{col_ref} LIKE {p}"))
         }
         FilterOperator::StartsWith => {
             let pat = format!("{}%", first_value(values, operator)?);
@@ -401,7 +396,7 @@ fn compile_single_op(
             Ok(format!("{col_ref} NOT LIKE {p}"))
         }
         FilterOperator::Ilike => {
-            let pat = normalize_like_pattern(first_value(values, operator)?);
+            let pat = ilike_pattern(first_value(values, operator)?);
             let p = state.push_bind(BindValue::String(pat));
             match dialect {
                 DbDialect::Postgres => Ok(format!("{col_ref} ILIKE {p}")),
@@ -476,12 +471,17 @@ fn first_value(values: &[String], operator: FilterOperator) -> Result<&String, S
     })
 }
 
-pub(crate) fn normalize_like_pattern(raw: &str) -> String {
-    if raw.contains('*') {
-        raw.replace('*', "%")
-    } else {
-        raw.to_owned()
-    }
+/// `like` / `contains` / `not_like` pattern: a contains search, as PHP binds it
+/// (`'%' . $value . '%'`). The value is used as given: `*` is a literal, `%` / `_` stay
+/// wildcards and nothing is escaped (PHP does not escape either).
+pub(crate) fn contains_pattern(raw: &str) -> String {
+    format!("%{raw}%")
+}
+
+/// `ilike` pattern (also under `not.`): PHP `applyCaseInsensitiveLike`,
+/// `'%' . str_replace('*', '%', $value) . '%'`.
+pub(crate) fn ilike_pattern(raw: &str) -> String {
+    contains_pattern(&raw.replace('*', "%"))
 }
 
 #[allow(clippy::result_large_err)]

@@ -213,19 +213,37 @@ fn quoted_value_with_comma() {
 
 #[test]
 fn like_family() {
-    // like: `*` is a `%` alias, case-sensitive.
-    assert_eq!(matching_ids(&[("name", "like.Ac*")]), vec![1]);
+    // like: a case-sensitive contains search (`%v%`, PHP parity); `*` is a literal.
+    assert_eq!(matching_ids(&[("name", "like.Acme")]), vec![1]);
+    assert_eq!(matching_ids(&[("name", "like.cme")]), vec![1, 4]);
+    assert_eq!(matching_ids(&[("name", "like.Ac*")]), Vec::<i64>::new());
     assert_eq!(matching_ids(&[("name", "like.%me%")]), vec![1, 4]);
     assert_eq!(matching_ids(&[("name", "like.H_oli")]), vec![6]);
-    // ilike: case-insensitive.
+    // ilike: a case-insensitive contains search; `*` is a `%` alias.
+    assert_eq!(matching_ids(&[("name", "ilike.ACME")]), vec![1, 4]);
+    assert_eq!(matching_ids(&[("name", "ilike.lob")]), vec![2]);
     assert_eq!(matching_ids(&[("name", "ilike.*ACME*")]), vec![1, 4]);
+    assert_eq!(matching_ids(&[("name", "ilike.ac*bs")]), vec![4]);
+    assert_eq!(
+        matching_ids(&[("name", "not.ilike.acme")]),
+        vec![2, 3, 5, 6]
+    );
     assert_eq!(
         matching_ids(&[("name", "not.ilike.*acme*")]),
         vec![2, 3, 5, 6]
     );
     assert_eq!(
-        matching_ids(&[("name", "not_like.*Inc*")]),
+        matching_ids(&[("name", "not_like.Inc")]),
         vec![2, 3, 4, 5, 6]
+    );
+    assert_eq!(
+        matching_ids(&[("name", "not.like.Inc")]),
+        vec![2, 3, 4, 5, 6]
+    );
+    // `*` is literal for (not_)like, so nothing contains `In*`.
+    assert_eq!(
+        matching_ids(&[("name", "not_like.In*")]),
+        vec![1, 2, 3, 4, 5, 6]
     );
     // contains / starts_with / ends_with wrap the value in `%`.
     assert_eq!(matching_ids(&[("name", "contains.lob")]), vec![2]);
@@ -248,10 +266,12 @@ fn like_family() {
         matching_ids(&[("notes", "not.contains.zzz")]),
         vec![1, 2, 4, 5, 6]
     );
-    // Backslash escapes a wildcard (default LIKE escape).
-    assert_eq!(matching_ids(&[("notes", r"like.100\%*")]), vec![4]);
+    // Backslash escapes a wildcard (default LIKE escape); the value is not escaped for the
+    // caller, so `%` / `_` stay wildcards inside the contains pattern.
+    assert_eq!(matching_ids(&[("notes", r"like.100\%")]), vec![4]);
     assert_eq!(matching_ids(&[("notes", r"like.a\_b")]), vec![5]);
     assert_eq!(matching_ids(&[("notes", "like.a_b")]), vec![5]);
+    assert_eq!(matching_ids(&[("notes", "like._")]), vec![1, 4, 5, 6]);
 }
 
 #[test]
@@ -332,10 +352,12 @@ fn nested_or_and_groups() {
 
 #[test]
 fn quantified_conditions() {
+    assert_eq!(matching_ids(&[("name", "like(any).{Ac,Hoo}")]), vec![1, 6]);
     assert_eq!(
         matching_ids(&[("name", "like(any).{Ac*,Hoo*}")]),
-        vec![1, 6]
+        Vec::<i64>::new()
     );
+    assert_eq!(matching_ids(&[("name", "ilike(all).{a,c}")]), vec![1, 4]);
     assert_eq!(
         matching_ids(&[("name", "ilike(all).{*a*,*c*}")]),
         vec![1, 4]
@@ -1496,6 +1518,74 @@ mod http_list {
         assert_eq!(data_ids(&with_zero.json()).len(), 3);
         assert_eq!(data_ids(&with_zero.json()), data_ids(&without.json()));
         assert_eq!(with_zero.json()["meta"]["direction"], "next");
+    }
+
+    /// SPAPI-66: the query strings the JS client builds for `{ name: { ilike: 'cola' } }`,
+    /// `{ name: { like: 'Acme' } }` and `{ name: { not: { ilike: 'x' } } }` are contains
+    /// searches, as on the PHP host (`%v%`).
+    #[laravel::test]
+    async fn js_client_like_and_ilike_are_contains_searches() {
+        let app = app_with("rpc");
+        let seed = seed(&app).await;
+        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let cola = service
+            .create(
+                "customers",
+                json!({"name": "Coca-Cola Co", "total": 10, "secret": "s", "api_token": "t"}),
+                &opts("t-1"),
+            )
+            .await
+            .expect("seed cola")["id"]
+            .as_i64()
+            .unwrap();
+        // A t-2 row that would match: tenancy still applies.
+        service
+            .create(
+                "customers",
+                json!({"name": "Pepsi Cola", "total": 10, "secret": "s", "api_token": "t"}),
+                &opts("t-2"),
+            )
+            .await
+            .expect("seed t-2 cola");
+
+        let ids_for = async |params: &[(&str, &str)]| -> Vec<i64> {
+            let mut all = params.to_vec();
+            all.extend([("per_page", "100"), ("sortby", "id"), ("order", "asc")]);
+            let res = list(&app, "t-1", &all).await;
+            res.assert_ok();
+            let body = res.json();
+            assert_eq!(body["success"], true, "{body}");
+            data_ids(&body)
+        };
+
+        assert_eq!(ids_for(&[("name", "ilike.cola")]).await, vec![cola]);
+        assert_eq!(ids_for(&[("name", "ilike.COLA")]).await, vec![cola]);
+        assert_eq!(ids_for(&[("name", "ilike.co*co")]).await, vec![cola]);
+        // like is case-sensitive.
+        assert_eq!(ids_for(&[("name", "like.Cola")]).await, vec![cola]);
+        assert_eq!(ids_for(&[("name", "like.cola")]).await, Vec::<i64>::new());
+        assert_eq!(
+            ids_for(&[("name", "like.Acme")]).await,
+            vec![seed.id("Acme, Inc.")]
+        );
+        assert_eq!(
+            ids_for(&[("name", "contains.Acme")]).await,
+            vec![seed.id("Acme, Inc.")]
+        );
+        // not.ilike excludes every name containing `o` in any case.
+        let mut expected = seed.ids(&["Acme, Inc.", "Initech", "Umbrella", "Stark", "Wayne"]);
+        expected.sort_unstable();
+        assert_eq!(ids_for(&[("name", "not.ilike.O")]).await, expected);
+        assert_eq!(
+            ids_for(&[("name", "ilike(any).{acme,hoo}")]).await,
+            seed.ids(&["Acme, Inc.", "Hooli"])
+        );
+        // starts_with / ends_with are unchanged.
+        assert_eq!(
+            ids_for(&[("name", "starts_with.Cola")]).await,
+            Vec::<i64>::new()
+        );
+        assert_eq!(ids_for(&[("name", "ends_with.Co")]).await, vec![cola]);
     }
 
     #[laravel::test]

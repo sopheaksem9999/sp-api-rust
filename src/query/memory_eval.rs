@@ -10,10 +10,11 @@
 //!   filter is true. So `neq`, `not_in`, `not_like`, `not.gt` ... never match a `NULL`.
 //! - Filter values are typed by the column type exactly as the compiler binds them
 //!   (`coerce_bind_value`): numeric columns compare numerically, others as strings.
-//! - `like`/`ilike` use `*` as a `%` alias; `%` and `_` are wildcards and `\` escapes the next
-//!   character (the default LIKE escape). `contains`/`starts_with`/`ends_with` wrap the value
-//!   in `%` without `*` normalisation, as the compiler does. `like` is case-sensitive, `ilike`
-//!   is not.
+//! - `like`/`contains`/`not_like`/`ilike` are contains searches (`%v%`, PHP parity); `ilike`
+//!   alone treats `*` as a `%` alias. `starts_with`/`ends_with` wrap one side only. `%` and `_`
+//!   in the value stay wildcards and `\` escapes the next character (the default LIKE escape).
+//!   The patterns come from the compiler's builders, so both evaluators bind the same string.
+//!   `like` is case-sensitive, `ilike` is not.
 //! - `in.()` matches nothing and `not_in.()` matches everything (Laravel `whereIn([])` /
 //!   `whereNotIn([])`).
 //! - Operators that need a database (regex/match family, full-text search, array/range) and
@@ -31,7 +32,7 @@ use serde_json::{Map, Value};
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::FilterOperator;
 use crate::query::compiler::{
-    BindValue, coerce_bind_value, normalize_like_pattern, validate_column,
+    BindValue, coerce_bind_value, contains_pattern, ilike_pattern, validate_column,
 };
 use crate::query::cursor::{
     CursorPaginator, CursorQuery, CursorToken, json_to_bind, reads_backwards,
@@ -233,24 +234,15 @@ fn eval_op(
         FilterOperator::NotIn if values.is_empty() => Some(true),
         FilterOperator::In => eval_in(values, value, col_type)?,
         FilterOperator::NotIn => kleene_not(eval_in(values, value, col_type)?),
-        FilterOperator::Like => like_truth(
-            value,
-            &normalize_like_pattern(first_value(values, op)?),
-            false,
-        ),
+        FilterOperator::Like | FilterOperator::Contains => {
+            like_truth(value, &contains_pattern(first_value(values, op)?), false)
+        }
         FilterOperator::NotLike => kleene_not(like_truth(
             value,
-            &normalize_like_pattern(first_value(values, op)?),
+            &contains_pattern(first_value(values, op)?),
             false,
         )),
-        FilterOperator::Ilike => like_truth(
-            value,
-            &normalize_like_pattern(first_value(values, op)?),
-            true,
-        ),
-        FilterOperator::Contains => {
-            like_truth(value, &format!("%{}%", first_value(values, op)?), false)
-        }
+        FilterOperator::Ilike => like_truth(value, &ilike_pattern(first_value(values, op)?), true),
         FilterOperator::StartsWith => {
             like_truth(value, &format!("{}%", first_value(values, op)?), false)
         }

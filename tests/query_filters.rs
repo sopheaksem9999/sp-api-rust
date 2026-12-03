@@ -370,8 +370,8 @@ fn parses_and_compiles_quantifiers_and_dialect_ilike() {
     assert_eq!(
         compiled_sqlite.binds,
         vec![
-            BindValue::String("a".to_owned()),
-            BindValue::String("b".to_owned()),
+            BindValue::String("%a%".to_owned()),
+            BindValue::String("%b%".to_owned()),
         ]
     );
 
@@ -431,7 +431,7 @@ fn relation_filter_enforces_nesting_limit_and_tenant_guard() {
     assert_eq!(
         compiled.binds,
         vec![
-            BindValue::String("Acme".to_owned()),
+            BindValue::String("%Acme%".to_owned()),
             BindValue::String("tenant-42".to_owned()),
         ]
     );
@@ -486,10 +486,11 @@ fn compile_for_dialect(column: &str, value: &str, dialect: DbDialect) -> (String
 
 #[test]
 fn compiles_ilike_across_dialects() {
+    // PHP `applyCaseInsensitiveLike`: `'%' . str_replace('*', '%', $value) . '%'`.
     let (pg_sql, pg_binds) =
         compile_for_dialect("display_name", "ilike.*acme*", DbDialect::Postgres);
     assert_eq!(pg_sql, "display_name ILIKE $1");
-    assert_eq!(pg_binds, vec![BindValue::String("%acme%".to_owned())]);
+    assert_eq!(pg_binds, vec![BindValue::String("%%acme%%".to_owned())]);
 
     for dialect in [DbDialect::Mysql, DbDialect::Sqlite] {
         let (sql, binds) = compile_for_dialect("display_name", "ilike.*acme*", dialect);
@@ -497,8 +498,122 @@ fn compiles_ilike_across_dialects() {
             sql, "LOWER(display_name) LIKE LOWER(?)",
             "for dialect {dialect:?}"
         );
-        assert_eq!(binds, vec![BindValue::String("%acme%".to_owned())]);
+        assert_eq!(binds, vec![BindValue::String("%%acme%%".to_owned())]);
     }
+}
+
+fn one_string_bind(binds: &[BindValue]) -> &str {
+    match binds {
+        [BindValue::String(s)] => s,
+        other => panic!("expected one string bind, got {other:?}"),
+    }
+}
+
+/// SPAPI-66: `like`/`ilike` are contains searches, as in PHP `QueryBuilderFiltersUtils`:
+/// `like`/`contains`/`not_like` bind `'%' . $value . '%'` (value as given: `*` is a literal,
+/// `%`/`_` stay wildcards, nothing is escaped); `ilike`/`not.ilike` bind
+/// `'%' . str_replace('*', '%', $value) . '%'`.
+#[test]
+fn like_and_ilike_wrap_the_value_as_a_contains_pattern_like_php() {
+    for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+        let p = if dialect == DbDialect::Postgres {
+            "$1"
+        } else {
+            "?"
+        };
+        for (value, sql, bind) in [
+            // JS client: `{ name: { like: 'Acme' } }` -> `name=like.Acme`.
+            ("like.Acme", format!("display_name LIKE {p}"), "%Acme%"),
+            // `*` is not a wildcard for `like` in PHP: it stays literal.
+            ("like.Ac*me", format!("display_name LIKE {p}"), "%Ac*me%"),
+            // User wildcards and backslash escapes pass through untouched.
+            ("like.%me%", format!("display_name LIKE {p}"), "%%me%%"),
+            ("like.H_oli", format!("display_name LIKE {p}"), "%H_oli%"),
+            (r"like.100\%", format!("display_name LIKE {p}"), r"%100\%%"),
+            ("contains.Acme", format!("display_name LIKE {p}"), "%Acme%"),
+            ("not_like.x", format!("display_name NOT LIKE {p}"), "%x%"),
+            ("not.like.x", format!("display_name NOT LIKE {p}"), "%x%"),
+            (
+                "not.like.a*b",
+                format!("display_name NOT LIKE {p}"),
+                "%a*b%",
+            ),
+            (
+                "not.contains.x",
+                format!("NOT (display_name LIKE {p})"),
+                "%x%",
+            ),
+            // starts_with / ends_with keep their one-sided patterns.
+            ("starts_with.Ac", format!("display_name LIKE {p}"), "Ac%"),
+            ("ends_with.me", format!("display_name LIKE {p}"), "%me"),
+            (
+                "not.starts_with.Ac",
+                format!("display_name NOT LIKE {p}"),
+                "Ac%",
+            ),
+            (
+                "not_ends_with.me",
+                format!("display_name NOT LIKE {p}"),
+                "%me",
+            ),
+        ] {
+            let (got_sql, binds) = compile_for_dialect("display_name", value, dialect);
+            assert_eq!(got_sql, sql, "`{value}` on {dialect:?}");
+            assert_eq!(one_string_bind(&binds), bind, "`{value}` on {dialect:?}");
+        }
+
+        let (ilike, neg_ilike) = if dialect == DbDialect::Postgres {
+            (
+                "display_name ILIKE $1".to_owned(),
+                "NOT (display_name ILIKE $1)".to_owned(),
+            )
+        } else {
+            (
+                "LOWER(display_name) LIKE LOWER(?)".to_owned(),
+                "NOT (LOWER(display_name) LIKE LOWER(?))".to_owned(),
+            )
+        };
+        for (value, sql, bind) in [
+            // JS client: `{ name: { ilike: 'cola' } }` -> `name=ilike.cola`.
+            ("ilike.cola", &ilike, "%cola%"),
+            ("ilike.co*la", &ilike, "%co%la%"),
+            ("ilike.%cola", &ilike, "%%cola%"),
+            // JS client: `{ name: { not: { ilike: 'x' } } }` -> `name=not.ilike.x`.
+            ("not.ilike.x", &neg_ilike, "%x%"),
+            ("not.ilike.a*b", &neg_ilike, "%a%b%"),
+        ] {
+            let (got_sql, binds) = compile_for_dialect("display_name", value, dialect);
+            assert_eq!(&got_sql, sql, "`{value}` on {dialect:?}");
+            assert_eq!(one_string_bind(&binds), bind, "`{value}` on {dialect:?}");
+        }
+    }
+}
+
+#[test]
+fn like_quantifiers_wrap_each_item() {
+    let (sql, binds) =
+        compile_for_dialect("display_name", "like(any).{Ac*,SHOP}", DbDialect::Postgres);
+    assert_eq!(sql, "(display_name LIKE $1 OR display_name LIKE $2)");
+    assert_eq!(
+        binds,
+        vec![
+            BindValue::String("%Ac*%".to_owned()),
+            BindValue::String("%SHOP%".to_owned()),
+        ]
+    );
+
+    let (sql, binds) = compile_for_dialect("display_name", "ilike(all).{a*b,c}", DbDialect::Sqlite);
+    assert_eq!(
+        sql,
+        "(LOWER(display_name) LIKE LOWER(?) AND LOWER(display_name) LIKE LOWER(?))"
+    );
+    assert_eq!(
+        binds,
+        vec![
+            BindValue::String("%a%b%".to_owned()),
+            BindValue::String("%c%".to_owned()),
+        ]
+    );
 }
 
 #[test]
