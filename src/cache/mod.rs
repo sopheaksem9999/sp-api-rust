@@ -918,3 +918,20 @@ where
         work.await;
     }
 }
+
+/// Fire and forget (audit): spawns `work` like [`run_detached`] but never waits for it, so
+/// the caller is not delayed by it. A panic in `work` is contained by the runtime. With no
+/// runtime at all it runs inline, as there is nothing to spawn onto.
+#[cfg(feature = "audit")]
+pub(crate) async fn spawn_detached<F>(work: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if laravel::context::Context::current().is_some() {
+        drop(laravel::task::spawn(work));
+    } else if tokio::runtime::Handle::try_current().is_ok() {
+        drop(tokio::spawn(work));
+    } else {
+        work.await;
+    }
+}

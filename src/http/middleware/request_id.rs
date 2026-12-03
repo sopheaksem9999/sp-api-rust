@@ -75,6 +75,20 @@ pub struct RequestIdMiddleware;
 
 impl Middleware for RequestIdMiddleware {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        // Installed by the host and by the package's routes: the outer one wins.
+        if let Some(existing) = request.extension::<RequestId>().map(|id| id.0.clone()) {
+            if ClientContext::current().is_some() {
+                return Ok(next.run(request).await);
+            }
+            let context = ClientContext {
+                request_id: Some(existing),
+                ip_address: Some(request.ip().to_string()),
+                user_agent: request
+                    .header("user-agent")
+                    .map(|agent| agent.chars().take(MAX_USER_AGENT_LEN).collect()),
+            };
+            return Ok(context.scope(next.run(request)).await);
+        }
         let id = sanitize_or_generate(request.header(REQUEST_ID_HEADER));
         request.extensions_mut().insert(RequestId(id.clone()));
         let context = ClientContext {

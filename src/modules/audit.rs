@@ -75,6 +75,9 @@ const TIMESTAMPS: [&str; 3] = ["created_at", "updated_at", "deleted_at"];
 /// `limit` of `field-timeline`: PHP applies none (default 50); this bounds it.
 const MAX_TIMELINE_LIMIT: usize = 10_000;
 const DEFAULT_TIMELINE_LIMIT: usize = 50;
+/// Longest a queue may take to accept one entry; the write has long returned (the observer
+/// is spawned, not awaited), this only frees the task.
+const DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SCAN_PAGE: &str = "500";
 
 /// Tiny local helper so a panicking filter / queue is contained without a new dependency.
@@ -117,6 +120,8 @@ pub struct AuditSettings {
     pub log_relationships: bool,
     pub subject_fields: Vec<String>,
     pub recap_max_fields: usize,
+    /// Most rows `stats` scans (newest first).
+    pub stats_max_rows: usize,
     pub entity_labels: BTreeMap<String, String>,
     pub main_field_labels: BTreeMap<String, String>,
 }
@@ -139,6 +144,7 @@ impl AuditSettings {
             log_relationships: config.log_relationships,
             subject_fields: config.subject_fields.clone(),
             recap_max_fields: config.recap_max_fields as usize,
+            stats_max_rows: config.stats_max_rows as usize,
             entity_labels: config.entity_labels.clone(),
             main_field_labels: config.main_field_labels.clone(),
         }
@@ -375,6 +381,7 @@ struct InMemoryQueueState {
     jobs: Mutex<Vec<AuditLogJob>>,
     fail: std::sync::atomic::AtomicBool,
     panic: std::sync::atomic::AtomicBool,
+    delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl InMemoryAuditQueue {
@@ -405,6 +412,14 @@ impl InMemoryAuditQueue {
         self.state.fail.store(fail, Ordering::SeqCst);
     }
 
+    /// Every following dispatch takes this long (a slow queue backend).
+    pub fn delay_dispatch(&self, delay: std::time::Duration) {
+        self.state.delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
     /// Every following dispatch panics.
     pub fn panic_on_dispatch(&self, panic: bool) {
         self.state.panic.store(panic, Ordering::SeqCst);
@@ -414,6 +429,10 @@ impl InMemoryAuditQueue {
 impl AuditQueue for InMemoryAuditQueue {
     fn dispatch(&self, job: AuditLogJob) -> BoxFuture<'_, Result<(), SpApiError>> {
         Box::pin(async move {
+            let delay = self.state.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
             assert!(
                 !self.state.panic.load(Ordering::SeqCst),
                 "audit queue panicked"
@@ -562,6 +581,9 @@ fn entity_id_text(id: &Value) -> Option<String> {
 
 /// Receives the committed events of [`RecordService`] with the call's [`AuditContext`].
 pub trait AuditObserver: Send + Sync {
+    /// The audit table whose reads the record service filters per entity.
+    fn table(&self) -> String;
+
     fn observe(&self, events: Vec<RecordEvent>, context: AuditContext) -> BoxFuture<'static, ()>;
 }
 
@@ -644,8 +666,11 @@ impl LogRecordAuditListener {
                 }
             };
             let queue = inner.queue.clone();
-            let outcome = CatchUnwind(Box::pin(async move { queue.dispatch(job).await })).await;
-            if !matches!(outcome, Ok(Ok(()))) {
+            let outcome = CatchUnwind(Box::pin(async move {
+                tokio::time::timeout(DISPATCH_TIMEOUT, queue.dispatch(job)).await
+            }))
+            .await;
+            if !matches!(outcome, Ok(Ok(Ok(())))) {
                 inner.failures.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -831,6 +856,10 @@ impl ListenerInner {
 }
 
 impl AuditObserver for LogRecordAuditListener {
+    fn table(&self) -> String {
+        self.inner.settings.table.clone()
+    }
+
     fn observe(&self, events: Vec<RecordEvent>, context: AuditContext) -> BoxFuture<'static, ()> {
         let inner = self.inner.clone();
         Box::pin(Self::dispatch_all(inner, events, context))
@@ -1256,7 +1285,7 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
         &self,
         filters: &StatsFilters,
         tenant: Option<&str>,
-        hidden_entities: &BTreeSet<String>,
+        readable_entities: Option<&BTreeSet<String>>,
     ) -> Result<Value, SpApiError> {
         let mut query: Vec<(String, String)> = Vec::new();
         let mut created_at = |op: &str, value: &str| {
@@ -1276,18 +1305,24 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
                 "entity_type".to_owned(),
                 format!("eq.{}", table_name_from_entity_type(entity)),
             ));
+        } else if let Some(allowed) = readable_entities {
+            // Allow-list pushed into the read, so the row cap counts readable rows only.
+            query.push(("entity_type".to_owned(), entity_type_filter(allowed)));
         }
         if let Some(event) = &filters.event {
             query.push(("event".to_owned(), format!("eq.{event}")));
         }
-        let rows = self
+        let cap = self.settings.stats_max_rows.max(1);
+        let mut rows = self
             .scan(
                 tenant,
                 &query,
                 Some("id,event,user_id,entity_type"),
-                usize::MAX,
+                cap + 1,
             )
             .await?;
+        let truncated = rows.len() > cap;
+        rows.truncate(cap);
 
         let mut total = 0u64;
         let mut by_event: BTreeMap<String, u64> = BTreeMap::new();
@@ -1295,7 +1330,10 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
         let mut by_entity: BTreeMap<String, u64> = BTreeMap::new();
         for row in &rows {
             let entity = row.get("entity_type").and_then(Value::as_str);
-            if entity.is_some_and(|entity| hidden_entities.contains(entity)) {
+            // Allow-list: an unknown, unregistered or null entity type is never counted.
+            if readable_entities
+                .is_some_and(|allowed| !entity.is_some_and(|entity| allowed.contains(entity)))
+            {
                 continue;
             }
             total += 1;
@@ -1309,12 +1347,18 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
                 *by_entity.entry(entity.to_owned()).or_default() += 1;
             }
         }
-        Ok(json!({
+        let mut stats = json!({
             "total": total,
             "by_event": by_event,
             "by_user": by_user,
             "by_entity": by_entity,
-        }))
+        });
+        if truncated {
+            // Only the newest `stats_max_rows` rows were counted.
+            stats["truncated"] = json!(true);
+            stats["max_rows"] = json!(cap);
+        }
+        Ok(stats)
     }
 
     fn field_is_hidden(&self, entity_type: &str, field: &str) -> bool {
@@ -1460,34 +1504,46 @@ fn principal_of(ctx: &RpcContext) -> Option<AuthenticatedPrincipal> {
     })
 }
 
-/// Entity types the caller may not read through the audit trail: no `read` access to the
-/// table or an own-records restriction (the trail cannot tell which entity rows are theirs).
-async fn unreadable_entities(
-    ctx: &RpcContext,
+/// The allow-list of entity types whose audit rows `principal` may read: registered tables
+/// with `read` enabled and allowed for them and no own-records restriction (the trail cannot
+/// tell which entity rows are theirs). Anything else, including an unregistered or null
+/// entity type, is not readable. Computed once per call.
+pub async fn readable_entity_types(
+    access: &crate::auth::AccessControl,
+    registry: &TableRegistry,
+    principal: Option<&AuthenticatedPrincipal>,
+    tenant: Option<&str>,
     audit_table: &str,
 ) -> Result<BTreeSet<String>, SpApiError> {
-    let principal = principal_of(ctx);
-    let access = ctx.records().access();
-    let tenant = ctx.tenant.as_deref();
-    let mut hidden = BTreeSet::new();
-    for schema in ctx.records().registry().tables() {
-        if schema.name == audit_table {
+    let mut readable = BTreeSet::new();
+    for schema in registry.tables() {
+        if schema.name == audit_table || !schema.can_read {
             continue;
         }
-        let readable = schema.can_read
+        if access
+            .authorize_action(schema, Action::Read, principal, tenant)
+            .await
+            .is_ok()
             && access
-                .authorize_action(schema, Action::Read, principal.as_ref(), tenant)
-                .await
-                .is_ok()
-            && access
-                .own_records_scope(schema, principal.as_ref(), tenant)
+                .own_records_scope(schema, principal, tenant)
                 .await?
-                .is_none();
-        if !readable {
-            hidden.insert(schema.name.clone());
+                .is_none()
+        {
+            readable.insert(schema.name.clone());
         }
     }
-    Ok(hidden)
+    Ok(readable)
+}
+
+/// The `entity_type` filter that admits exactly `allowed` (matches nothing when empty).
+pub fn entity_type_filter(allowed: &BTreeSet<String>) -> String {
+    if allowed.is_empty() {
+        return "eq.__no_readable_entity__".to_owned();
+    }
+    format!(
+        "in.({})",
+        allowed.iter().cloned().collect::<Vec<_>>().join(",")
+    )
 }
 
 /// Whether the caller may see the audit history of `entity_type` / `entity_id`: the table
@@ -1562,8 +1618,17 @@ async fn stats_fn(service: AuditLogService, ctx: RpcContext) -> Result<Value, Sp
             "end_date must be on or after start_date.",
         ));
     }
-    let hidden = unreadable_entities(&ctx, &service.settings().table).await?;
-    service.stats(&filters, tenant.as_deref(), &hidden).await
+    let readable = readable_entity_types(
+        ctx.records().access(),
+        ctx.records().registry(),
+        principal_of(&ctx).as_ref(),
+        ctx.tenant.as_deref(),
+        &service.settings().table,
+    )
+    .await?;
+    service
+        .stats(&filters, tenant.as_deref(), Some(&readable))
+        .await
 }
 
 async fn timeline_fn(service: AuditLogService, ctx: RpcContext) -> Result<Value, SpApiError> {

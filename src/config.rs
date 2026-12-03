@@ -121,6 +121,10 @@ pub struct SpAuditConfig {
     /// PHP `audit.recap_max_fields`.
     #[env("SP_AUDIT_RECAP_MAX_FIELDS", default = 6)]
     pub recap_max_fields: u32,
+    /// Most rows `stats` scans (the newest ones); beyond it the answer is flagged
+    /// `"truncated": true`. Rust-only (PHP runs SQL aggregates).
+    #[env("SP_AUDIT_STATS_MAX_ROWS", default = 10_000)]
+    pub stats_max_rows: u32,
     /// PHP `audit.retention_days`; `0` keeps entries forever.
     #[env("SP_AUDIT_RETENTION_DAYS", default = 365)]
     pub retention_days: u32,

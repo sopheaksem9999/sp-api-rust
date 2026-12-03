@@ -1101,6 +1101,19 @@ impl<S: RecordStore> RecordService<S> {
             .await;
         self.store.rollback(tx).await?;
         let scope = self.own_scope(&schema, opts).await?;
+        #[cfg(feature = "audit")]
+        let audit_allowed = self.audit_read_scope(&schema, opts).await?;
+        #[cfg(feature = "audit")]
+        let found = found.map(|row| {
+            row.filter(|record| {
+                audit_allowed.as_ref().is_none_or(|allowed| {
+                    record
+                        .get("entity_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|entity| allowed.contains(entity))
+                })
+            })
+        });
         match found? {
             Some(record) if scope.as_ref().is_none_or(|s| s.matches(&record)) => Ok(record),
             // A row the caller does not own is answered as missing (PHP applies the owner
@@ -1160,6 +1173,26 @@ impl<S: RecordStore> RecordService<S> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
         reject_unsupported_list_params(params)?;
+        #[cfg(feature = "audit")]
+        let audit_filter = self
+            .audit_read_scope(&schema, opts)
+            .await?
+            .map(|allowed| crate::modules::audit::entity_type_filter(&allowed));
+        #[cfg(feature = "audit")]
+        let guarded_params: Vec<(&str, &str)>;
+        // The guard is ANDed with whatever filter the client sent.
+        #[cfg(feature = "audit")]
+        let params: &[(&str, &str)] = match &audit_filter {
+            Some(filter) => {
+                guarded_params = params
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(("entity_type", filter.as_str())))
+                    .collect();
+                &guarded_params
+            }
+            None => params,
+        };
 
         let tenant_id = opts.tenant_id.as_deref();
         // Own-records restrictions of the root and of relation-filter targets, compiled into
@@ -1971,7 +2004,7 @@ impl<S: RecordStore> RecordService<S> {
 
         let mut previous = None;
         let (record, created) = if let Some(existing_row) = existing {
-            previous = Some(existing_row.clone());
+            previous = Some(sanitize_row(existing_row.clone(), schema));
             let existing_id = existing_row
                 .get(&schema.primary_key)
                 .cloned()
@@ -2152,7 +2185,7 @@ impl<S: RecordStore> RecordService<S> {
             id: pk,
             record: updated.clone(),
             tenant_id: opts.tenant_id.clone(),
-            previous: Some(current),
+            previous: Some(sanitize_row(current, schema)),
         });
 
         Ok(Some(updated))
@@ -2465,6 +2498,33 @@ impl<S: RecordStore> RecordService<S> {
         Ok(())
     }
 
+    /// With the audit trail on, an HTTP caller's read of the audit table is limited to the
+    /// entity types it may read itself (an allow-list, see
+    /// [`crate::modules::audit::readable_entity_types`]); `None` for every other read.
+    #[cfg(feature = "audit")]
+    async fn audit_read_scope(
+        &self,
+        schema: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, SpApiError> {
+        let Some(audit) = &self.audit else {
+            return Ok(None);
+        };
+        if !opts.enforce_access || schema.name != audit.table() {
+            return Ok(None);
+        }
+        let principal = Self::access_principal(opts);
+        crate::modules::audit::readable_entity_types(
+            &self.access,
+            &self.registry,
+            principal.as_ref(),
+            opts.tenant_id.as_deref(),
+            &schema.name,
+        )
+        .await
+        .map(Some)
+    }
+
     /// For HTTP callers: every included relation's table (at every depth) must allow `read`
     /// for the caller (`401` / `403`). Stricter than PHP, which never authorizes includes.
     async fn authorize_access_includes(
@@ -2484,6 +2544,16 @@ impl<S: RecordStore> RecordService<S> {
                     continue;
                 };
                 let target = self.registry.get(&relation.target_table)?;
+                // The audit trail's rows are filtered per entity on direct reads only; an
+                // include cannot apply that filter, so it is refused.
+                #[cfg(feature = "audit")]
+                if self
+                    .audit
+                    .as_ref()
+                    .is_some_and(|a| a.table() == target.name)
+                {
+                    return Err(crate::auth::forbidden());
+                }
                 self.access
                     .authorize_action(
                         target,
@@ -2543,9 +2613,11 @@ impl<S: RecordStore> RecordService<S> {
         // The write is committed: whatever the audit trail does (a failing queue, a
         // panicking filter) can no longer change its outcome, so it runs detached and its
         // result is ignored.
+        // It is spawned and not awaited: a slow or down queue never delays the response, and
+        // a bulk write is one task for all its events.
         #[cfg(feature = "audit")]
         if let Some((observer, events, context)) = audit {
-            crate::cache::run_detached(async move { observer.observe(events, context).await })
+            crate::cache::spawn_detached(async move { observer.observe(events, context).await })
                 .await;
         }
     }
