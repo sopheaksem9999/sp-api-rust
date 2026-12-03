@@ -9,6 +9,7 @@ use laravel::routing::Params;
 use serde_json::{Value, json};
 
 use crate::auth::{Action, resource_not_available};
+use crate::cache::CacheRequestContext;
 use crate::config::SpRecordConfig;
 use crate::crud::sanitize;
 use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
@@ -176,8 +177,16 @@ pub(crate) async fn index(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
+    // Authorization ran above: the cache is only consulted for an allowed caller.
+    let cache = CacheRequestContext::new();
     let page = service
-        .list(table, &params, &opts, &ListOptions::from_config(config))
+        .list_cached(
+            table,
+            &params,
+            &opts,
+            &ListOptions::from_config(config),
+            &cache,
+        )
         .await
         .map_err(|e| e.with_request_id(request_id.clone()))?;
 
@@ -202,12 +211,14 @@ pub(crate) async fn index(
     Ok(response.with_header("X-Cursor", page.x_cursor))
 }
 
-/// `GET /{table}/{id}`
+/// `GET /{table}/{id}`: the record, sanitized; through the query cache when the table opts in
+/// (authorization first).
 pub async fn show(
     Params((table, raw_id)): Params<(String, String)>,
     service: Inject<RecordService<InMemoryRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
+    uri: Uri,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
     config: &SpRecordConfig,
@@ -233,16 +244,26 @@ pub async fn show(
     )
     .await?;
 
-    let record = service
-        .show(&table, &id, &opts, false)
-        .await
-        .map_err(|e| e.with_request_id(request_id.clone()))?;
+    // Show reads no query parameter; they only key the cache. A query string that does not
+    // parse bypasses the cache rather than failing the read.
+    let record = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
+        Ok(Query(pairs)) => {
+            let params: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            service
+                .show_cached(&table, &id, &params, &opts, &CacheRequestContext::new())
+                .await
+        }
+        Err(_) => service
+            .show(&table, &id, &opts, false)
+            .await
+            .map(|record| sanitize_record(record, &schema, service.registry())),
+    }
+    .map_err(|e| e.with_request_id(request_id.clone()))?;
 
-    Ok(ApiResponse::ok(
-        sanitize_record(record, &schema, service.registry()),
-        request_id,
-    )
-    .with_meta_registry(&meta))
+    Ok(ApiResponse::ok(record, request_id).with_meta_registry(&meta))
 }
 
 /// `POST /{table}`

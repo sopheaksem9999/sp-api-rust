@@ -2,6 +2,7 @@
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod auth;
+pub mod cache;
 pub mod config;
 pub mod crud;
 pub mod envelope;
@@ -17,7 +18,7 @@ pub mod testing;
 pub mod triggers;
 
 pub use config::{
-    SpAttachmentsConfig, SpAuditConfig, SpMcpConfig, SpPermissionsConfig, SpPgsqlConfig,
-    SpRecordConfig, SpWebhooksConfig,
+    SpAttachmentsConfig, SpAuditConfig, SpCacheConfig, SpMcpConfig, SpPermissionsConfig,
+    SpPgsqlConfig, SpRecordConfig, SpWebhooksConfig,
 };
 pub use provider::{SpApiRegistry, SpApiRustServiceProvider};

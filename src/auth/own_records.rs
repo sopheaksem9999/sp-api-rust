@@ -224,4 +224,9 @@ impl OwnRecordsScopes {
     pub fn is_empty(&self) -> bool {
         self.scopes.is_empty()
     }
+
+    /// The restrictions, by table name.
+    pub fn iter(&self) -> impl Iterator<Item = &OwnRecordsScope> {
+        self.scopes.values()
+    }
 }

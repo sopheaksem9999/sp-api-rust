@@ -209,10 +209,11 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
             let cfg = shared_cfg.clone();
             route.get(
                 "/{table}/{id}",
-                move |params, service, meta, headers, req_id, principal| {
+                move |params, service, meta, headers, uri, req_id, principal| {
                     let cfg = cfg.clone();
                     async move {
-                        records::show(params, service, meta, headers, req_id, principal, &cfg).await
+                        records::show(params, service, meta, headers, uri, req_id, principal, &cfg)
+                            .await
                     }
                 },
             );

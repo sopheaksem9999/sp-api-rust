@@ -1,5 +1,9 @@
 // projects/sp-api-rust/src/config.rs
+use std::collections::BTreeMap;
+
 use laravel::config::Section;
+
+use crate::cache::CacheAdmission;
 
 #[derive(Debug, Clone, Section)]
 pub struct SpRecordConfig {
@@ -83,4 +87,30 @@ pub struct SpMcpConfig {
     pub schema_enabled: bool,
     #[env("SP_RECORD_MCP_ENABLED", default = false)]
     pub data_enabled: bool,
+}
+
+/// Query cache (PHP `config('record.cache')`). See [`crate::cache`].
+///
+/// Caching also needs each table to opt in with `TableSchema::disable_cache(false)`
+/// (PHP `disableCache`, default `true`).
+#[derive(Debug, Clone, Section)]
+pub struct SpCacheConfig {
+    /// Global switch (PHP `record.cache.enabled`, `SP_LARAVEL_API_CACHE_API`).
+    #[env("SP_LARAVEL_API_CACHE_API", default = false)]
+    pub enabled: bool,
+    /// Base TTL in seconds of a cached read (PHP `record.cache.ttl`).
+    #[env("SP_LARAVEL_API_CACHE_API_TTL", default = 3600)]
+    pub ttl: u64,
+    /// Key prefix (PHP `record.cache.prefix`).
+    #[env("SP_LARAVEL_API_CACHE_PREFIX", default = "sp_laravel_api")]
+    pub prefix: String,
+    /// Named `laravel::cache` store; `None` uses the application's default store.
+    #[env("SP_LARAVEL_API_CACHE_STORE")]
+    pub store: Option<String>,
+    /// `table => false` disables caching for that table (PHP `record.cache.per_table`).
+    pub per_table: BTreeMap<String, bool>,
+    /// `table => seconds` TTL override (PHP `record.cache.per_table_ttl`).
+    pub per_table_ttl: BTreeMap<String, u64>,
+    /// Admission rules (PHP `record.cache.admission`).
+    pub admission: CacheAdmission,
 }

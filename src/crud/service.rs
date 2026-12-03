@@ -5,12 +5,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::auth::own_records::{CREATE_AUDIT_COLUMNS, stamp_create_audit_columns};
 use crate::auth::{
     AccessControl, Action, AuthenticatedPrincipal, OwnRecordsScope, OwnRecordsScopes, forbidden,
+};
+use crate::cache::{
+    CacheAction, CacheKeySpec, CacheRequestContext, InvalidateRecordCacheListener,
+    QueryCacheService,
 };
 use crate::config::SpRecordConfig;
 use crate::crud::nested::{NestedChildOp, NestedWriteAuthorizer, NestedWritePlan, WriteAuthorizer};
@@ -257,8 +262,9 @@ impl ListOptions {
     }
 }
 
-/// One list page produced by [`RecordService::list`].
-#[derive(Debug, Clone, PartialEq)]
+/// One list page produced by [`RecordService::list`] (cached as is by
+/// [`RecordService::list_cached`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListResult {
     /// At most `per_page` rows, projected by `select` and sanitized (hidden columns and
     /// `deleted_at` removed, at every relation level).
@@ -964,6 +970,8 @@ pub struct RecordService<S: RecordStore = InMemoryRecordStore> {
     authorizer: Option<WriteAuthorizer>,
     access: AccessControl,
     event_sink: Option<EventSink>,
+    query_cache: Option<QueryCacheService>,
+    cache_listener: Option<InvalidateRecordCacheListener>,
 }
 
 impl<S: RecordStore> RecordService<S> {
@@ -976,6 +984,8 @@ impl<S: RecordStore> RecordService<S> {
             authorizer: None,
             access: AccessControl::new(),
             event_sink: None,
+            query_cache: None,
+            cache_listener: None,
         }
     }
 
@@ -998,6 +1008,22 @@ impl<S: RecordStore> RecordService<S> {
 
     pub fn access(&self) -> &AccessControl {
         &self.access
+    }
+
+    /// Caches `GET` list / show reads made through [`Self::list_cached`] and
+    /// [`Self::show_cached`] in `cache`, and installs the [`InvalidateRecordCacheListener`]
+    /// that invalidates them after every committed write. Call after the registry is final.
+    pub fn with_query_cache(mut self, cache: QueryCacheService) -> Self {
+        self.cache_listener = Some(InvalidateRecordCacheListener::new(
+            cache.clone(),
+            self.registry.clone(),
+        ));
+        self.query_cache = Some(cache);
+        self
+    }
+
+    pub fn query_cache(&self) -> Option<&QueryCacheService> {
+        self.query_cache.as_ref()
     }
 
     pub fn with_event_sink(mut self, sink: EventSink) -> Self {
@@ -1073,6 +1099,33 @@ impl<S: RecordStore> RecordService<S> {
         opts: &WriteOptions,
         list_opts: &ListOptions,
     ) -> Result<ListResult, SpApiError> {
+        self.list_inner(table, params, opts, list_opts, None).await
+    }
+
+    /// [`Self::list`] through the query cache (`GET /{table}`): when the cache is configured
+    /// and admits the read, a page is answered from the cache or stored after the read.
+    /// Every validation and include authorization runs before the lookup; errors are never
+    /// cached; the cached page is the sanitized one. See [`crate::cache`].
+    pub async fn list_cached(
+        &self,
+        table: &str,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+        list_opts: &ListOptions,
+        ctx: &CacheRequestContext,
+    ) -> Result<ListResult, SpApiError> {
+        self.list_inner(table, params, opts, list_opts, Some(ctx))
+            .await
+    }
+
+    async fn list_inner(
+        &self,
+        table: &str,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+        list_opts: &ListOptions,
+        cache: Option<&CacheRequestContext>,
+    ) -> Result<ListResult, SpApiError> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
         reject_unsupported_list_params(params)?;
@@ -1114,6 +1167,35 @@ impl<S: RecordStore> RecordService<S> {
                 .await?
         };
 
+        // The lookup comes after every validation and authorization above.
+        let cached = match (cache, self.query_cache.as_ref()) {
+            (Some(ctx), Some(query_cache))
+                if query_cache.is_cacheable(&schema, CacheAction::List, params) =>
+            {
+                let spec = CacheKeySpec {
+                    action: CacheAction::List,
+                    table: &schema,
+                    id: None,
+                    params,
+                    tenant_enabled: opts.tenant_enabled,
+                    tenant_id: opts.tenant_id.as_deref(),
+                    authenticated: opts.actor_id.is_some(),
+                    own_scopes: own_scope_tokens(scopes.iter()),
+                    dependencies: self.cache_dependencies(&schema, &plan.list_query.select),
+                };
+                let key = query_cache.key(ctx, &spec).await;
+                if let Some(hit) = query_cache
+                    .get(ctx, &key)
+                    .await
+                    .and_then(|value| serde_json::from_value::<ListResult>(value).ok())
+                {
+                    return Ok(hit);
+                }
+                Some((query_cache, ctx, key))
+            }
+            _ => None,
+        };
+
         let mut tx = self.store.begin_tx().await?;
         let read = async {
             let fetched = self.store.list(&mut tx, &schema, &plan, tenant_id).await?;
@@ -1153,12 +1235,98 @@ impl<S: RecordStore> RecordService<S> {
                 )
             })
             .collect();
-        Ok(ListResult {
+        let result = ListResult {
             rows,
             meta,
             total,
             x_cursor,
-        })
+        };
+        if let Some((query_cache, ctx, key)) = cached
+            && let Ok(value) = serde_json::to_value(&result)
+        {
+            let ttl = query_cache.ttl_for(
+                &schema.name,
+                result.rows.len(),
+                !plan.list_query.select.relations.is_empty(),
+            );
+            query_cache.put(ctx, &key, &value, ttl).await;
+        }
+        Ok(result)
+    }
+
+    /// [`Self::show`] (without trashed rows) through the query cache (`GET /{table}/{id}`),
+    /// returning the **sanitized** record. `params` is the request's query string (key and
+    /// admission). The own-records restriction is part of the key; a missing row is never
+    /// cached. Without a configured cache this is `show` + sanitize.
+    pub async fn show_cached(
+        &self,
+        table: &str,
+        id: &Value,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+        ctx: &CacheRequestContext,
+    ) -> Result<Value, SpApiError> {
+        let schema = self.registry.get(table)?.clone();
+        self.ensure_tenant_if_required(&schema, opts)?;
+        let Some(query_cache) = self
+            .query_cache
+            .as_ref()
+            .filter(|cache| cache.is_cacheable(&schema, CacheAction::Show, params))
+        else {
+            let record = self.show(table, id, opts, false).await?;
+            return Ok(sanitize_record(record, &schema, &self.registry));
+        };
+
+        let scope = self.own_scope(&schema, opts).await?;
+        let spec = CacheKeySpec {
+            action: CacheAction::Show,
+            table: &schema,
+            id: Some(id),
+            params,
+            tenant_enabled: opts.tenant_enabled,
+            tenant_id: opts.tenant_id.as_deref(),
+            authenticated: opts.actor_id.is_some(),
+            own_scopes: own_scope_tokens(scope.iter()),
+            dependencies: Vec::new(),
+        };
+        let key = query_cache.key(ctx, &spec).await;
+        if let Some(hit) = query_cache.get(ctx, &key).await {
+            return Ok(hit);
+        }
+        let record = sanitize_record(
+            self.show(table, id, opts, false).await?,
+            &schema,
+            &self.registry,
+        );
+        let ttl = query_cache.ttl_for(&schema.name, 1, false);
+        query_cache.put(ctx, &key, &record, ttl).await;
+        Ok(record)
+    }
+
+    /// Tables other than `schema` a list result reads: every relation target of `schema`
+    /// (relation filters) and every included table, at every depth.
+    fn cache_dependencies<'s>(
+        &'s self,
+        schema: &TableSchema,
+        tree: &SelectTree,
+    ) -> Vec<&'s TableSchema> {
+        let mut dependencies: Vec<&'s TableSchema> = schema
+            .relations
+            .values()
+            .filter_map(|relation| self.registry.get(&relation.target_table).ok())
+            .collect();
+        let mut pending: Vec<(&SelectTree, &TableSchema)> = vec![(tree, schema)];
+        while let Some((tree, parent)) = pending.pop() {
+            for (name, child) in &tree.relations {
+                if let Some(relation) = parent.relations.get(name)
+                    && let Ok(target) = self.registry.get(&relation.target_table)
+                {
+                    dependencies.push(target);
+                    pending.push((child, target));
+                }
+            }
+        }
+        dependencies
     }
 
     /// Every included relation (at every depth) must be loadable and select known columns.
@@ -1282,7 +1450,7 @@ impl<S: RecordStore> RecordService<S> {
         match result {
             Ok(record) => {
                 self.store.commit(tx).await?;
-                self.emit_events(pending_events);
+                self.emit_events(pending_events).await;
                 Ok(record)
             }
             Err(err) => {
@@ -1460,7 +1628,7 @@ impl<S: RecordStore> RecordService<S> {
         match res {
             Ok(value) => {
                 self.store.commit(tx).await?;
-                self.emit_events(events);
+                self.emit_events(events).await;
                 Ok(value)
             }
             Err(err) => {
@@ -1606,7 +1774,7 @@ impl<S: RecordStore> RecordService<S> {
         match res {
             Ok((record, event)) => {
                 self.store.commit(tx).await?;
-                self.emit_events(vec![event]);
+                self.emit_events(vec![event]).await;
                 Ok(record)
             }
             Err(err) => {
@@ -1670,7 +1838,7 @@ impl<S: RecordStore> RecordService<S> {
         match res {
             Ok((record, event)) => {
                 self.store.commit(tx).await?;
-                self.emit_events(vec![event]);
+                self.emit_events(vec![event]).await;
                 Ok(record)
             }
             Err(err) => {
@@ -2299,7 +2467,12 @@ impl<S: RecordStore> RecordService<S> {
         Ok(())
     }
 
-    fn emit_events(&self, events: Vec<RecordEvent>) {
+    /// After a commit: the query cache is invalidated first (awaited, so the response that
+    /// reports the write never races a stale read), then the event sink runs.
+    async fn emit_events(&self, events: Vec<RecordEvent>) {
+        if let Some(listener) = &self.cache_listener {
+            listener.handle_all(&events).await;
+        }
         if let Some(ref sink) = self.event_sink {
             for ev in events {
                 sink(ev);
@@ -2351,4 +2524,11 @@ fn not_found_error(table: &str, id: &Value) -> SpApiError {
         HttpErrorCode::ResourceNotFound,
         format!("Record [{id}] not found in table [{table}]."),
     )
+}
+
+/// One `table.column=principal` key token per own-records restriction.
+fn own_scope_tokens<'a>(scopes: impl Iterator<Item = &'a OwnRecordsScope>) -> Vec<String> {
+    scopes
+        .map(|scope| format!("{}.{}={}", scope.table, scope.column, scope.owner_id))
+        .collect()
 }

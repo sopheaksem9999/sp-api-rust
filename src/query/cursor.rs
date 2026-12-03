@@ -12,7 +12,7 @@ use crate::schema::{ColumnType, TableSchema};
 const BASE64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CursorDirection {
     #[default]
@@ -111,7 +111,7 @@ pub struct CursorQuery {
     pub include_total: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorMeta {
     /// Token of the last row on the page (alias of `next_cursor`); `null` only on an empty page.
     pub cursor: Option<String>,

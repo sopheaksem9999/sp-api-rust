@@ -4,7 +4,8 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::auth::AccessControl;
-use crate::config::SpRecordConfig;
+use crate::cache::{LaravelCacheStore, QueryCacheService};
+use crate::config::{SpCacheConfig, SpRecordConfig};
 use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::MetaRegistry;
 use crate::modules::rpc::{RpcFunction, RpcRegistry};
@@ -159,9 +160,17 @@ impl ServiceProvider for SpApiRustServiceProvider {
         app.instance(tables.clone());
         app.instance(self.meta_registry.clone());
         app.instance(self.registry.rpc_registry().clone());
+        // Query cache over the application's `laravel::cache` store (PHP binds
+        // `QueryCacheService` and listens with `InvalidateRecordCacheListener`): the record
+        // service reads through it and runs the listener after every committed write.
+        let cache_config = app.config().section::<SpCacheConfig>().clone();
+        let store = LaravelCacheStore::new(cache_config.store.clone());
+        let query_cache = QueryCacheService::new(cache_config, store);
+        app.instance(query_cache.clone());
         app.instance(
             RecordService::new(InMemoryRecordStore::new(), tables)
-                .with_access_control(self.registry.access().clone()),
+                .with_access_control(self.registry.access().clone())
+                .with_query_cache(query_cache),
         );
     }
 

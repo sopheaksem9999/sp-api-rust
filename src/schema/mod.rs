@@ -186,6 +186,9 @@ pub struct TableSchema {
     /// `RecordTableType::$ownerColumn`). `None`: the first declared column of
     /// [`crate::auth::own_records::OwnRecordsConfig::owner_columns`] is used.
     pub owner_column: Option<String>,
+    /// `true` (the default, PHP `disableCache: true`): reads of this table are never cached.
+    /// Query caching is opt-in per table: set `false` and enable `SpCacheConfig::enabled`.
+    pub disable_cache: bool,
 }
 
 impl TableSchema {
@@ -214,6 +217,7 @@ impl TableSchema {
             can_delete: true,
             can_upsert: true,
             owner_column: None,
+            disable_cache: true,
         }
     }
 
@@ -361,6 +365,13 @@ impl TableSchema {
     /// Sets the owner column used by own-records scoping (PHP `ownerColumn`).
     pub fn owner_column(mut self, column: impl Into<String>) -> Self {
         self.owner_column = Some(column.into());
+        self
+    }
+
+    /// Opts the table in (`false`) or out (`true`, default) of query caching
+    /// (PHP `disableCache`).
+    pub fn disable_cache(mut self, disabled: bool) -> Self {
+        self.disable_cache = disabled;
         self
     }
 

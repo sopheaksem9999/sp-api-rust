@@ -33,9 +33,9 @@
 //! record function against another tenant's row (it answers `404`). The handler gets the
 //! row with hidden columns stripped as [`RpcContext::record`].
 //!
-//! Deferred: result caching and cache
-//! invalidation (`disableCache` / `cacheTTL` / `clearCacheTables`, SPAPI-32), and
-//! per-function middleware.
+//! Writes a handler makes through [`RpcContext::records`] invalidate the query cache like any
+//! other write (see [`crate::cache`]). Deferred: caching function results
+//! (`disableCache` / `cacheTTL` / `clearCacheTables`) and per-function middleware.
 
 #![allow(clippy::result_large_err, clippy::too_many_arguments)]
 
@@ -964,7 +964,11 @@ pub async fn bare_table(
     let params = Params((table, segment));
     match request.method().clone() {
         Method::GET | Method::HEAD => {
-            records::show(params, service, meta, headers, req_id, principal, config).await
+            let uri = request.uri().clone();
+            records::show(
+                params, service, meta, headers, uri, req_id, principal, config,
+            )
+            .await
         }
         Method::PUT => {
             let body = json_body(request).await;
