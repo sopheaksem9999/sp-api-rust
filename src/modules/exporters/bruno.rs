@@ -20,6 +20,8 @@ pub struct BrunoExisting {
     paths: HashSet<String>,
     /// `(lower-cased directory, normalised meta.name)` of every file with a name.
     names: HashSet<(String, String)>,
+    /// The loader stopped at its cap: the map is incomplete.
+    truncated: bool,
 }
 
 impl BrunoExisting {
@@ -39,7 +41,19 @@ impl BrunoExisting {
             files,
             paths,
             names,
+            truncated: false,
         }
+    }
+
+    /// Marks the map as cut short by the loader's cap.
+    #[must_use]
+    pub fn with_truncated(mut self, truncated: bool) -> Self {
+        self.truncated = truncated;
+        self
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     pub fn files(&self) -> &BTreeMap<String, String> {
@@ -62,6 +76,29 @@ impl From<BTreeMap<String, String>> for BrunoExisting {
 }
 
 impl BrunoEmitter {
+    /// Whether the write step may replace `relative`: only with `--force`, in a regenerated
+    /// folder, or to top up an environment file that was actually *read* (a file beyond the
+    /// loader's cap is not in the map, so it is create-only like everything else).
+    pub fn may_replace(
+        relative: &str,
+        result: &ExportResult,
+        existing: Option<&BrunoExisting>,
+        force: bool,
+    ) -> bool {
+        if force {
+            return true;
+        }
+        if relative == "environments/Local.bru" {
+            return existing.is_some_and(|e| e.files.contains_key(relative));
+        }
+        result.folders.iter().any(|f| {
+            result.should_regenerate_tag(&f.name)
+                && f.requests
+                    .iter()
+                    .any(|r| Self::request_path(&f.name, &r.name) == relative)
+        })
+    }
+
     /// Relative path of a request file.
     pub fn request_path(folder: &str, request_name: &str) -> String {
         format!(
@@ -123,6 +160,39 @@ impl ApiClientEmitter for BrunoEmitter {
             }
         }
         files
+    }
+
+    fn warnings(&self, result: &ExportResult, existing: Option<&Self::Existing>) -> Vec<String> {
+        let mut out = Vec::new();
+        if existing.is_some_and(BrunoExisting::truncated) {
+            out.push(format!(
+                "The existing collection has more than {} files (or {} folders): only part of it was read. Files that were not read are never overwritten, but may be listed as added and then left alone.",
+                super::fs::MAX_EXISTING_FILES,
+                super::fs::MAX_EXISTING_DIRS
+            ));
+        }
+        for folder in &result.folders {
+            for request in &folder.requests {
+                let mut dropped: Vec<&str> = request
+                    .path_params
+                    .iter()
+                    .map(String::as_str)
+                    .chain(request.query_params.iter().map(|p| p.name.as_str()))
+                    .chain(request.headers.iter().map(|(n, _)| n.as_str()))
+                    .filter(|n| !is_bru_key(n))
+                    .collect();
+                dropped.dedup();
+                if !dropped.is_empty() {
+                    out.push(format!(
+                        "{}/{}: left out of the Bruno file (a name with ':' or a leading '~' cannot be written): {}",
+                        folder.name,
+                        request.name,
+                        dropped.join(", ")
+                    ));
+                }
+            }
+        }
+        out
     }
 
     fn extract_request_names(&self, existing: Option<&Self::Existing>) -> Vec<String> {

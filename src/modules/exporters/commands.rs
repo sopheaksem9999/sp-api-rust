@@ -12,7 +12,7 @@ use laravel::container::Inject;
 use serde_json::Value;
 
 use super::bruno::BrunoExisting;
-use super::fs::{load_existing_directory, write_files_guarded, write_single_file};
+use super::fs::{load_existing_directory_checked, write_files_guarded, write_single_file};
 use super::{
     ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportResult, ExportSettings,
     PostmanEmitter,
@@ -120,6 +120,7 @@ pub(crate) trait Collection: ApiClientEmitter {
         path: &Path,
         output: &Self::Output,
         result: &ExportResult,
+        existing: Option<&Self::Existing>,
         force: bool,
     ) -> Result<Vec<String>, String>;
     /// Request names (`added`/`regenerated` in the plan) whose file was left alone at write
@@ -151,7 +152,8 @@ impl Collection for BrunoEmitter {
         if !path.is_dir() {
             return Ok(None);
         }
-        let files = BrunoExisting::new(load_existing_directory(path));
+        let (files, truncated) = load_existing_directory_checked(path);
+        let files = BrunoExisting::new(files).with_truncated(truncated);
         Ok((!files.is_empty()).then_some(files))
     }
 
@@ -160,23 +162,14 @@ impl Collection for BrunoEmitter {
         path: &Path,
         output: &Self::Output,
         result: &ExportResult,
+        existing: Option<&Self::Existing>,
         force: bool,
     ) -> Result<Vec<String>, String> {
         // Only regenerated folders (or --force) may replace a file; everything else is
         // create-only, so a file that appeared since it was read is never overwritten. The
-        // environment file is the one exception: it is topped up in place.
-        let replaceable: BTreeSet<String> = result
-            .folders
-            .iter()
-            .filter(|f| result.should_regenerate_tag(&f.name))
-            .flat_map(|f| {
-                f.requests
-                    .iter()
-                    .map(|r| BrunoEmitter::request_path(&f.name, &r.name))
-            })
-            .collect();
+        // environment file is topped up in place only when it was actually read.
         write_files_guarded(path, output, |relative| {
-            force || relative == "environments/Local.bru" || replaceable.contains(relative)
+            BrunoEmitter::may_replace(relative, result, existing, force)
         })
         .map_err(|e| e.to_string())
     }
@@ -237,6 +230,7 @@ impl Collection for PostmanEmitter {
         path: &Path,
         output: &Self::Output,
         _result: &ExportResult,
+        _existing: Option<&Self::Existing>,
         _force: bool,
     ) -> Result<Vec<String>, String> {
         let json = serde_json::to_string_pretty(output).map_err(|e| e.to_string())?;
@@ -318,15 +312,17 @@ pub(crate) fn run<E: Collection>(
     let rendered = emitter.render(&result, existing.as_ref(), options.force);
     if options.dry_run {
         print_summary(console, &spec, &path, &result);
+        print_warnings(console, emitter, &result, existing.as_ref());
         return 0;
     }
     if emitter.unchanged(existing.as_ref(), &rendered) {
         print_summary(console, &spec, &path, &result);
+        print_warnings(console, emitter, &result, existing.as_ref());
         console.line("");
         console.line("Nothing to change.");
         return 0;
     }
-    let written = match emitter.write(&path, &rendered, &result, options.force) {
+    let written = match emitter.write(&path, &rendered, &result, existing.as_ref(), options.force) {
         Ok(written) => written,
         Err(message) => {
             print_summary(console, &spec, &path, &result);
@@ -336,19 +332,26 @@ pub(crate) fn run<E: Collection>(
     };
     // A file that appeared (or differs only in letter case) between the read and the write was
     // left alone: report it as skipped, not added.
-    for (_, name) in emitter.left_alone(&result, &rendered, &written) {
-        for list in [&mut result.added, &mut result.regenerated] {
-            if let Some(at) = list.iter().position(|n| *n == name) {
-                list.remove(at);
-                result.skipped.push(name.clone());
-                break;
-            }
-        }
+    for (folder, name) in emitter.left_alone(&result, &rendered, &written) {
+        result.mark_skipped(&folder, &name);
     }
+    print_summary(console, &spec, &path, &result);
+    print_warnings(console, emitter, &result, existing.as_ref());
     print_summary(console, &spec, &path, &result);
     console.line("");
     console.line("Done. Run with --regen=all to regenerate the full collection.");
     0
+}
+
+fn print_warnings<E: Collection>(
+    console: &mut Console,
+    emitter: &E,
+    result: &ExportResult,
+    existing: Option<&E::Existing>,
+) {
+    for warning in emitter.warnings(result, existing) {
+        console.line(format!("! {warning}"));
+    }
 }
 
 fn parse_regen(raw: Option<&str>) -> Option<Vec<String>> {

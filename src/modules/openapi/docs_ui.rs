@@ -428,16 +428,19 @@ const UNKNOWN_CLIENT_LIMIT_FACTOR: u32 = 10;
 /// owns a whole `/64`, so sweeping it must not mint fresh keys); no address is
 /// [`UNKNOWN_CLIENT_KEY`].
 pub fn client_rate_key(ip: Option<&str>) -> String {
-    let Some(ip) = ip.map(str::trim).filter(|ip| !ip.is_empty()) else {
-        return UNKNOWN_CLIENT_KEY.to_owned();
-    };
-    match ip.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v6)) => {
+    let parsed = ip
+        .map(str::trim)
+        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+        .map(|addr| addr.to_canonical());
+    match parsed {
+        Some(std::net::IpAddr::V6(v6)) => {
             let s = v6.segments();
             format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
         }
-        Ok(addr) => addr.to_string(),
-        Err(_) => ip.chars().take(64).collect(),
+        Some(addr) => addr.to_string(),
+        // No address, or text that is not one: the shared bucket (never a raw key, so
+        // garbage cannot grow the table).
+        None => UNKNOWN_CLIENT_KEY.to_owned(),
     }
 }
 
@@ -604,8 +607,10 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                 .iter()
                 .map(|(k, (_, seq))| (*seq, k.clone()))
                 .collect();
-            by_age.sort_unstable();
-            for (_, key) in by_age.into_iter().take(MAX_TRACKED_CLIENTS / 10) {
+            let evict = MAX_TRACKED_CLIENTS / 10;
+            // O(n): only the `evict` oldest are partitioned to the front.
+            by_age.select_nth_unstable_by_key(evict - 1, |(seq, _)| *seq);
+            for (_, key) in by_age.into_iter().take(evict) {
                 limiter.counts.remove(&key);
             }
         }

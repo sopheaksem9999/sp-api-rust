@@ -73,9 +73,50 @@ pub struct ExportResult {
     /// Lower-cased tags selected by `--regen`.
     pub regenerate_tags: BTreeSet<String>,
     pub regenerate_all: bool,
+    /// Every request of the run in order, with how it was classified; the three name lists
+    /// above are derived from it.
+    pub plan: Vec<PlannedRequest>,
+}
+
+/// How a request was classified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatus {
+    Added,
+    Regenerated,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedRequest {
+    pub folder: String,
+    pub name: String,
+    pub status: PlanStatus,
 }
 
 impl ExportResult {
+    /// A request whose file was left alone at write time is "skipped", not "added".
+    pub fn mark_skipped(&mut self, folder: &str, name: &str) {
+        for entry in &mut self.plan {
+            if entry.folder == folder && entry.name == name {
+                entry.status = PlanStatus::Skipped;
+            }
+        }
+        self.refresh_lists();
+    }
+
+    fn refresh_lists(&mut self) {
+        let names = |status| {
+            self.plan
+                .iter()
+                .filter(|e| e.status == status)
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        self.added = names(PlanStatus::Added);
+        self.regenerated = names(PlanStatus::Regenerated);
+        self.skipped = names(PlanStatus::Skipped);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.folders.is_empty()
     }
@@ -110,6 +151,12 @@ pub trait ApiClientEmitter {
 
     /// Whether the collection already holds request `name` of `folder`.
     fn is_existing(&self, existing: Option<&Self::Existing>, folder: &str, name: &str) -> bool;
+
+    /// Lines the run summary must show (an incomplete read of the collection, content that
+    /// could not be written). Default: none.
+    fn warnings(&self, _result: &ExportResult, _existing: Option<&Self::Existing>) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Settings of the export (PHP reads `config('app.*')` and `record.api_docs.*`).
@@ -218,7 +265,7 @@ impl ApiClientExportService {
         let requests = self.parse_paths(spec);
         let mut folders: BTreeMap<String, Vec<ExportRequest>> = BTreeMap::new();
         let mut folder_order: Vec<String> = Vec::new();
-        let (mut added, mut regenerated, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+        let mut plan = Vec::new();
         let mut regenerate_tags = BTreeSet::new();
         let mut generated_tables = BTreeSet::new();
         let mut all_tables = BTreeSet::new();
@@ -252,16 +299,16 @@ impl ApiClientExportService {
             if in_regen {
                 regenerate_tags.insert(tag.to_lowercase());
             }
-            let name = parsed.request.name.clone();
-            if exists {
-                if in_regen {
-                    regenerated.push(name);
-                } else {
-                    skipped.push(name);
-                }
-            } else {
-                added.push(name);
-            }
+            let status = match (exists, in_regen) {
+                (true, true) => PlanStatus::Regenerated,
+                (true, false) => PlanStatus::Skipped,
+                (false, _) => PlanStatus::Added,
+            };
+            plan.push(PlannedRequest {
+                folder: tag.clone(),
+                name: parsed.request.name.clone(),
+                status,
+            });
             if !folders.contains_key(&tag) {
                 folder_order.push(tag.clone());
             }
@@ -289,19 +336,22 @@ impl ApiClientExportService {
         ordered.extend(rpc_folders);
         let suggestions = all_tables.difference(&generated_tables).cloned().collect();
 
-        ExportResult {
+        let mut result = ExportResult {
             app_name: s.app_name.clone(),
             base_url,
             api_prefix: s.api_prefix.clone(),
             folders: ordered,
-            added,
-            regenerated,
-            skipped,
+            added: Vec::new(),
+            regenerated: Vec::new(),
+            skipped: Vec::new(),
             suggestions,
             access_token_key: s.access_token_key.clone(),
             regenerate_tags,
             regenerate_all: regen_all,
-        }
+            plan,
+        };
+        result.refresh_lists();
+        result
     }
 
     /// Flattens the document's operations into requests, ordered by the document's tags, then

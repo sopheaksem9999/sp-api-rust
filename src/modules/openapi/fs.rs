@@ -18,9 +18,9 @@ const MAX_NAME_BYTES: usize = 120;
 /// Longest request name the de-duplicator starts from, so its suffix is never cut off.
 pub const MAX_BASE_NAME_BYTES: usize = 100;
 /// Most files read back from an existing Bruno collection.
-const MAX_EXISTING_FILES: usize = 20_000;
+pub const MAX_EXISTING_FILES: usize = 20_000;
 /// Most directories walked in an existing collection.
-const MAX_EXISTING_DIRS: usize = 5_000;
+pub const MAX_EXISTING_DIRS: usize = 5_000;
 /// Largest existing file read back (a hand-edited request is never this large).
 const MAX_EXISTING_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -418,16 +418,25 @@ pub fn write_single_file(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
 /// Reads the `.bru` files and `bruno.json` of an existing collection (`relative path ->
 /// content`). Symlinks are skipped; the walk stops at [`MAX_EXISTING_FILES`] entries and
 /// [`MAX_EXISTING_DIRS`] directories, so a pathological tree cannot grow the map. A file past
-/// the cap is not in the map, but every write that is not a regeneration is create-only and
-/// checks the disk at the moment of writing, so such a file is still never overwritten (the
-/// run reports it as skipped).
+/// the cap is not in the map. [`load_existing_directory_checked`] says so; the exporters then
+/// warn, and every write that is not a regeneration (the environment file included) is
+/// create-only and checks the disk at the moment of writing, so such a file is still never
+/// overwritten (the run reports it as skipped).
 pub fn load_existing_directory(root: &Path) -> BTreeMap<String, String> {
+    load_existing_directory_checked(root).0
+}
+
+/// [`load_existing_directory`] plus whether the walk was cut short by a cap (the map is then
+/// incomplete: callers must say so and keep treating everything they write as create-only).
+pub fn load_existing_directory_checked(root: &Path) -> (BTreeMap<String, String>, bool) {
+    let mut truncated = false;
     let mut files = BTreeMap::new();
     let mut dirs_seen = 0usize;
     let mut stack = vec![(root.to_path_buf(), String::new())];
     'walk: while let Some((dir, prefix)) = stack.pop() {
         dirs_seen += 1;
         if dirs_seen > MAX_EXISTING_DIRS {
+            truncated = true;
             break;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -456,6 +465,7 @@ pub fn load_existing_directory(root: &Path) -> BTreeMap<String, String> {
                 }
             } else if file_type.is_file() && (name.ends_with(".bru") || name == "bruno.json") {
                 if files.len() >= MAX_EXISTING_FILES {
+                    truncated = true;
                     break 'walk;
                 }
                 // A file that cannot be read back (too large, not UTF-8) still *exists*: it
@@ -465,7 +475,8 @@ pub fn load_existing_directory(root: &Path) -> BTreeMap<String, String> {
                     .is_ok_and(|m| m.len() <= MAX_EXISTING_BYTES)
                 {
                     fs::read(entry.path())
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
                         .unwrap_or_default()
                 } else {
                     String::new()
@@ -474,5 +485,31 @@ pub fn load_existing_directory(root: &Path) -> BTreeMap<String, String> {
             }
         }
     }
-    files
+    (files, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hard_link_unsupported;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn only_unsupported_style_link_errors_fall_back() {
+        for kind in [
+            ErrorKind::Unsupported,
+            ErrorKind::CrossesDevices,
+            ErrorKind::TooManyLinks,
+        ] {
+            assert!(hard_link_unsupported(&Error::from(kind)), "{kind:?}");
+        }
+        assert!(hard_link_unsupported(&Error::from_raw_os_error(1)), "EPERM");
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::StorageFull,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            assert!(!hard_link_unsupported(&Error::from(kind)), "{kind:?}");
+        }
+    }
 }

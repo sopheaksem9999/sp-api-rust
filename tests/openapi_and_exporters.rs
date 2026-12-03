@@ -2454,7 +2454,9 @@ mod review_fixes_a {
         );
         assert!(!text.contains("[x]") && !text.contains("[l]") && !text.contains("<b>"));
         assert!(text.contains("%0A") || !text.contains("a b"));
-        assert!(text.contains("X-T enant\\_\\*"), "{text}");
+        // Header names are code spans (verbatim, no escaping); free text stays escaped.
+        assert!(text.contains("`X-T enant_*`"), "{text}");
+        assert!(text.contains("Evil \\#"), "{text}");
     }
 
     /// A small bearer "auth package": unlike `InsecureAnyBearer` it accepts one token only and
@@ -2519,6 +2521,118 @@ mod review_fixes_a {
             .header("Authorization", "Bearer real-token")
             .await
             .assert_status(404);
+    }
+
+    #[test]
+    fn rate_keys_are_canonical_and_garbage_shares_the_unknown_bucket() {
+        use sp_api_rust::modules::openapi::docs_ui::{UNKNOWN_CLIENT_KEY, client_rate_key};
+        assert_eq!(client_rate_key(Some("::ffff:203.0.113.9")), "203.0.113.9");
+        assert_eq!(
+            client_rate_key(Some("::ffff:203.0.113.9")),
+            client_rate_key(Some("203.0.113.9"))
+        );
+        assert_eq!(
+            client_rate_key(Some("::1")),
+            client_rate_key(Some("0:0:0:0:0:0:0:1"))
+        );
+        for junk in ["not an ip", "1.2.3.4.5", &"x".repeat(5000), "<script>"] {
+            assert_eq!(client_rate_key(Some(junk)), UNKNOWN_CLIENT_KEY, "{junk}");
+        }
+    }
+
+    #[laravel::test]
+    async fn eviction_keeps_the_recent_keys_counting() {
+        let sender = FakeLoginSender::new();
+        let resolver = StaticResolver::new();
+        resolver.set("api.example.com", &["93.184.216.34"]);
+        let svc = DocsService::new(DocsSettings {
+            app_url: "https://api.example.com".to_owned(),
+            login_rate_limit_per_minute: 2,
+            ..DocsSettings::default()
+        })
+        .with_sender(Arc::new(sender.clone()))
+        .with_resolver(Arc::new(resolver));
+        let body = json!({"username": "a", "password": "b"});
+        for _ in 0..10_300 {
+            sender.push_response(401, "{}");
+        }
+        for i in 0..10_200 {
+            let _ = svc.login(&body, &format!("k-{i}")).await;
+        }
+        // k-10199 is among the newest: its first attempt still counts.
+        assert_eq!(svc.login(&body, "k-10199").await.unwrap_err().status, 401);
+        assert_eq!(svc.login(&body, "k-10199").await.unwrap_err().status, 429);
+    }
+
+    /// Rejects every non-docs request without the real token (a strict host auth layer) and
+    /// attaches the principal when the token is right.
+    #[derive(Clone, Copy)]
+    struct RejectingAuth;
+    impl laravel::http::Middleware for RejectingAuth {
+        async fn handle(
+            &self,
+            mut request: laravel::http::Request,
+            next: laravel::http::Next,
+        ) -> laravel::Result<laravel::http::Response> {
+            let ok = request.header("authorization") == Some("Bearer real-token");
+            if ok {
+                request
+                    .extensions_mut()
+                    .insert(sp_api_rust::auth::AuthenticatedPrincipal {
+                        id: "user-1".to_owned(),
+                    });
+            } else if !request.path().starts_with("/api-docs") {
+                return Ok(laravel::http::Json(json!({"message": "rejected"}))
+                    .with_status(401)
+                    .with_header("X-Rejected", "1"));
+            }
+            Ok(next.run(request).await)
+        }
+    }
+
+    #[laravel::test]
+    async fn private_docs_behave_behind_a_layer_that_rejects_unauthenticated_calls() {
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(SpApiRustServiceProvider::new(|reg| {
+                    reg.register_table(products());
+                }));
+            })
+            .with_config(|cfg, _| {
+                cfg.app.url = "https://api.example.com".to_owned();
+                cfg.section_mut::<SpRecordConfig>().docs_private = true;
+                // No login endpoint: the helper answers 422 without touching the network.
+                cfg.section_mut::<sp_api_rust::SpApiDocsConfig>().login_api = String::new();
+            })
+            .with_middleware(|middleware, _| {
+                middleware.append(RequestIdMiddleware);
+                middleware.append(RejectingAuth);
+                middleware.append(PackageEnvelopeErrorMiddleware);
+            })
+            .with_routing(|routing, config| {
+                let cfg = config.section::<SpRecordConfig>().clone();
+                routing.routes(move |route| register_api_routes(route, &cfg));
+            })
+            .create();
+        // The layer does reject ordinary API calls...
+        app.get("/api/v1/products").await.assert_status(401);
+        // ...but the docs shell and login helper stay reachable (they must, to sign in)...
+        app.get("/api-docs").await.assert_ok();
+        app.post("/api-docs/auth/login")
+            .json(json!({"username": "a", "password": "b"}))
+            .await
+            .assert_status(422);
+        // ...and the spec itself needs the token.
+        let denied = app.get("/api-docs/openapi.json").await;
+        denied.assert_status(401);
+        assert_eq!(denied.json()["error_code"], 10002);
+        let ok = app
+            .get("/api-docs/openapi.json")
+            .header("Authorization", "Bearer real-token")
+            .await;
+        ok.assert_ok();
+        assert_valid_openapi(&ok.json());
     }
 
     #[laravel::test]
@@ -3135,6 +3249,123 @@ mod followups_exporters {
             get("baseUrl"),
             "http://edited.example",
             "--force refreshes generated vars"
+        );
+    }
+
+    #[test]
+    fn a_truncated_existing_map_never_lets_the_env_file_be_replaced() {
+        use sp_api_rust::modules::exporters::fs::load_existing_directory_checked;
+        let tmp = Tmp::new();
+        let dir = tmp.0.join("bruno");
+        fs::create_dir_all(dir.join("environments")).unwrap();
+        // the walk visits "z" first (stack order) and fills the cap.
+        fs::create_dir_all(dir.join("z")).unwrap();
+        for i in 0..20_010 {
+            fs::write(dir.join("z").join(format!("r{i:05}.bru")), "").unwrap();
+        }
+        fs::write(
+            dir.join("environments/Local.bru"),
+            "vars {\n  baseUrl: mine\n}\n",
+        )
+        .unwrap();
+        let (map, truncated) = load_existing_directory_checked(&dir);
+        assert!(truncated);
+        assert!(
+            !map.contains_key("environments/Local.bru"),
+            "beyond the cap"
+        );
+        let write = BrunoExisting::new(map).with_truncated(truncated);
+        assert!(write.truncated());
+        let svc = {
+            let mut registry = sp_api_rust::schema::TableRegistry::default();
+            registry.register_table(products());
+            sp_api_rust::modules::openapi::OpenApiService::new(
+                registry,
+                Default::default(),
+                Default::default(),
+                OpenApiSettings::default(),
+            )
+        };
+        let spec = svc.generate().unwrap();
+        let settings = ExportSettings::new(
+            "Shop",
+            "https://api.example.com",
+            "api/v1",
+            "",
+            "access_token",
+        );
+        let result =
+            ApiClientExportService::new(settings).build(&spec, Some(&write), None, &BrunoEmitter);
+        let files = BrunoEmitter.render(&result, Some(&write), false);
+        assert!(
+            files.contains_key("environments/Local.bru"),
+            "planned (not in the map)"
+        );
+        // The write step must treat it as create-only: the user's file survives.
+        sp_api_rust::modules::exporters::fs::write_files_guarded(&dir, &files, |rel| {
+            BrunoEmitter::may_replace(rel, &result, Some(&write), false)
+        })
+        .unwrap();
+        assert!(
+            fs::read_to_string(dir.join("environments/Local.bru"))
+                .unwrap()
+                .contains("mine")
+        );
+        let warnings = BrunoEmitter.warnings(&result, Some(&write));
+        assert!(warnings.iter().any(|w| w.contains("20000")), "{warnings:?}");
+    }
+
+    #[test]
+    fn dropped_bruno_names_are_reported() {
+        let spec = json!({
+            "openapi": "3.1.0",
+            "paths": {"/api/v1/t": {"get": {
+                "summary": "List", "tags": ["T"],
+                "parameters": [
+                    {"name": "a: b", "in": "query", "schema": {"default": 1}},
+                    {"name": "~off", "in": "query", "schema": {"default": 1}},
+                ],
+            }}},
+        });
+        let settings = ExportSettings::new(
+            "Shop",
+            "https://api.example.com",
+            "api/v1",
+            "",
+            "access_token",
+        );
+        let result = ApiClientExportService::new(settings).build(&spec, None, None, &BrunoEmitter);
+        let warnings = BrunoEmitter.warnings(&result, None);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("T/List") && w.contains("a: b") && w.contains("~off")),
+            "{warnings:?}"
+        );
+    }
+
+    #[laravel::test]
+    async fn skipped_at_write_time_is_matched_by_path_not_by_name() {
+        // Two tables with an operation of the same name: only the one whose file exists
+        // (as `.BRU`, invisible to the loader) may move to "skipped".
+        let tmp = Tmp::new();
+        let dir = tmp.0.join("bruno");
+        fs::create_dir_all(dir.join("Products")).unwrap();
+        fs::write(dir.join("Products/List Products.BRU"), "mine").unwrap();
+        let run = app()
+            .command(&format!(
+                "sp-api-rust:export-bruno --output {}",
+                dir.display()
+            ))
+            .await;
+        run.assert_successful();
+        let out = run.output();
+        let added = out.lines().find(|l| l.contains("Added")).unwrap();
+        let skipped = out.lines().find(|l| l.contains("Skipped")).unwrap();
+        assert!(skipped.contains("(1)"), "{out}");
+        assert!(
+            added.contains("Get Products") || added.contains("List Reviews"),
+            "{out}"
         );
     }
 }

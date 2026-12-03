@@ -288,7 +288,7 @@ impl OpenApiService {
         let tenant = if s.tenant_enabled {
             format!(
                 "- Tenant header: {} (required on tenant-scoped tables)\n",
-                md_inline(&s.tenant_header)
+                md_code(&s.tenant_header)
             )
         } else {
             String::new()
@@ -352,6 +352,18 @@ fn md_inline(text: &str) -> String {
         }
     }
     out.trim().to_owned()
+}
+
+/// Config text as an inline code span (header names such as `X-Tenant_ID` stay verbatim, as
+/// in PHP): control characters become spaces and backticks are dropped, so the span cannot end
+/// early.
+fn md_code(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|c| *c != '`')
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("`{}`", clean.trim())
 }
 
 /// A URL for one line of Markdown: whitespace, control characters and the characters that
