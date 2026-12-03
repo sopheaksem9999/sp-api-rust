@@ -53,5 +53,6 @@ async fn main() -> std::io::Result<()> {
 
     let app = contract_app();
     seed_contract_data(&app).await;
+    println!("listening on http://127.0.0.1:{port}");
     app.serve(("127.0.0.1", port)).await
 }

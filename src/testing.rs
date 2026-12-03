@@ -35,12 +35,14 @@ pub const CONTRACT_SEED: [(&str, i64); 6] = [
     ("Stark", 1000),
 ];
 
+/// TEST/EXAMPLE ONLY: accepts any Bearer token as a signed-in user. Never mount in production.
+///
 /// Treats any non-empty `Authorization: Bearer <token>` as the principal [`CONTRACT_PRINCIPAL`].
 /// Requests without one pass through unauthenticated (CRUD allows that; RPC answers `401`).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct BearerPrincipal;
+pub struct InsecureAnyBearer;
 
-impl laravel::http::Middleware for BearerPrincipal {
+impl laravel::http::Middleware for InsecureAnyBearer {
     async fn handle(
         &self,
         mut request: laravel::http::Request,
@@ -80,7 +82,7 @@ pub fn contract_app() -> Application {
         })
         .with_middleware(|middleware, _| {
             middleware.append(RequestIdMiddleware);
-            middleware.append(BearerPrincipal);
+            middleware.append(InsecureAnyBearer);
             middleware.append(PackageEnvelopeErrorMiddleware);
         })
         .with_routing(|routing, config| {
