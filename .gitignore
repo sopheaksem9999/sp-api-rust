@@ -11,7 +11,8 @@ deno.lock
 .phpunit.cache/
 build/*
 build
-.claude/
+.claude/*
+!.claude/rules/
 .superpowers/
 .php-cs-fixer.cache
 /Docs/bug-reports/
