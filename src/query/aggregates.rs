@@ -144,6 +144,13 @@ pub fn parse_aggregate(
             if col.is_empty() {
                 return Err(invalid_request("Empty column in `group_by` parameter"));
             }
+            // A group key comes back in the result rows: grouping on a hidden column leaks it.
+            if schema.is_hidden_column(col) {
+                return Err(invalid_request(format!(
+                    "Column `{col}` is hidden and cannot be grouped on table `{}`",
+                    schema.name
+                )));
+            }
             if !schema.columns.contains_key(col) {
                 return Err(invalid_request(format!(
                     "Unknown `group_by` column `{col}` on table `{}`",
@@ -204,6 +211,14 @@ fn parse_aggregate_item(item: &str, schema: &TableSchema) -> Result<AggregateIte
                 )));
             }
 
+            // `min`/`max`/`sum` return the value and `count` its non-null count: an aggregate over
+            // a hidden column would make the endpoint an oracle for it.
+            if schema.is_hidden_column(col) {
+                return Err(invalid_request(format!(
+                    "Column `{col}` is hidden and cannot be aggregated on table `{}`",
+                    schema.name
+                )));
+            }
             if !schema.columns.contains_key(col) {
                 return Err(invalid_request(format!(
                     "Unknown aggregate column `{col}` on table `{}`",
@@ -309,6 +324,7 @@ pub fn compile_search(
             schema.name
         )));
     }
+    ensure_searchable_columns_visible(schema, registry)?;
 
     let mut binds = Vec::new();
     let mut parts = Vec::new();
@@ -355,6 +371,34 @@ pub fn compile_search(
     };
 
     Ok(Some(CompiledWhere { sql, binds }))
+}
+
+/// A search over a hidden column (direct, or `relation.column` into a table that hides it) is
+/// an oracle for its value: reject it like a hidden filter. The column comes from the table's
+/// `searchable` config, not the request, so the message does not name it.
+#[allow(clippy::result_large_err)]
+fn ensure_searchable_columns_visible(
+    schema: &TableSchema,
+    registry: Option<&TableRegistry>,
+) -> Result<(), SpApiError> {
+    let hidden = schema
+        .searchable
+        .iter()
+        .any(|spec| match spec.split_once('.') {
+            None => schema.is_hidden_column(spec),
+            Some((rel_name, rel_col)) => schema
+                .relations
+                .get(rel_name)
+                .and_then(|rel| registry?.get(&rel.target_table).ok())
+                .is_some_and(|target| target.is_hidden_column(rel_col)),
+        });
+    if hidden {
+        return Err(invalid_request(format!(
+            "Search is not available on table `{}`: a searchable column is hidden",
+            schema.name
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)]

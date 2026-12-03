@@ -519,3 +519,146 @@ fn apply_request_filters_rejects_unknown_root_select_column_with_422() {
     assert_eq!(err.status_code(), 422);
     assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
 }
+
+// ---------------------------------------------------------------------------
+// SPAPI-68: hidden columns are never aggregated, grouped or searched
+// ---------------------------------------------------------------------------
+
+/// A table with a column-level hidden column (`salary`), a `schema.hidden` column
+/// (`api_token`) and `deleted_at`, plus a relation into a table with its own hidden column.
+fn hidden_registry(searchable: &[&str]) -> TableRegistry {
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        TableSchema::new("staff")
+            .soft_deletes(true)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("team_id", ColumnType::Integer))
+            .column(ColumnDef::new("status", ColumnType::String))
+            .column(ColumnDef::new("balance", ColumnType::Decimal))
+            .column(ColumnDef::new("salary", ColumnType::Decimal).hidden(true))
+            .column(ColumnDef::new("api_token", ColumnType::String))
+            .column(ColumnDef::new("deleted_at", ColumnType::DateTime))
+            .hidden(["api_token"])
+            .searchable(searchable.iter().copied())
+            .relation(RelationDef::new(
+                "team",
+                RelationKind::BelongsTo,
+                "teams",
+                "team_id",
+                "id",
+            )),
+    );
+    registry.register_table(
+        TableSchema::new("teams")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("name", ColumnType::String))
+            .column(ColumnDef::new("invite_code", ColumnType::String).hidden(true)),
+    );
+    registry
+}
+
+fn assert_hidden_422(err: &sp_api_rust::error::SpApiError, context: &str) {
+    assert_eq!(err.status_code(), 422, "{context}: {err}");
+    assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest, "{context}");
+    assert!(
+        err.to_string().contains("hidden"),
+        "{context}: message `{err}` should say the column is hidden"
+    );
+}
+
+#[test]
+fn aggregate_columns_reject_hidden_columns_with_422() {
+    let registry = hidden_registry(&["status"]);
+    let staff = registry.get("staff").unwrap();
+    for item in [
+        "sum:salary",
+        "avg:salary",
+        "min:salary",
+        "max:api_token",
+        "count:api_token",
+        "max:deleted_at",
+        "count,sum:balance,max:salary",
+    ] {
+        let err = parse_aggregate(Some(item), None, staff).expect_err(item);
+        assert_hidden_422(&err, item);
+    }
+    // Visible columns still work.
+    assert!(parse_aggregate(Some("sum:balance,max:status"), None, staff).is_ok());
+}
+
+#[test]
+fn group_by_rejects_hidden_columns_with_422() {
+    let registry = hidden_registry(&["status"]);
+    let staff = registry.get("staff").unwrap();
+    for col in ["salary", "api_token", "deleted_at", "status,salary"] {
+        let err = parse_aggregate(Some("count"), Some(col), staff).expect_err(col);
+        assert_hidden_422(&err, col);
+    }
+    assert!(parse_aggregate(Some("count"), Some("status"), staff).is_ok());
+
+    // Through the request entry point as well.
+    let err = apply_request_filters(
+        &[("aggregate", "count"), ("group_by", "salary")],
+        staff,
+        Some(&registry),
+        DbDialect::Postgres,
+        5,
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert_hidden_422(&err, "apply_request_filters group_by=salary");
+}
+
+#[test]
+fn search_rejects_hidden_searchable_columns_with_422_without_naming_them() {
+    for searchable in [
+        &["status", "salary"][..],
+        &["api_token"][..],
+        &["deleted_at"][..],
+        &["status", "team.invite_code"][..],
+    ] {
+        let registry = hidden_registry(searchable);
+        let staff = registry.get("staff").unwrap();
+        for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+            for (search, s) in [(Some("abc"), None), (None, Some("abc"))] {
+                let err = SearchSpec::compile_search(
+                    search,
+                    s,
+                    staff,
+                    Some(&registry),
+                    dialect,
+                    false,
+                    None,
+                )
+                .expect_err("hidden searchable column");
+                let context = format!("{searchable:?} {dialect:?} search={search:?} s={s:?}");
+                assert_hidden_422(&err, &context);
+                // The column name comes from server config, not the request: do not echo it.
+                for name in ["salary", "api_token", "deleted_at", "invite_code"] {
+                    assert!(
+                        !err.to_string().contains(name),
+                        "{context}: message `{err}` leaks `{name}`"
+                    );
+                }
+            }
+        }
+    }
+
+    // Visible searchable columns, direct and through a relation, still compile.
+    let registry = hidden_registry(&["status", "team.name"]);
+    let staff = registry.get("staff").unwrap();
+    assert!(
+        SearchSpec::compile_search(
+            Some("abc"),
+            None,
+            staff,
+            Some(&registry),
+            DbDialect::Postgres,
+            false,
+            None,
+        )
+        .unwrap()
+        .is_some()
+    );
+}
