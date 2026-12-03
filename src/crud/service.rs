@@ -1,6 +1,6 @@
 #![allow(clippy::result_large_err)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
+use crate::auth::builtin;
 use crate::auth::own_records::{CREATE_AUDIT_COLUMNS, stamp_create_audit_columns};
 use crate::auth::{
     AccessControl, Action, AuthenticatedPrincipal, OwnRecordsScope, OwnRecordsScopes, forbidden,
@@ -29,6 +30,7 @@ use crate::query::aggregates::TrashedMode;
 use crate::query::catalog::DbDialect;
 use crate::query::cursor::{CursorMeta, CursorOptions, CursorPaginator};
 use crate::query::memory_eval::{apply_keyset, apply_last_boundary, row_matches, validate_filter};
+use crate::query::parser::FilterExpr;
 use crate::query::select::SelectTree;
 use crate::schema::{IdType, RelationDef, RelationKind, TableRegistry, TableSchema};
 use crate::triggers::{RecordEvent, RecordTrigger, TriggerRegistry};
@@ -1302,6 +1304,8 @@ impl<S: RecordStore> RecordService<S> {
                 "The `distinct` query parameter is not supported by this list endpoint",
             ));
         }
+        self.authorize_access_relation_filters(plan.list_query.filter.as_ref(), &schema, opts)
+            .await?;
         if let Some(expr) = &plan.list_query.filter {
             validate_filter(expr, &schema)?;
         }
@@ -1852,6 +1856,7 @@ impl<S: RecordStore> RecordService<S> {
         if let Some(expected) = expected_version {
             ensure_version_matches(&current, schema, expected)?;
         }
+        Self::ensure_role_deletable(schema, &current)?;
 
         let force = !schema.soft_deletes;
         for trigger in self.triggers.for_table(&schema.name) {
@@ -2152,6 +2157,7 @@ impl<S: RecordStore> RecordService<S> {
             (updated, false)
         } else {
             Self::stamp_audit(&mut data, schema, opts);
+            self.apply_role_create_rules(tx, schema, &mut data).await?;
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.before_create(&schema.name, &mut data).await?;
             }
@@ -2331,6 +2337,7 @@ impl<S: RecordStore> RecordService<S> {
                 .validate(&data, schema, WriteAction::Create)?;
             self.run_webhook_guard(schema, WriteAction::Create, &mut data, opts)
                 .await?;
+            self.apply_role_create_rules(tx, schema, &mut data).await?;
 
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.before_create(&schema.name, &mut data).await?;
@@ -2467,6 +2474,87 @@ impl<S: RecordStore> RecordService<S> {
                 422,
                 HttpErrorCode::InvalidTenantId,
                 "Tenant ID is required for tenant-scoped operation",
+            ));
+        }
+        Ok(())
+    }
+
+    /// PHP `Role::creating` on `sp_roles`: a role naming no guard gets the default one, and
+    /// one without a `key` gets the slug of its name, suffixed `-1`, `-2`, ... until it is
+    /// unique (within the role's tenant when it has one). An explicit value is kept.
+    async fn apply_role_create_rules(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        data: &mut Map<String, Value>,
+    ) -> Result<(), SpApiError> {
+        if schema.name != builtin::SP_ROLES {
+            return Ok(());
+        }
+        if schema.columns.contains_key("guard_name")
+            && data.get("guard_name").is_none_or(Value::is_null)
+        {
+            data.insert(
+                "guard_name".to_owned(),
+                Value::String(builtin::DEFAULT_GUARD_NAME.to_owned()),
+            );
+        }
+        if !schema.columns.contains_key("key") || data.get("key").is_some_and(|k| !k.is_null()) {
+            return Ok(());
+        }
+        let Some(name) = data.get("name").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let slug = laravel::str::Str::slug(name);
+        let base = if slug.is_empty() {
+            "role".to_owned()
+        } else {
+            slug
+        };
+        // Only the role's own tenant counts (PHP filters when its tenant value is set).
+        let tenant = schema
+            .tenant_column
+            .as_deref()
+            .and_then(|column| data.get(column))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let keys = ["key".to_owned()];
+        let mut candidate = base.clone();
+        let mut suffix = 1u32;
+        loop {
+            let mut probe = Map::new();
+            probe.insert("key".to_owned(), Value::String(candidate.clone()));
+            let taken = self
+                .store
+                .find_by_keys(tx, schema, &probe, &keys, tenant.as_deref())
+                .await?
+                .is_some();
+            if !taken {
+                break;
+            }
+            candidate = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        data.insert("key".to_owned(), Value::String(candidate));
+        Ok(())
+    }
+
+    /// PHP `Role::deleting`: a system role cannot be deleted. (PHP throws a bare
+    /// `RuntimeException`, an unhandled `500`; a refusal is a `403` here.)
+    fn ensure_role_deletable(schema: &TableSchema, row: &Value) -> Result<(), SpApiError> {
+        if schema.name == builtin::SP_ROLES
+            && row.get("is_system").is_some_and(|v| match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64().is_some_and(|n| n != 0),
+                Value::String(s) => matches!(s.as_str(), "1" | "true"),
+                _ => false,
+            })
+        {
+            let name = row.get("name").and_then(Value::as_str).unwrap_or_default();
+            return Err(SpApiError::new(
+                403,
+                HttpErrorCode::PermissionDenied,
+                format!("Cannot delete system role: {name}"),
             ));
         }
         Ok(())
@@ -2657,7 +2745,6 @@ impl<S: RecordStore> RecordService<S> {
         if !opts.enforce_access {
             return Ok(());
         }
-        let principal = Self::access_principal(opts);
         let mut pending: Vec<(&SelectTree, &TableSchema)> = vec![(tree, schema)];
         while let Some((tree, schema)) = pending.pop() {
             for (name, child) in &tree.relations {
@@ -2665,26 +2752,75 @@ impl<S: RecordStore> RecordService<S> {
                     continue;
                 };
                 let target = self.registry.get(&relation.target_table)?;
-                // The audit trail's rows are filtered per entity on direct reads only; an
-                // include cannot apply that filter, so it is refused.
-                #[cfg(feature = "audit")]
-                if self
-                    .audit
-                    .as_ref()
-                    .is_some_and(|a| a.table() == target.name)
-                {
-                    return Err(crate::auth::forbidden());
-                }
-                self.access
-                    .authorize_action(
-                        target,
-                        Action::Read,
-                        principal.as_ref(),
-                        opts.tenant_id.as_deref(),
-                    )
-                    .await?;
+                self.authorize_relation_target_read(target, opts).await?;
                 pending.push((child, target));
             }
+        }
+        Ok(())
+    }
+
+    /// For HTTP callers: a relation filter (`?comments.body=eq.x`) reveals whether related
+    /// rows match, so its target table needs the same read check as an include. Without it
+    /// a caller could probe a table it may not read, one boolean per request. Stricter than
+    /// PHP, which never authorizes relation filters.
+    async fn authorize_access_relation_filters(
+        &self,
+        filter: Option<&FilterExpr>,
+        schema: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        let Some(filter) = filter.filter(|_| opts.enforce_access) else {
+            return Ok(());
+        };
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        let mut pending = vec![filter];
+        while let Some(expr) = pending.pop() {
+            match expr {
+                FilterExpr::And(items) | FilterExpr::Or(items) => pending.extend(items),
+                FilterExpr::Condition(condition) => {
+                    names.extend(condition.relation.as_deref());
+                }
+            }
+        }
+        for name in names {
+            let Some(relation) = schema.relations.get(name) else {
+                continue;
+            };
+            let target = self.registry.get(&relation.target_table)?;
+            self.authorize_relation_target_read(target, opts).await?;
+        }
+        Ok(())
+    }
+
+    /// `read` on a table reached through a relation (include or relation filter): its
+    /// endpoint must be enabled (`can_read`; a table whose `GET` is switched off is not
+    /// exposed through its parents either, `403`), the audit trail is never reached this
+    /// way (its rows are filtered per entity on direct reads only) and the caller must pass
+    /// the pipeline for `read`.
+    async fn authorize_relation_target_read(
+        &self,
+        target: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        #[cfg(feature = "audit")]
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|a| a.table() == target.name)
+        {
+            return Err(crate::auth::forbidden());
+        }
+        let principal = Self::access_principal(opts);
+        self.access
+            .authorize_action(
+                target,
+                Action::Read,
+                principal.as_ref(),
+                opts.tenant_id.as_deref(),
+            )
+            .await?;
+        if !target.can_read {
+            return Err(crate::auth::forbidden());
         }
         Ok(())
     }
@@ -2720,6 +2856,7 @@ impl<S: RecordStore> RecordService<S> {
     /// skip the invalidation or the sink. A failing or panicking invalidation never stops the
     /// sink.
     async fn emit_events(&self, events: Vec<RecordEvent>, opts: &WriteOptions) {
+        self.flush_permissions_if_grants_changed(&events);
         #[cfg(feature = "webhooks")]
         let events: Vec<RecordEvent> = events
             .into_iter()
@@ -2767,6 +2904,27 @@ impl<S: RecordStore> RecordService<S> {
         if let Some((observer, events, tenant)) = webhook {
             crate::cache::spawn_detached(async move { observer.observe(events, tenant).await })
                 .await;
+        }
+    }
+
+    /// PHP `Role::saved` / `Role::deleted` (and the pivot models) call
+    /// `forgetAllCachedPermissions`: after a committed write to a role, permission or
+    /// assignment table the [`crate::auth::PermissionService`] cache is dropped, so the edit
+    /// changes grants at once even for a store whose `version()` cannot see it.
+    fn flush_permissions_if_grants_changed(&self, events: &[RecordEvent]) {
+        let Some(permissions) = self.access.permission_service() else {
+            return;
+        };
+        let touched = events.iter().any(|event| match event {
+            RecordEvent::RecordCreated { table, .. }
+            | RecordEvent::RecordUpdated { table, .. }
+            | RecordEvent::RecordDeleted { table, .. }
+            | RecordEvent::RecordRestored { table, .. }
+            | RecordEvent::RecordForceDeleted { table, .. }
+            | RecordEvent::RecordsUpserted { table, .. } => builtin::affects_grants(table),
+        });
+        if touched {
+            permissions.flush();
         }
     }
 

@@ -121,7 +121,9 @@ pub struct PgTenantContext {
 
 impl PgTenantContext {
     /// The statement a store runs first inside the request transaction, whatever the mode:
-    /// `set_config('app.tenant_id', tenant, true)`, which ends with the transaction.
+    /// `set_config('app.tenant_id', tenant, true)`, which ends with the transaction. Even for
+    /// a hand-built context in mode `off` (the middleware never yields one): a store must
+    /// never query without a tenant setting.
     pub fn transaction_statement(&self) -> CompiledWhere {
         tenant_context_statement(
             PgTenantContextMode::TransactionLocal,

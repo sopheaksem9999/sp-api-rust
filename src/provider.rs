@@ -546,7 +546,16 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let tables = with_webhook_tables(tables, app.config());
         #[cfg(feature = "attachments")]
         let tables = with_attachment_tables(tables, app.config());
-        app.instance(self.registry.clone());
+        // The registry the host reads back lists every served table, the built-in ones
+        // (`sp_roles`, `sp_audit_logs`, ...) included, like the `TableRegistry` below.
+        let mut registry = self.registry.clone();
+        for table in tables.tables() {
+            if !registry.tables.iter().any(|name| name == &table.name) {
+                registry.tables.push(table.name.clone());
+            }
+        }
+        registry.table_registry = tables.clone();
+        app.instance(registry);
         app.instance(tables.clone());
         app.instance(self.meta_registry.clone());
         #[allow(unused_mut)]

@@ -30,7 +30,7 @@ use laravel::http::HeaderMap;
 use laravel::routing::Params;
 use serde_json::{Map, Value, json};
 
-use crate::auth::Action;
+use crate::auth::{Action, resource_not_available};
 use crate::config::SpRecordConfig;
 use crate::crud::sanitize;
 use crate::crud::service::{
@@ -333,6 +333,9 @@ impl<'a, S: RecordStore> BulkService<'a, S> {
                     Some(id) => BatchOp::Delete { id },
                     None => return Err(pk_required(index, &pk, "delete")),
                 },
+                // The typed `bulk/upsert` route answers `404` when `can_upsert` is off; an
+                // `upsert` item of the mixed route is the same endpoint (PHP never checks).
+                "upsert" if !schema.can_upsert => return Err(resource_not_available()),
                 "upsert" => BatchOp::Upsert {
                     payload: Value::Object(row),
                     conflict_keys: Vec::new(),

@@ -7,7 +7,10 @@
 //! without a live PostgreSQL. A command runs them on the host's `pgsql` connection.
 //!
 //! The policy reads the setting [`crate::http::middleware::pg_tenant`] places on the
-//! connection (`app.tenant_id`); with no setting every row is visible, as in PHP.
+//! connection (`app.tenant_id`); with no setting every row is visible, as in PHP (fails
+//! open). There is no `FORCE ROW LEVEL SECURITY`, so the table owner bypasses the policy, and
+//! an empty-string setting makes the `::bigint` / `::uuid` cast error. See the SPAPI-70
+//! rulings in `docs/rust/api-rust/modules-and-cli.md`.
 
 #![allow(clippy::result_large_err)]
 

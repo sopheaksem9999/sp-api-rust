@@ -158,9 +158,16 @@ async fn provider_registers_tables_and_enforces_reserved_route_precedence() {
     let reg_res = app.get("/_test/registries").await;
     reg_res.assert_ok();
     let reg_body = reg_res.json();
+    // Host tables first, then any built-in tables the enabled features add (SPAPI-70).
+    let names = reg_body["data"]["table_names"].as_array().expect("names");
     assert_eq!(
-        reg_body["data"]["table_names"],
-        serde_json::json!(["mcp_logs", "posts"])
+        &names[..2],
+        [serde_json::json!("mcp_logs"), serde_json::json!("posts")]
+    );
+    assert!(
+        names[2..]
+            .iter()
+            .all(|n| n.as_str().unwrap().starts_with("sp_"))
     );
     assert_eq!(reg_body["data"]["has_mcp_logs"], true);
     assert_eq!(reg_body["data"]["has_posts"], true);

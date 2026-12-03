@@ -22,6 +22,19 @@ pub const SP_ROLE_PERMISSIONS: &str = "sp_role_permissions";
 pub const SP_MODEL_HAS_ROLES: &str = "sp_model_has_roles";
 pub const SP_MODEL_PERMISSIONS: &str = "sp_model_permissions";
 
+/// PHP `config('sp-laravel-api.auth.guard', 'api')`: the guard a role gets when it names none.
+pub const DEFAULT_GUARD_NAME: &str = "api";
+
+/// Whether a committed write to `table` can change what a principal is granted: the role and
+/// permission tables and their pivots (PHP `Role::saved` / `deleted` and the pivot models
+/// call `forgetAllCachedPermissions`).
+pub fn affects_grants(table: &str) -> bool {
+    matches!(
+        table,
+        SP_PERMISSIONS | SP_ROLES | SP_ROLE_PERMISSIONS | SP_MODEL_HAS_ROLES | SP_MODEL_PERMISSIONS
+    )
+}
+
 fn id_column(id_type: IdType) -> ColumnDef {
     let col_type = match id_type {
         IdType::Integer => ColumnType::BigInt,

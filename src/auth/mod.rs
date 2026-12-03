@@ -247,6 +247,14 @@ where
 
 /// Per-table policy hook (step 5, the PHP Gate abilities / policies): consulted for a
 /// permission the [`PermissionService`] does not grant.
+///
+/// It is asked about every [`Action`], not only the CRUD ones, so match on `action`:
+///
+/// - [`Action::Execute`]: running an RPC function that names `pms_name` permissions;
+/// - [`Action::ViewOwn`]: whether the caller holds `viewOwn:{pms_name}`. Answering `true`
+///   **restricts** the caller to the rows it owns (own-records scoping only ever narrows
+///   access), it never widens it. A blanket `|..| true` policy therefore confines every
+///   caller of the table to its own rows; answer `false` for `ViewOwn` unless that is meant.
 pub trait Policy: Send + Sync {
     fn allows(
         &self,
@@ -308,6 +316,13 @@ pub trait PermissionStore: Send + Sync {
     /// Required, so a store cannot silently serve stale cached permissions: a store that
     /// cannot track changes returns a constant and must have [`PermissionService::flush`]
     /// called on every change instead.
+    ///
+    /// Writes made through this crate's own CRUD routes to the built-in `sp_roles`,
+    /// `sp_permissions` and pivot tables (`sp_role_permissions`, `sp_model_has_roles`,
+    /// `sp_model_permissions`) flush the [`AccessControl`]'s service after the commit (PHP
+    /// `Role::saved` / `deleted`), so a store backed by those rows sees role edits at once
+    /// even with a constant `version`. Changes made outside the CRUD routes (SQL, another
+    /// service) still need `version` to move or an explicit `flush`.
     ///
     /// ```
     /// use sp_api_rust::auth::{BoxFuture, PermissionStore, RolePermissionMap};
