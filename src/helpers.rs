@@ -199,7 +199,7 @@ pub fn apply_request_filters_scoped(
         .cloned();
     let own_where = own_scope
         .as_ref()
-        .map(|scope| scope.sql_condition(None, dialect, 0));
+        .map(|scope| scope.sql_condition(Some(&schema.name), dialect, 0));
 
     let where_clause = merge_where_clauses(
         [

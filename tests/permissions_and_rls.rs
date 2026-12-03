@@ -1236,6 +1236,20 @@ mod own_records_and_rls {
             ))
     }
 
+    /// A tenant-scoped table whose owner column is `created_by_id`.
+    pub(super) fn tenant_tasks() -> TableSchema {
+        TableSchema::new("tenant_tasks")
+            .pms_name("task")
+            .soft_deletes(true)
+            .tenant("tenant_id")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("title", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("note", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("created_by_id", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("deleted_at", ColumnType::DateTime).nullable(true))
+    }
+
     fn registry() -> TableRegistry {
         let mut reg = TableRegistry::default();
         reg.register_table(tasks());
@@ -1254,7 +1268,7 @@ mod own_records_and_rls {
 
     /// `member` may do everything on tasks but only on its own rows (`viewOwn:task`);
     /// `boss` may do everything on every row.
-    fn task_access() -> AccessControl {
+    pub(super) fn task_access() -> AccessControl {
         let store = Arc::new(InMemoryPermissionStore::new());
         for perm in TASK_ACTIONS {
             store.grant("member", perm);
@@ -1475,7 +1489,7 @@ mod own_records_and_rls {
         .unwrap();
         let list_where = plan.list_query.where_clause.as_ref().unwrap();
         assert!(
-            list_where.sql.contains("created_by = $2"),
+            list_where.sql.contains("tasks.created_by = $2"),
             "{}",
             list_where.sql
         );
@@ -1570,7 +1584,7 @@ mod own_records_and_rls {
     // HTTP (in-memory store)
     // -----------------------------------------------------------------------
 
-    fn own_app(access: AccessControl) -> Application {
+    pub(super) fn own_app(access: AccessControl) -> Application {
         use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
         use sp_api_rust::http::middleware::RequestIdMiddleware;
         use sp_api_rust::http::router::register_api_routes;
@@ -1582,6 +1596,16 @@ mod own_records_and_rls {
                 providers.add(SpApiRustServiceProvider::new(move |reg| {
                     reg.register_table(tasks());
                     reg.register_table(projects());
+                    reg.register_table(tenant_tasks());
+                    // Fix round 1 (C2): a record function handing back the preloaded row.
+                    reg.register_table_fn(
+                        "tasks",
+                        "peek",
+                        RpcFunction::new(|ctx: RpcContext| async move {
+                            Ok(ctx.record.unwrap_or(serde_json::Value::Null))
+                        })
+                        .methods([Method::GET]),
+                    );
                     reg.access_control(access);
                 }));
             })
@@ -1597,7 +1621,7 @@ mod own_records_and_rls {
             .create()
     }
 
-    async fn create_task(app: &Application, who: &str, body: serde_json::Value) -> i64 {
+    pub(super) async fn create_task(app: &Application, who: &str, body: serde_json::Value) -> i64 {
         let res = app
             .post("/api/v1/tasks")
             .header("X-Test-Principal", who)
@@ -1963,9 +1987,13 @@ mod own_records_and_rls {
         // Unknown values fall back to `session`, as PHP does.
         assert_eq!(
             PgTenantContextMode::parse("bogus"),
-            PgTenantContextMode::Session
+            PgTenantContextMode::TransactionLocal,
+            "unknown modes fall back to the pool-safe default"
         );
-        assert_eq!(PgTenantContextMode::default(), PgTenantContextMode::Session);
+        assert_eq!(
+            PgTenantContextMode::default(),
+            PgTenantContextMode::TransactionLocal
+        );
 
         let local =
             tenant_context_statement(PgTenantContextMode::TransactionLocal, Some("t-1")).unwrap();
@@ -2234,6 +2262,239 @@ mod own_records_and_rls {
         assert_eq!(
             PgRlsInspector::uncovered(&["alpha".into(), "beta".into(), "zeta".into()], &covered),
             vec!["beta"]
+        );
+    }
+}
+
+// ===========================================================================
+// SPAPI-31 Task 2, fix round 1: upsert ownership (C1, I2, M1), record RPC preload (C2),
+// pool-safe tenant context (I1).
+// ===========================================================================
+
+mod own_records_fix_round_1 {
+    use super::own_records_and_rls::*;
+    use super::*;
+
+    use sp_api_rust::config::SpPgsqlConfig;
+    use sp_api_rust::http::middleware::pg_tenant::{
+        PgTenantContextMode, PgTenantContextOutcome, PgTenantContextState, prepare_tenant_context,
+    };
+    use sp_api_rust::query::catalog::DbDialect;
+    use sp_api_rust::query::compiler::BindValue;
+
+    async fn upsert_in(
+        app: &Application,
+        who: &str,
+        tenant: &str,
+        body: serde_json::Value,
+    ) -> laravel::testing::TestResponse {
+        app.post("/api/v1/tenant_tasks/upsert")
+            .header("X-Test-Principal", who)
+            .header("X-Tenant-ID", tenant)
+            .json(body)
+            .await
+    }
+
+    async fn create_in(app: &Application, who: &str, tenant: &str, body: serde_json::Value) -> i64 {
+        let res = app
+            .post("/api/v1/tenant_tasks")
+            .header("X-Test-Principal", who)
+            .header("X-Tenant-ID", tenant)
+            .json(body)
+            .await;
+        res.assert_status(201);
+        res.json()["data"]["id"].as_i64().expect("id")
+    }
+
+    async fn row(app: &Application, tenant: &str, id: i64) -> serde_json::Value {
+        let res = app
+            .get(format!("/api/v1/tenant_tasks?trashed=with&id=eq.{id}"))
+            .header("X-Test-Principal", "boss")
+            .header("X-Tenant-ID", tenant)
+            .await;
+        res.json()["data"][0].clone()
+    }
+
+    /// C1: u-1 owns `title = X` in tenant A, u-2 owns `title = X` in tenant B. u-1
+    /// upserting `X` in tenant B must not take over u-2's row, whichever match the probe
+    /// sees first.
+    #[laravel::test]
+    async fn upsert_cannot_overwrite_a_foreign_row_shadowed_by_an_own_row_in_another_tenant() {
+        let app = own_app(task_access());
+        create_in(&app, "u-1", "A", json!({"title": "X", "note": "mine"})).await;
+        let theirs = create_in(&app, "u-2", "B", json!({"title": "X", "note": "secret"})).await;
+
+        let res = upsert_in(
+            &app,
+            "u-1",
+            "B",
+            json!({"records": [{"title": "X", "note": "hijacked"}], "conflict_keys": ["title"]}),
+        )
+        .await;
+        assert_error(&res, 403, 10008);
+        assert!(!res.text().contains("secret"));
+        assert_eq!(row(&app, "B", theirs).await["note"], "secret");
+
+        #[cfg(feature = "bulk")]
+        {
+            let res = app
+                .post("/api/v1/tenant_tasks/bulk/upsert?match_on=title")
+                .header("X-Test-Principal", "u-1")
+                .header("X-Tenant-ID", "B")
+                .json(json!([{"title": "X", "note": "hijacked"}]))
+                .await;
+            assert_error(&res, 403, 10008);
+            assert_eq!(row(&app, "B", theirs).await["note"], "secret");
+        }
+
+        // Like PHP, the probe is not tenant-filtered: a collision with any foreign row fails
+        // closed, so u-2 cannot upsert `X` by title either (u-1 owns an `X` in tenant A)...
+        assert_error(
+            &upsert_in(
+                &app,
+                "u-2",
+                "B",
+                json!({"records": [{"title": "X", "note": "edited"}], "conflict_keys": ["title"]}),
+            )
+            .await,
+            403,
+            10008,
+        );
+        // ...but still upserts its own row by primary key.
+        upsert_in(&app, "u-2", "B", json!({"id": theirs, "note": "edited"}))
+            .await
+            .assert_ok();
+        assert_eq!(row(&app, "B", theirs).await["note"], "edited");
+    }
+
+    /// I2: the conflict-key probe includes soft-deleted rows (PHP probes the raw table).
+    #[laravel::test]
+    async fn upsert_conflict_probe_sees_trashed_foreign_rows() {
+        let app = own_app(task_access());
+        let theirs = create_in(&app, "u-2", "A", json!({"title": "gone"})).await;
+        app.delete(format!("/api/v1/tenant_tasks/{theirs}"))
+            .header("X-Test-Principal", "boss")
+            .header("X-Tenant-ID", "A")
+            .await
+            .assert_ok();
+
+        let res = upsert_in(
+            &app,
+            "u-1",
+            "A",
+            json!({"records": [{"title": "gone", "note": "x"}], "conflict_keys": ["title"]}),
+        )
+        .await;
+        assert_error(&res, 403, 10008);
+    }
+
+    /// M1: the upsert update branch never rewrites `created_by_id` (PHP excludes every
+    /// create-audit column from the update columns).
+    #[laravel::test]
+    async fn upsert_update_keeps_the_owner_audit_column() {
+        let app = own_app(task_access());
+        let mine = create_in(&app, "u-1", "A", json!({"title": "own"})).await;
+        assert_eq!(row(&app, "A", mine).await["created_by_id"], "u-1");
+        upsert_in(
+            &app,
+            "u-1",
+            "A",
+            json!({"id": mine, "title": "own 2", "created_by_id": "u-2"}),
+        )
+        .await
+        .assert_ok();
+        let stored = row(&app, "A", mine).await;
+        assert_eq!(stored["title"], "own 2");
+        assert_eq!(stored["created_by_id"], "u-1", "{stored}");
+    }
+
+    /// C2: a record RPC preloads the row as the caller: a foreign row is a 404, exactly like
+    /// a missing one, and never reaches the handler.
+    #[laravel::test]
+    async fn record_rpc_preload_is_owner_scoped() {
+        let app = own_app(task_access());
+        let mine = create_task(&app, "u-1", json!({"title": "mine"})).await;
+        let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
+
+        let res = app
+            .get(format!("/api/v1/tasks/{theirs}/rpc/peek"))
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_error(&res, 404, 10009);
+        assert!(!res.text().contains("theirs"));
+        let missing = app
+            .get("/api/v1/tasks/999999/rpc/peek")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_error(&missing, 404, 10009);
+        assert_eq!(
+            res.json()["message"],
+            missing.json()["message"]
+                .as_str()
+                .map(|m| m.replace("999999", &theirs.to_string()))
+                .unwrap_or_default()
+        );
+
+        let res = app
+            .get(format!("/api/v1/tasks/{mine}/rpc/peek"))
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["title"], "mine");
+        app.get(format!("/api/v1/tasks/{theirs}/rpc/peek"))
+            .header("X-Test-Principal", "boss")
+            .await
+            .assert_ok();
+    }
+
+    /// I1: the default mode is `transaction_local`; every context also carries the
+    /// transaction-scoped statement a store runs inside the request transaction, and session
+    /// modes carry the reset a pooled connection needs before it is returned.
+    #[test]
+    fn tenant_context_defaults_to_the_pool_safe_transaction_local_mode() {
+        let defaults = SpPgsqlConfig::from_env(&laravel::config::Env::from_process());
+        assert_eq!(defaults.tenant_context_mode, "transaction_local");
+        assert!(PgTenantContextMode::TransactionLocal.is_pool_safe());
+        assert!(PgTenantContextMode::Off.is_pool_safe());
+        assert!(!PgTenantContextMode::Session.is_pool_safe());
+        assert!(!PgTenantContextMode::SessionOnce.is_pool_safe());
+
+        let mut state = PgTenantContextState::default();
+        let PgTenantContextOutcome::Set(local) = prepare_tenant_context(
+            PgTenantContextMode::default(),
+            DbDialect::Postgres,
+            Some("t-1"),
+            &mut state,
+        ) else {
+            panic!("context expected");
+        };
+        assert_eq!(local.statement.sql, "SELECT set_config($1, $2, true)");
+        assert_eq!(local.transaction_statement(), local.statement);
+        assert_eq!(
+            local.reset_statement(),
+            None,
+            "nothing outlives the transaction"
+        );
+
+        let PgTenantContextOutcome::Set(session) = prepare_tenant_context(
+            PgTenantContextMode::Session,
+            DbDialect::Postgres,
+            Some("t-1"),
+            &mut state,
+        ) else {
+            panic!("context expected");
+        };
+        assert_eq!(session.statement.sql, "SELECT set_config($1, $2, false)");
+        let tx = session.transaction_statement();
+        assert_eq!(tx.sql, "SELECT set_config($1, $2, true)");
+        assert_eq!(tx.binds[1], BindValue::String("t-1".into()));
+        let reset = session
+            .reset_statement()
+            .expect("session settings must be reset");
+        assert_eq!(reset.sql, "SELECT set_config($1, $2, false)");
+        assert_eq!(
+            reset.binds,
+            vec![BindValue::String("app.tenant_id".into()), BindValue::Null]
         );
     }
 }

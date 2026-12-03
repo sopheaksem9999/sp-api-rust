@@ -37,8 +37,10 @@ pub struct SpRecordConfig {
 /// and `record.tenant_column_type`).
 #[derive(Debug, Clone, Section)]
 pub struct SpPgsqlConfig {
-    /// `session` | `session_once` | `transaction_local` | `off` (unknown => `session`).
-    #[env("SP_PGSQL_TENANT_CONTEXT_MODE", default = "session")]
+    /// `transaction_local` (default, pool-safe) | `session` | `session_once` | `off`
+    /// (unknown => `transaction_local`). PHP defaults to `session`; see
+    /// [`crate::http::middleware::pg_tenant`] for why pooled connections need the local mode.
+    #[env("SP_PGSQL_TENANT_CONTEXT_MODE", default = "transaction_local")]
     pub tenant_context_mode: String,
     /// Tenant column type the RLS policy casts to: `string` | `integer` | `bigint` | `uuid`.
     #[env("SP_TENANT_COLUMN_TYPE", default = "string")]

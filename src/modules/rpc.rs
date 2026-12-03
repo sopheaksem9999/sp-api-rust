@@ -713,7 +713,9 @@ async fn dispatch(
     })?;
     let body = parse_body(&headers, &raw_body, &request_id)?;
 
-    // Record scope: load the row within the caller's tenant before the handler runs.
+    // Record scope: load the row as the caller before the handler runs: within its tenant
+    // and, through `enforce_access`, its own-records restriction. A row the caller may not
+    // reach is the same `404` as a missing one, and never reaches the handler.
     let (id, record) = match (scope, &schema) {
         (Scope::Record(table, raw_id), Some(schema)) => {
             let id = parse_path_id(raw_id, schema);
@@ -721,8 +723,8 @@ async fn dispatch(
                 override_timestamps: false,
                 tenant_enabled,
                 tenant_id: tenant.0.clone(),
-                actor_id: None,
-                enforce_access: false,
+                actor_id: user.as_ref().map(|u| u.id.clone()),
+                enforce_access: true,
             };
             let row = service
                 .show(table, &id, &opts, false)

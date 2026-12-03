@@ -9,6 +9,7 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
+use crate::auth::own_records::CREATE_AUDIT_COLUMNS;
 use crate::auth::{
     AccessControl, Action, AuthenticatedPrincipal, OwnRecordsScope, OwnRecordsScopes, forbidden,
 };
@@ -298,6 +299,20 @@ pub trait RecordStore: Send + Sync {
         tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>>;
 
+    /// Every row of `schema` whose `keys` all equal `data`'s values: in any tenant when
+    /// `tenant_id` is `None`, soft-deleted rows included when `include_trashed`. The
+    /// own-records upsert probe (PHP `assertNoForeignMatches`) reads it with no tenant and
+    /// trashed rows included, so one foreign match anywhere refuses the write.
+    fn find_all_by_keys<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        data: &'a Map<String, Value>,
+        keys: &'a [String],
+        tenant_id: Option<&'a str>,
+        include_trashed: bool,
+    ) -> StoreFuture<'a, Vec<Value>>;
+
     fn insert<'a>(
         &'a self,
         tx: &'a mut Self::Tx,
@@ -526,6 +541,39 @@ impl RecordStore for InMemoryRecordStore {
                     })
             });
             Ok(found.cloned().map(Value::Object))
+        })
+    }
+
+    fn find_all_by_keys<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        data: &'a Map<String, Value>,
+        keys: &'a [String],
+        tenant_id: Option<&'a str>,
+        include_trashed: bool,
+    ) -> StoreFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            let Some(bucket) = tx.snapshot.tables.get(&schema.name) else {
+                return Ok(Vec::new());
+            };
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(bucket
+                .rows
+                .iter()
+                .filter(|row| {
+                    matches_tenant(row, schema, tenant_id)
+                        && (include_trashed || !is_soft_deleted(row, schema))
+                        && keys.iter().all(|k| {
+                            data.get(k)
+                                .is_some_and(|val| row.get(k).is_some_and(|rv| ids_equal(rv, val)))
+                        })
+                })
+                .cloned()
+                .map(Value::Object)
+                .collect())
         })
     }
 
@@ -1716,7 +1764,16 @@ impl<S: RecordStore> RecordService<S> {
                 .get(&schema.primary_key)
                 .cloned()
                 .unwrap_or(Value::Null);
-            data.remove("created_by");
+            // The row actually written must be the caller's (authoritative, whatever the
+            // probe saw).
+            if scope.as_ref().is_some_and(|s| !s.matches(&existing_row)) {
+                return Err(forbidden());
+            }
+            // An existing row keeps its author (PHP excludes every create-audit column from
+            // the upsert's update columns).
+            for column in CREATE_AUDIT_COLUMNS {
+                data.remove(column);
+            }
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger
                     .before_update(&schema.name, &existing_id, &mut data)
@@ -2172,15 +2229,12 @@ impl<S: RecordStore> RecordService<S> {
             if keys.iter().any(|k| data.get(k).is_none_or(Value::is_null)) {
                 continue;
             }
-            let found = if keys == pk {
-                let id = &data[&schema.primary_key];
-                self.store.find_by_id(tx, schema, id, None, true).await?
-            } else {
-                self.store
-                    .find_by_keys(tx, schema, data, keys, None)
-                    .await?
-            };
-            if found.is_some_and(|row| !scope.matches(&row)) {
+            // Every match, in any tenant, trashed or not: one foreign row refuses the item.
+            let matches = self
+                .store
+                .find_all_by_keys(tx, schema, data, keys, None, true)
+                .await?;
+            if matches.iter().any(|row| !scope.matches(row)) {
                 return Err(forbidden());
             }
         }

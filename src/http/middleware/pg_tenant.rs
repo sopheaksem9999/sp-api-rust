@@ -4,23 +4,35 @@
 //! Per request, for the `pgsql` driver only, the tenant from the tenant header becomes the
 //! connection setting `app.tenant_id` that the `tenant_isolation` policies read (see
 //! [`crate::auth::rls`]). Modes (PHP `record.pgsql_tenant_context.mode`,
-//! `SP_PGSQL_TENANT_CONTEXT_MODE`, default `session`):
+//! `SP_PGSQL_TENANT_CONTEXT_MODE`; default `transaction_local`, PHP defaults to `session`):
 //!
+//! - `transaction_local` (default): `SET LOCAL` semantics (`set_config(.., true)`), once per
+//!   request and tenant. Pool-safe: the setting ends with the transaction;
 //! - `session`: set for the session, on every pass of the middleware;
 //! - `session_once`: the same, but once per request and tenant;
-//! - `transaction_local`: `SET LOCAL` semantics (`set_config(.., true)`), once per request
-//!   and tenant;
 //! - `off`: nothing.
 //!
 //! Every mode is one `SELECT set_config($1, $2, is_local)` statement, so the tenant is always
 //! a bind (a `SET` statement cannot take one). No tenant binds `NULL`, which resets the
 //! setting (PHP `SET SESSION app.tenant_id = NULL` / `set_config(.., NULL, true)`).
 //!
-//! The middleware does not run the statement itself: a pooled connection taken here is not
-//! the one the request's queries use, and a session setting left on a pooled connection
-//! would leak into the next request. It places the [`PgTenantContext`] in the request
-//! extensions, and the SQL record store runs [`PgTenantContext::statement`] first on the
-//! connection (or transaction) it opens for the request.
+//! # Store contract (pooled connections)
+//!
+//! The middleware does not run anything: a pooled connection taken here is not the one the
+//! request's queries use. It places the [`PgTenantContext`] in the request extensions, and
+//! the SQL record store must:
+//!
+//! 1. run [`PgTenantContext::transaction_statement`] (always `is_local = true`) as the first
+//!    statement **inside** the transaction the request's queries run in. Outside an explicit
+//!    transaction a `set_config(.., true)` lasts only for its own implicit one-statement
+//!    transaction, the policy then sees no tenant and shows every row (fails open), so a
+//!    store must never run it on a bare connection;
+//! 2. for the session modes ([`PgTenantContextMode::is_pool_safe`] is `false`) also run
+//!    [`PgTenantContext::reset_statement`] before the connection goes back to the pool;
+//!    otherwise the tenant outlives the request and leaks into whatever uses that connection
+//!    next (jobs, console commands, routes outside this middleware). The session modes exist
+//!    for PHP parity on hosts that pin one connection per worker; pooled hosts should keep
+//!    `transaction_local`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,22 +46,31 @@ use crate::query::compiler::{BindValue, CompiledWhere};
 /// How the tenant setting is applied (PHP `pgsqlTenantContextMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, PartialOrd, Ord)]
 pub enum PgTenantContextMode {
-    #[default]
     Session,
     SessionOnce,
+    /// The default: the only mode that cannot leak a tenant through a pooled connection.
+    #[default]
     TransactionLocal,
     Off,
 }
 
 impl PgTenantContextMode {
-    /// Parses a configured mode; anything unknown is `session`, as in PHP.
+    /// Parses a configured mode; anything unknown is the pool-safe default
+    /// `transaction_local` (PHP falls back to `session`).
     pub fn parse(raw: &str) -> Self {
         match raw.trim() {
+            "session" => Self::Session,
             "session_once" => Self::SessionOnce,
-            "transaction_local" => Self::TransactionLocal,
             "off" => Self::Off,
-            _ => Self::Session,
+            _ => Self::TransactionLocal,
         }
+    }
+
+    /// Whether nothing this mode sets outlives the request transaction. `false` for the
+    /// session modes: on a pooled connection the store must run
+    /// [`PgTenantContext::reset_statement`] before releasing it.
+    pub const fn is_pool_safe(self) -> bool {
+        matches!(self, Self::TransactionLocal | Self::Off)
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -88,12 +109,35 @@ pub fn tenant_context_statement(
     })
 }
 
-/// The tenant context of one request, for the SQL store to apply on its connection.
+/// The tenant context of one request, for the SQL store to apply (see the module's store
+/// contract).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PgTenantContext {
     pub mode: PgTenantContextMode,
     pub tenant_id: Option<String>,
+    /// The mode's own statement (PHP parity; session modes use `is_local = false`).
     pub statement: CompiledWhere,
+}
+
+impl PgTenantContext {
+    /// The statement a store runs first inside the request transaction, whatever the mode:
+    /// `set_config('app.tenant_id', tenant, true)`, which ends with the transaction.
+    pub fn transaction_statement(&self) -> CompiledWhere {
+        tenant_context_statement(
+            PgTenantContextMode::TransactionLocal,
+            self.tenant_id.as_deref(),
+        )
+        .unwrap_or_else(|| self.statement.clone())
+    }
+
+    /// For the session modes: the statement clearing the setting, to run before a pooled
+    /// connection is released. `None` when nothing outlives the transaction.
+    pub fn reset_statement(&self) -> Option<CompiledWhere> {
+        if self.mode.is_pool_safe() {
+            return None;
+        }
+        tenant_context_statement(PgTenantContextMode::Session, None)
+    }
 }
 
 /// Per-request bookkeeping (PHP request attributes `record_pgsql_tenant_context_applied` /
