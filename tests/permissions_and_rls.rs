@@ -110,13 +110,22 @@ fn sp_roles_table_matches_php_config() {
     assert_eq!(tenanted.columns["id"].col_type, ColumnType::Uuid);
 }
 
-#[test]
-fn migration_creates_permission_tables_and_pivots() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/database/migrations/2026_05_13_000000_create_sp_permissions_tables.sql"
-    );
-    let sql = std::fs::read_to_string(path).expect("migration file exists");
+fn migrated_app() -> Application {
+    use sp_api_rust::SpApiRustServiceProvider;
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::default());
+        })
+        .refresh_database()
+        .create()
+}
+
+/// The provider registers `database/migrations`; `refresh_database` runs them on SQLite.
+#[laravel::test(app = migrated_app)]
+async fn migration_creates_permission_tables_and_pivots_on_sqlite(_app: Application) {
+    let db = laravel::db::default_connection().unwrap();
     for table in [
         "sp_permissions",
         "sp_roles",
@@ -125,20 +134,150 @@ fn migration_creates_permission_tables_and_pivots() {
         "sp_model_permissions",
     ] {
         assert!(
-            sql.contains(&format!("CREATE TABLE {table} (")),
-            "migration creates {table}"
+            db.schema().has_table(table).await.unwrap(),
+            "{table} created"
         );
     }
-    for index in [
-        "sp_roles_key_unique",
-        "sp_role_permissions_unique",
-        "sp_model_has_roles_unique",
-        "sp_model_permissions_unique",
+    assert!(
+        db.schema()
+            .has_columns(
+                "sp_roles",
+                [
+                    "name",
+                    "key",
+                    "guard_name",
+                    "description",
+                    "is_system",
+                    "is_master",
+                    "is_default"
+                ],
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.schema()
+            .has_unique("sp_roles", "sp_roles_key_unique")
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.schema()
+            .has_unique("sp_role_permissions", "sp_role_permissions_unique")
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.schema()
+            .has_unique("sp_model_has_roles", "sp_model_has_roles_unique")
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.schema()
+            .has_unique("sp_model_permissions", "sp_model_permissions_unique")
+            .await
+            .unwrap()
+    );
+    let fks = db
+        .schema()
+        .foreign_keys("sp_role_permissions")
+        .await
+        .unwrap();
+    assert_eq!(fks.len(), 2, "{fks:?}");
+
+    // Deleting a role cascades to its grants.
+    laravel::db::query!("INSERT INTO sp_roles (name, guard_name) VALUES ('admin', 'api')")
+        .insert()
+        .await
+        .unwrap();
+    laravel::db::query!(
+        "INSERT INTO sp_permissions (name, guard_name) VALUES ('view:invoice', 'api')"
+    )
+    .insert()
+    .await
+    .unwrap();
+    laravel::db::query!("INSERT INTO sp_role_permissions (role_id, permission_id) VALUES (1, 1)")
+        .insert()
+        .await
+        .unwrap();
+    laravel::db::query!("DELETE FROM sp_roles")
+        .delete()
+        .await
+        .unwrap();
+    let left: Option<i64> = laravel::db::query!("SELECT COUNT(*) FROM sp_role_permissions")
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(left, Some(0));
+}
+
+fn migrated_uuid_tenant_app() -> Application {
+    use sp_api_rust::SpApiRustServiceProvider;
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SP_ID_TYPE", "uuid"),
+            ("SP_ENABLE_TENANT_ID", "true"),
+        ])
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::default());
+        })
+        .refresh_database()
+        .create()
+}
+
+/// `SP_ID_TYPE=uuid` and tenancy on: the PHP `MigrationIdHelper` / tenant layout.
+#[laravel::test(app = migrated_uuid_tenant_app)]
+async fn migration_follows_id_type_and_tenancy(_app: Application) {
+    let db = laravel::db::default_connection().unwrap();
+    assert!(
+        db.schema()
+            .has_column("sp_roles", "tenant_id")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.schema()
+            .has_column("sp_permissions", "tenant_id")
+            .await
+            .unwrap()
+    );
+    for pivot in [
+        "sp_role_permissions",
+        "sp_model_has_roles",
+        "sp_model_permissions",
     ] {
-        assert!(sql.contains(index), "migration defines {index}");
+        assert!(
+            db.schema().has_column(pivot, "tenant_id").await.unwrap(),
+            "{pivot}"
+        );
     }
-    assert!(sql.contains("REFERENCES sp_roles (id) ON DELETE CASCADE"));
-    assert!(sql.contains("REFERENCES sp_permissions (id) ON DELETE CASCADE"));
+    assert!(
+        db.schema()
+            .has_unique("sp_roles", "sp_roles_key_tenant_unique")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.schema()
+            .has_unique("sp_roles", "sp_roles_key_unique")
+            .await
+            .unwrap()
+    );
+    // UUID keys: a client-chosen uuid is stored as the id.
+    laravel::db::query!(
+        "INSERT INTO sp_roles (id, name, guard_name) VALUES ('0193a9b2-7c1e-7000-8000-000000000001', 'a', 'api')"
+    )
+    .insert()
+    .await
+    .unwrap();
+    let id: Option<String> = laravel::db::query!("SELECT id FROM sp_roles")
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(id.as_deref(), Some("0193a9b2-7c1e-7000-8000-000000000001"));
 }
 
 // ---------------------------------------------------------------------------

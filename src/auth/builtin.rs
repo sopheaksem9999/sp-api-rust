@@ -11,7 +11,8 @@
 //!
 //! Both require authentication for reads and writes and are gated by the `permission` /
 //! `role` permission resources (`view:role`, `create:role`, ...). The matching DDL is
-//! `database/migrations/2026_05_13_000000_create_sp_permissions_tables.sql`.
+//! `database/migrations/2026_12_02_000001_create_sp_permissions_tables.rs`, registered by the
+//! provider.
 
 use crate::schema::{ColumnDef, ColumnType, IdType, RelationDef, RelationKind, TableSchema};
 
