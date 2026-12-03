@@ -35,6 +35,10 @@ pub struct SpRecordConfig {
     pub broadcast_events: bool,
     #[env("SP_LARAVEL_API_DOCS_PRIVATE", default = false)]
     pub docs_private: bool,
+    /// Rust-only runtime switch (PHP always mounts the docs routes): `false` leaves out
+    /// `/{api}/docs/*` and `/api-docs*`. Default `true`, as PHP.
+    #[env("SP_LARAVEL_API_DOCS_ENABLED", default = true)]
+    pub docs_enabled: bool,
 }
 
 /// `/api-docs` and the exporters (PHP `record.api_docs.*` plus `sp-laravel-api.openapi.*`).
@@ -55,6 +59,10 @@ pub struct SpApiDocsConfig {
     /// loopback/private addresses, which is what `APP_URL=http://localhost` resolves to.
     #[env("SP_LARAVEL_API_DOCS_ALLOW_PRIVATE_IPS", default = false)]
     pub allow_private_ips: bool,
+    /// Keeps `allow_private_ips` effective outside `local`/`testing` (otherwise it is ignored
+    /// there). Leave it off unless the login endpoint really is private.
+    #[env("SP_LARAVEL_API_DOCS_ALLOW_PRIVATE_IPS_IN_PRODUCTION", default = false)]
+    pub allow_private_ips_in_production: bool,
     /// Seconds the docs login waits for the login endpoint.
     #[env("SP_LARAVEL_API_DOCS_LOGIN_TIMEOUT", default = 10)]
     pub login_timeout_seconds: u64,

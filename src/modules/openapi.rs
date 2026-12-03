@@ -268,11 +268,11 @@ impl OpenApiService {
         let s = &self.settings;
         let api = &s.api_prefix;
         let open_api_path = join_path(api, "docs/openapi.json");
-        let open_api_url = if s.server_url.is_empty() {
+        let open_api_url = md_url(&if s.server_url.is_empty() {
             open_api_path
         } else {
             format!("{}{open_api_path}", s.server_url)
-        };
+        });
         let global_rpc = if s.rpc_prefix.is_empty() {
             join_path(api, "{functionName}")
         } else {
@@ -288,7 +288,7 @@ impl OpenApiService {
         let tenant = if s.tenant_enabled {
             format!(
                 "- Tenant header: {} (required on tenant-scoped tables)\n",
-                s.tenant_header
+                md_inline(&s.tenant_header)
             )
         } else {
             String::new()
@@ -323,7 +323,7 @@ This API is private/internal. Prefer OpenAPI as the source of truth.\n\n\
 - Use error_code and message from API responses for UI handling.\n\
 - Pagination is cursor based: pass `meta.cursor` back verbatim.\n\
 - Respect tenant header and auth on every request.\n",
-            name = s.app_name,
+            name = md_inline(&s.app_name),
         )
     }
 
@@ -334,6 +334,41 @@ This API is private/internal. Prefer OpenAPI as the source of truth.\n\n\
             !t.name.is_empty() && !is_reserved(&t.name, &rpc_prefix) && !t.name.contains('/')
         })
     }
+}
+
+/// Config text for one line of Markdown: control characters (newlines included) become spaces
+/// and Markdown/HTML punctuation is backslash-escaped, so a value cannot start a heading,
+/// open a link or inject markup.
+fn md_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.push(' ');
+        } else if "\\`*_[]<>#|~&".contains(c) {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// A URL for one line of Markdown: whitespace, control characters and the characters that
+/// open a link, tag or code span are percent-encoded (an ordinary URL is unchanged).
+fn md_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for c in url.chars() {
+        if c.is_control() || c.is_whitespace() || "<>[]()`\\*|".contains(c) {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn join_path(api: &str, tail: &str) -> String {

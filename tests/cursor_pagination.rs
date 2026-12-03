@@ -148,6 +148,7 @@ fn parse_cursor_params_validates_direction_per_page_and_totals() {
         skip_total_default: true,
         broadcast_events: false,
         docs_private: false,
+        docs_enabled: true,
     };
     let opts = CursorOptions::from_config(&cfg);
 

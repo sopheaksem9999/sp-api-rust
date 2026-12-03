@@ -142,9 +142,11 @@ pub(crate) fn register_web_routes(router: &mut Router, docs_private: bool) {
                         Ok(input) => input,
                         Err(error) => return Ok::<Response, SpApiError>(error.into_response()),
                     };
-                    let client = ClientContext::current()
-                        .and_then(|c| c.ip_address)
-                        .unwrap_or_else(|| "unknown".to_owned());
+                    let client = super::docs_ui::client_rate_key(
+                        ClientContext::current()
+                            .and_then(|c| c.ip_address)
+                            .as_deref(),
+                    );
                     Ok(match docs.login(&input, &client).await {
                         Ok(token) => login_response(200, token, None),
                         Err(failure) => login_response(

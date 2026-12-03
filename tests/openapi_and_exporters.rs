@@ -1464,7 +1464,7 @@ mod exporters {
     };
     use sp_api_rust::modules::exporters::{
         ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportResult, ExportSettings,
-        PostmanEmitter,
+        PostmanEmitter, bruno::BrunoExisting,
     };
 
     struct TempDir(PathBuf);
@@ -1549,6 +1549,8 @@ mod exporters {
         force: bool,
     ) -> (ExportResult, BTreeMap<String, String>) {
         let spec = svc.generate().unwrap();
+        let existing: Option<BrunoExisting> = existing.map(|e| e.clone().into());
+        let existing = existing.as_ref();
         let result = ApiClientExportService::new(export_settings(svc)).build(
             &spec,
             existing,
@@ -1701,13 +1703,14 @@ mod exporters {
 
         // --force: everything is regenerated, support files included.
         let spec = svc.generate().unwrap();
+        let disk_ex: BrunoExisting = disk.clone().into();
         let result = ApiClientExportService::new(export_settings(&svc)).build(
             &spec,
-            Some(&disk),
+            Some(&disk_ex),
             Some(&["all".to_owned()]),
             &BrunoEmitter,
         );
-        let out = BrunoEmitter.render(&result, Some(&disk), true);
+        let out = BrunoEmitter.render(&result, Some(&disk_ex), true);
         assert!(result.skipped.is_empty());
         assert!(out.contains_key("bruno.json") && out.contains_key("Products/List Products.bru"));
         assert_eq!(
@@ -2079,8 +2082,8 @@ mod exporters {
         );
         let (_, forced) = postman(&svc, Some(&disk), None, true);
         assert_eq!(
-            forced["variable"][2]["value"], "",
-            "force resets variables to the placeholders"
+            forced["variable"][2]["value"], "my-own-token",
+            "force keeps a stored authToken (SPAPI-75 B-M7)"
         );
     }
 
@@ -2290,7 +2293,7 @@ mod review_fixes_a {
     use sp_api_rust::security::StaticResolver;
 
     #[laravel::test]
-    async fn filling_the_rate_limiter_does_not_reset_other_clients_counters() {
+    async fn filling_the_rate_limiter_never_locks_out_unseen_clients() {
         let sender = FakeLoginSender::new();
         let resolver = StaticResolver::new();
         resolver.set("api.example.com", &["93.184.216.34"]);
@@ -2302,21 +2305,220 @@ mod review_fixes_a {
         .with_sender(Arc::new(sender.clone()))
         .with_resolver(Arc::new(resolver));
         let body = json!({"username": "a", "password": "b"});
-        for _ in 0..2 {
+        for _ in 0..10_050 {
             sender.push_response(401, "{}");
-            assert_eq!(svc.login(&body, "victim").await.unwrap_err().status, 401);
         }
-        assert_eq!(svc.login(&body, "victim").await.unwrap_err().status, 429);
-        // An attacker presenting many distinct client keys must not reset the victim's window.
         for i in 0..10_050 {
-            sender.push_response(401, "{}");
             let _ = svc.login(&body, &format!("attacker-{i}")).await;
         }
+        // A client never seen before is served (401 from upstream), not refused with 429.
+        sender.push_response(401, "{}");
+        assert_eq!(svc.login(&body, "newcomer").await.unwrap_err().status, 401);
+        // The most recent keys keep counting, so one client is still throttled.
+        for _ in 0..1 {
+            sender.push_response(401, "{}");
+            assert_eq!(svc.login(&body, "newcomer").await.unwrap_err().status, 401);
+        }
+        let failure = svc.login(&body, "newcomer").await.unwrap_err();
+        assert_eq!(failure.status, 429);
+        assert!(failure.retry_after_seconds.is_some());
+    }
+
+    #[laravel::test]
+    async fn clients_without_an_address_share_a_wider_bucket_and_ipv6_counts_per_64() {
+        use sp_api_rust::modules::openapi::docs_ui::{UNKNOWN_CLIENT_KEY, client_rate_key};
+        assert_eq!(client_rate_key(None), UNKNOWN_CLIENT_KEY);
+        assert_eq!(client_rate_key(Some("  ")), UNKNOWN_CLIENT_KEY);
+        assert_eq!(client_rate_key(Some("203.0.113.9")), "203.0.113.9");
         assert_eq!(
-            svc.login(&body, "victim").await.unwrap_err().status,
-            429,
-            "counter survived"
+            client_rate_key(Some("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+            client_rate_key(Some("2001:db8:1:2:1::9"))
         );
+        assert_ne!(
+            client_rate_key(Some("2001:db8:1:3::1")),
+            client_rate_key(Some("2001:db8:1:2::1"))
+        );
+        let sender = FakeLoginSender::new();
+        let resolver = StaticResolver::new();
+        resolver.set("api.example.com", &["93.184.216.34"]);
+        let svc = DocsService::new(DocsSettings {
+            app_url: "https://api.example.com".to_owned(),
+            login_rate_limit_per_minute: 1,
+            ..DocsSettings::default()
+        })
+        .with_sender(Arc::new(sender.clone()))
+        .with_resolver(Arc::new(resolver));
+        let body = json!({"username": "a", "password": "b"});
+        // 10x the per-client limit for the shared "unknown" bucket.
+        for _ in 0..10 {
+            sender.push_response(401, "{}");
+            assert_eq!(
+                svc.login(&body, UNKNOWN_CLIENT_KEY)
+                    .await
+                    .unwrap_err()
+                    .status,
+                401
+            );
+        }
+        assert_eq!(
+            svc.login(&body, UNKNOWN_CLIENT_KEY)
+                .await
+                .unwrap_err()
+                .status,
+            429
+        );
+    }
+
+    #[test]
+    fn template_substitution_is_single_pass() {
+        use sp_api_rust::modules::openapi::docs_ui::render_template;
+        let out = render_template(
+            "{{A}}|{{B}}|{{C}}",
+            &[("A", "{{B}}"), ("B", "x{{A}}"), ("D", "y")],
+        );
+        assert_eq!(out, "{{B}}|x{{A}}|{{C}}");
+        let page = DocsService::new(DocsSettings {
+            app_name: "{{NONCE}}".to_owned(),
+            ..DocsSettings::default()
+        })
+        .render_page("n0nce");
+        assert!(page.html.contains("<title>{{NONCE}} - API Docs</title>"));
+        // img-src no longer allows any https host.
+        assert!(page.csp.contains("img-src 'self' data:;"), "{}", page.csp);
+        assert!(!page.csp.contains("https:"));
+    }
+
+    #[test]
+    fn allow_private_ips_is_ignored_outside_development_unless_explicit() {
+        let on = DocsSettings {
+            allow_private_ips: true,
+            ..DocsSettings::default()
+        };
+        assert!(on.clone().for_environment(true).allow_private_ips);
+        assert!(!on.clone().for_environment(false).allow_private_ips);
+        let explicit = DocsSettings {
+            allow_private_ips_in_production: true,
+            ..on
+        };
+        assert!(explicit.for_environment(false).allow_private_ips);
+    }
+
+    #[laravel::test]
+    async fn the_docs_routes_can_be_switched_off_at_runtime() {
+        let app = build_app(
+            |reg| {
+                reg.register_table(products());
+            },
+            |cfg| cfg.section_mut::<SpRecordConfig>().docs_enabled = false,
+        );
+        for path in [
+            "/api/v1/docs/openapi.json",
+            "/api/v1/docs/llms.txt",
+            "/api-docs",
+            "/api-docs/openapi.json",
+        ] {
+            app.get(path).await.assert_status(404);
+        }
+        app.post("/api-docs/auth/login")
+            .json(json!({}))
+            .await
+            .assert_status(404);
+        // Default: on.
+        default_app().get("/api-docs").await.assert_ok();
+    }
+
+    #[laravel::test]
+    async fn llms_txt_escapes_config_strings() {
+        use sp_api_rust::modules::openapi::OpenApiService;
+        let mut registry = sp_api_rust::schema::TableRegistry::default();
+        registry.register_table(products());
+        let svc = OpenApiService::new(
+            registry,
+            Default::default(),
+            Default::default(),
+            OpenApiSettings {
+                app_name: "Evil\n# Injected [x](http://e.example) `a` <b>".to_owned(),
+                server_url: "https://x.example/a b\n[l](u)".to_owned(),
+                tenant_enabled: true,
+                tenant_header: "X-T\nenant_*".to_owned(),
+                ..OpenApiSettings::default()
+            },
+        );
+        let text = svc.generate_llms();
+        assert!(text.starts_with("# Evil"), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("# Injected")), "{text}");
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("# ")).count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("[x]") && !text.contains("[l]") && !text.contains("<b>"));
+        assert!(text.contains("%0A") || !text.contains("a b"));
+        assert!(text.contains("X-T enant\\_\\*"), "{text}");
+    }
+
+    /// A small bearer "auth package": unlike `InsecureAnyBearer` it accepts one token only and
+    /// attaches the principal on every route, as a host's real JWT middleware would.
+    #[derive(Clone, Copy)]
+    struct OneTokenAuth;
+    impl laravel::http::Middleware for OneTokenAuth {
+        async fn handle(
+            &self,
+            mut request: laravel::http::Request,
+            next: laravel::http::Next,
+        ) -> laravel::Result<laravel::http::Response> {
+            if request.header("authorization") == Some("Bearer real-token") {
+                request
+                    .extensions_mut()
+                    .insert(sp_api_rust::auth::AuthenticatedPrincipal {
+                        id: "user-1".to_owned(),
+                    });
+            }
+            Ok(next.run(request).await)
+        }
+    }
+
+    #[laravel::test]
+    async fn private_docs_work_behind_a_real_auth_style_middleware() {
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(SpApiRustServiceProvider::new(|reg| {
+                    reg.register_table(products());
+                }));
+            })
+            .with_config(|cfg, _| {
+                cfg.app.url = "https://api.example.com".to_owned();
+                cfg.section_mut::<SpRecordConfig>().docs_private = true;
+            })
+            .with_middleware(|middleware, _| {
+                middleware.append(RequestIdMiddleware);
+                middleware.append(OneTokenAuth);
+                middleware.append(PackageEnvelopeErrorMiddleware);
+            })
+            .with_routing(|routing, config| {
+                let cfg = config.section::<SpRecordConfig>().clone();
+                routing.routes(move |route| register_api_routes(route, &cfg));
+            })
+            .create();
+        let no_token = app.get("/api-docs/openapi.json").await;
+        no_token.assert_status(401);
+        assert_eq!(no_token.json()["error_code"], 10002);
+        app.get("/api-docs/openapi.json")
+            .header("Authorization", "Bearer forged")
+            .await
+            .assert_status(401);
+        let ok = app
+            .get("/api-docs/openapi.json")
+            .header("Authorization", "Bearer real-token")
+            .await;
+        ok.assert_ok();
+        assert_valid_openapi(&ok.json());
+        // The `/docs/*` copies stay 404 for everyone when private.
+        app.get("/api/v1/docs/openapi.json")
+            .header("Authorization", "Bearer real-token")
+            .await
+            .assert_status(404);
     }
 
     #[laravel::test]
@@ -2359,6 +2561,7 @@ mod review_fixes_b {
     };
     use sp_api_rust::modules::exporters::{
         ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportSettings,
+        bruno::BrunoExisting,
     };
     use sp_api_rust::modules::openapi::OpenApiService;
 
@@ -2419,6 +2622,8 @@ mod review_fixes_b {
             "/v1/auth/login",
             "access_token",
         );
+        let existing: Option<BrunoExisting> = existing.map(|e| e.clone().into());
+        let existing = existing.as_ref();
         let result =
             ApiClientExportService::new(settings).build(&spec, existing, None, &BrunoEmitter);
         let files = BrunoEmitter.render(&result, existing, false);
@@ -2643,6 +2848,293 @@ mod review_fixes_b {
             fs::read_to_string(&file).unwrap(),
             compact,
             "nothing to add: not rewritten"
+        );
+    }
+}
+
+#[cfg(feature = "exporters")]
+mod followups_exporters {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    use super::*;
+    use sp_api_rust::modules::exporters::fs::{
+        MAX_BASE_NAME_BYTES, confined_path, load_existing_directory, sanitize_file_name,
+        write_atomic,
+    };
+    use sp_api_rust::modules::exporters::{
+        ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportSettings,
+        bruno::BrunoExisting,
+    };
+
+    struct Tmp(std::path::PathBuf);
+    impl Tmp {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("sp-fu-{}", laravel::str::uuid()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p.canonicalize().unwrap())
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app() -> Application {
+        build_app(
+            |reg| {
+                reg.register_table(products());
+                reg.register_table(reviews());
+            },
+            |_| {},
+        )
+    }
+
+    fn bruno_for(spec: &Value, existing: Option<&BrunoExisting>) -> BTreeMap<String, String> {
+        let settings = ExportSettings::new(
+            "Shop",
+            "https://api.example.com",
+            "api/v1",
+            "/v1/auth/login",
+            "access_token",
+        );
+        let result =
+            ApiClientExportService::new(settings).build(spec, existing, None, &BrunoEmitter);
+        BrunoEmitter.render(&result, existing, false)
+    }
+
+    #[test]
+    fn long_multibyte_names_stay_within_name_max_and_cut_on_a_char_boundary() {
+        for unit in ["\u{1780}", "\u{4e2d}", "\u{1F600}"] {
+            let clean = sanitize_file_name(&unit.repeat(200));
+            assert!(clean.len() <= 120, "{} bytes", clean.len());
+            assert!(clean.chars().all(|c| unit.starts_with(c)), "no split char");
+            assert!(format!(".{clean}.bru").len() <= 255);
+        }
+        // The de-duplicator's base always leaves room for ` (n)`.
+        assert!(MAX_BASE_NAME_BYTES + " (999)".len() <= 120);
+    }
+
+    #[test]
+    fn more_windows_device_names_and_invisible_fillers_are_neutralised() {
+        for name in [
+            "COM\u{b9}",
+            "lpt\u{b2}",
+            "COM\u{b3}.txt",
+            "CONIN$",
+            "conout$",
+            "CLOCK$",
+        ] {
+            let clean = sanitize_file_name(name);
+            assert!(clean.starts_with('_'), "{name} -> {clean}");
+        }
+        assert_eq!(sanitize_file_name("COM\u{b9}\u{b9}"), "COM\u{b9}\u{b9}");
+        let clean = sanitize_file_name("a\u{3164}b\u{115f}c\u{34f}d\u{e0041}e\u{ffa0}f");
+        assert_eq!(clean, "a_b_c_d_e_f");
+        assert!(confined_path(std::path::Path::new("/tmp/r"), "CONIN$/x.bru").is_err());
+    }
+
+    #[test]
+    fn a_tag_named_environments_cannot_shadow_the_environment_file() {
+        for reserved in [
+            "environments",
+            "Environments",
+            "node_modules",
+            "bruno.json",
+            "collection.bru",
+        ] {
+            assert!(sanitize_file_name(reserved).starts_with('_'), "{reserved}");
+        }
+        let spec = json!({
+            "openapi": "3.1.0",
+            "tags": [{"name": "environments"}],
+            "paths": {"/api/v1/x": {"get": {"summary": "Local", "tags": ["environments"]}}},
+        });
+        let files = bruno_for(&spec, None);
+        assert!(files.contains_key("environments/Local.bru"), "env file");
+        assert!(files.contains_key("_environments/Local.bru"), "request");
+        assert!(files["environments/Local.bru"].contains("baseUrl"));
+    }
+
+    #[test]
+    fn the_existing_collection_map_is_bounded() {
+        let tmp = Tmp::new();
+        let dir = tmp.0.join("many");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..20_050 {
+            fs::write(dir.join(format!("r{i:05}.bru")), "").unwrap();
+        }
+        let loaded = load_existing_directory(&tmp.0);
+        assert_eq!(loaded.len(), 20_000);
+    }
+
+    #[test]
+    fn existing_requests_are_found_by_an_index_not_a_scan() {
+        let mut files = BTreeMap::new();
+        for i in 0..2_000 {
+            files.insert(
+                format!("Products/f{i}.bru"),
+                format!("meta {{\n  name: Req {i}\n}}\n"),
+            );
+        }
+        let existing: BrunoExisting = files.into();
+        let started = std::time::Instant::now();
+        for i in 0..2_000 {
+            assert!(BrunoEmitter.is_existing(Some(&existing), "Products", &format!("Req {i}")));
+            assert!(!BrunoEmitter.is_existing(Some(&existing), "Products", &format!("Nope {i}")));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Names compare in the normalised form that render writes.
+        let hand: BrunoExisting = BTreeMap::from([(
+            "Products/Mine.bru".to_owned(),
+            "meta {\n  name:   Spaced    out  \n}\n".to_owned(),
+        )])
+        .into();
+        assert!(BrunoEmitter.is_existing(Some(&hand), "Products", "Spaced out"));
+    }
+
+    #[test]
+    fn env_top_up_keeps_the_files_line_ending() {
+        let spec = json!({"openapi": "3.1.0", "paths": {}});
+        for (env, eol) in [
+            (
+                "vars {\r\n  baseUrl: x\r\n}\r\n\r\nvars:secret [\r\n  other\r\n]\r\n",
+                "\r\n",
+            ),
+            ("vars {\n  baseUrl: x\n}\n", "\n"),
+        ] {
+            let existing: BrunoExisting = BTreeMap::from([
+                ("bruno.json".to_owned(), "{}".to_owned()),
+                ("environments/Local.bru".to_owned(), env.to_owned()),
+            ])
+            .into();
+            let out = bruno_for(&spec, Some(&existing));
+            let topped = &out["environments/Local.bru"];
+            assert!(topped.contains("authToken"));
+            if eol == "\r\n" {
+                assert_eq!(
+                    topped.matches('\n').count(),
+                    topped.matches("\r\n").count(),
+                    "{topped:?}"
+                );
+            } else {
+                assert!(!topped.contains('\r'));
+            }
+        }
+    }
+
+    #[test]
+    fn names_with_a_colon_or_leading_tilde_are_left_out_of_bru_key_lines() {
+        let spec = json!({
+            "openapi": "3.1.0",
+            "paths": {"/api/v1/t": {"get": {
+                "summary": "List", "tags": ["T"],
+                "parameters": [
+                    {"name": "ok", "in": "query", "schema": {"default": 1}},
+                    {"name": "a: b", "in": "query", "schema": {"default": 1}},
+                    {"name": "~off", "in": "query", "schema": {"default": 1}},
+                ],
+            }}},
+        });
+        let bru = &bruno_for(&spec, None)["T/List.bru"];
+        assert!(bru.contains("  ok: 1"), "{bru}");
+        assert!(!bru.contains("a: b") && !bru.contains("~off"), "{bru}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_0600_file_keeps_it_private_and_a_non_regular_target_aborts_before_any_write() {
+        use sp_api_rust::modules::exporters::fs::write_files;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Tmp::new();
+        let f = tmp.0.join("secret.bru");
+        fs::write(&f, "old").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&f, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Pre-validation: a directory where a file should go refuses the run up front.
+        let root = tmp.0.join("out");
+        fs::create_dir_all(root.join("b.bru")).unwrap();
+        let files = BTreeMap::from([
+            ("a.bru".to_owned(), "x".to_owned()),
+            ("b.bru".to_owned(), "y".to_owned()),
+        ]);
+        assert!(write_files(&root, &files).is_err());
+        assert!(!root.join("a.bru").exists(), "nothing was written");
+    }
+
+    #[laravel::test]
+    async fn a_file_skipped_at_write_time_is_reported_as_skipped() {
+        let tmp = Tmp::new();
+        let dir = tmp.0.join("bruno");
+        let folder = dir.join("Products");
+        fs::create_dir_all(&folder).unwrap();
+        // The loader ignores `.BRU`, the plan says "added", the write-time check says no.
+        fs::write(folder.join("List Products.BRU"), "mine").unwrap();
+        let run = app()
+            .command(&format!(
+                "sp-api-rust:export-bruno --output {}",
+                dir.display()
+            ))
+            .await;
+        run.assert_successful();
+        assert_eq!(
+            fs::read_to_string(folder.join("List Products.BRU")).unwrap(),
+            "mine"
+        );
+        let out = run.output();
+        let skipped = out.lines().find(|l| l.contains("Skipped")).unwrap();
+        assert!(skipped.contains("List Products"), "{out}");
+        let added = out.lines().find(|l| l.contains("Added")).unwrap();
+        assert!(!added.contains("List Products"), "{out}");
+    }
+
+    #[laravel::test]
+    async fn postman_force_keeps_the_stored_token() {
+        let tmp = Tmp::new();
+        let file = tmp.0.join("c.json");
+        let app = app();
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {}",
+            file.display()
+        ))
+        .await
+        .assert_successful();
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        for var in v["variable"].as_array_mut().unwrap() {
+            if var["key"] == "authToken" {
+                var["value"] = json!("keep-me");
+            }
+            if var["key"] == "baseUrl" {
+                var["value"] = json!("http://edited.example");
+            }
+        }
+        fs::write(&file, serde_json::to_string(&v).unwrap()).unwrap();
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {} --force",
+            file.display()
+        ))
+        .await
+        .assert_successful();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let get = |k: &str| {
+            after["variable"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["key"] == k)
+                .unwrap()["value"]
+                .clone()
+        };
+        assert_eq!(get("authToken"), "keep-me");
+        assert_ne!(
+            get("baseUrl"),
+            "http://edited.example",
+            "--force refreshes generated vars"
         );
     }
 }

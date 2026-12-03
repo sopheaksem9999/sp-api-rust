@@ -237,7 +237,9 @@ impl ApiClientExportService {
             if !taken.insert(key(&parsed.request.name)) {
                 let mut n = 2;
                 // Short enough that the file-name cap never cuts the suffix off.
-                let base: String = parsed.request.name.chars().take(100).collect();
+                let base = fs::truncate_bytes(&parsed.request.name, fs::MAX_BASE_NAME_BYTES)
+                    .trim_end()
+                    .to_owned();
                 while !taken.insert(key(&format!("{base} ({n})"))) {
                     n += 1;
                 }

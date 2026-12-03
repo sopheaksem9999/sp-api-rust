@@ -11,6 +11,7 @@ use laravel::console::{Console, clap};
 use laravel::container::Inject;
 use serde_json::Value;
 
+use super::bruno::BrunoExisting;
 use super::fs::{load_existing_directory, write_files_guarded, write_single_file};
 use super::{
     ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportResult, ExportSettings,
@@ -120,7 +121,17 @@ pub(crate) trait Collection: ApiClientEmitter {
         output: &Self::Output,
         result: &ExportResult,
         force: bool,
-    ) -> Result<(), String>;
+    ) -> Result<Vec<String>, String>;
+    /// Request names (`added`/`regenerated` in the plan) whose file was left alone at write
+    /// time, as `(folder, name)`; the report moves them to "skipped".
+    fn left_alone(
+        &self,
+        _result: &ExportResult,
+        _output: &Self::Output,
+        _written: &[String],
+    ) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// True when writing `output` would change nothing (so the file is not rewritten).
     fn unchanged(&self, _existing: Option<&Self::Existing>, _output: &Self::Output) -> bool {
         false
@@ -140,7 +151,7 @@ impl Collection for BrunoEmitter {
         if !path.is_dir() {
             return Ok(None);
         }
-        let files = load_existing_directory(path);
+        let files = BrunoExisting::new(load_existing_directory(path));
         Ok((!files.is_empty()).then_some(files))
     }
 
@@ -150,7 +161,7 @@ impl Collection for BrunoEmitter {
         output: &Self::Output,
         result: &ExportResult,
         force: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         // Only regenerated folders (or --force) may replace a file; everything else is
         // create-only, so a file that appeared since it was read is never overwritten. The
         // environment file is the one exception: it is topped up in place.
@@ -167,8 +178,26 @@ impl Collection for BrunoEmitter {
         write_files_guarded(path, output, |relative| {
             force || relative == "environments/Local.bru" || replaceable.contains(relative)
         })
-        .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+
+    fn left_alone(
+        &self,
+        result: &ExportResult,
+        output: &Self::Output,
+        written: &[String],
+    ) -> Vec<(String, String)> {
+        let written: BTreeSet<&str> = written.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for folder in &result.folders {
+            for request in &folder.requests {
+                let path = BrunoEmitter::request_path(&folder.name, &request.name);
+                if output.contains_key(&path) && !written.contains(path.as_str()) {
+                    out.push((folder.name.clone(), request.name.clone()));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -209,9 +238,10 @@ impl Collection for PostmanEmitter {
         output: &Self::Output,
         _result: &ExportResult,
         _force: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let json = serde_json::to_string_pretty(output).map_err(|e| e.to_string())?;
-        write_single_file(path, json.as_bytes()).map_err(|e| e.to_string())
+        write_single_file(path, json.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(vec![path.display().to_string()])
     }
 }
 
@@ -279,26 +309,43 @@ pub(crate) fn run<E: Collection>(
         &service.settings().login_api,
         &service.settings().access_token_key,
     );
-    let result = ApiClientExportService::new(settings).build(
+    let mut result = ApiClientExportService::new(settings).build(
         &spec,
         existing.as_ref(),
         regen.as_deref(),
         emitter,
     );
     let rendered = emitter.render(&result, existing.as_ref(), options.force);
-    print_summary(console, &spec, &path, &result);
     if options.dry_run {
+        print_summary(console, &spec, &path, &result);
         return 0;
     }
     if emitter.unchanged(existing.as_ref(), &rendered) {
+        print_summary(console, &spec, &path, &result);
         console.line("");
         console.line("Nothing to change.");
         return 0;
     }
-    if let Err(message) = emitter.write(&path, &rendered, &result, options.force) {
-        console.error(format!("Failed to write {} collection: {message}", E::NAME));
-        return 1;
+    let written = match emitter.write(&path, &rendered, &result, options.force) {
+        Ok(written) => written,
+        Err(message) => {
+            print_summary(console, &spec, &path, &result);
+            console.error(format!("Failed to write {} collection: {message}", E::NAME));
+            return 1;
+        }
+    };
+    // A file that appeared (or differs only in letter case) between the read and the write was
+    // left alone: report it as skipped, not added.
+    for (_, name) in emitter.left_alone(&result, &rendered, &written) {
+        for list in [&mut result.added, &mut result.regenerated] {
+            if let Some(at) = list.iter().position(|n| *n == name) {
+                list.remove(at);
+                result.skipped.push(name.clone());
+                break;
+            }
+        }
     }
+    print_summary(console, &spec, &path, &result);
     console.line("");
     console.line("Done. Run with --regen=all to regenerate the full collection.");
     0

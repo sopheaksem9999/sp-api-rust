@@ -11,9 +11,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-const MAX_NAME_LEN: usize = 120;
+/// Longest sanitised file or folder name, in UTF-8 bytes (not characters: Khmer or CJK text
+/// takes 3 bytes a character and a file name may not exceed 255 bytes). Leaves room for the
+/// `.bru` extension, a ` (n)` de-duplication suffix and the hidden temporary-file decoration.
+const MAX_NAME_BYTES: usize = 120;
+/// Longest request name the de-duplicator starts from, so its suffix is never cut off.
+pub const MAX_BASE_NAME_BYTES: usize = 100;
 /// Most files read back from an existing Bruno collection.
 const MAX_EXISTING_FILES: usize = 20_000;
+/// Most directories walked in an existing collection.
+const MAX_EXISTING_DIRS: usize = 5_000;
 /// Largest existing file read back (a hand-edited request is never this large).
 const MAX_EXISTING_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -47,8 +54,8 @@ pub fn sanitize_file_name(name: &str) -> String {
         })
         .collect();
     out = out.trim().to_owned();
-    if out.chars().count() > MAX_NAME_LEN {
-        out = out.chars().take(MAX_NAME_LEN).collect();
+    if out.len() > MAX_NAME_BYTES {
+        out = truncate_bytes(&out, MAX_NAME_BYTES).to_owned();
     }
     if out.is_empty() {
         return "_".to_owned();
@@ -61,10 +68,25 @@ pub fn sanitize_file_name(name: &str) -> String {
         out.pop();
         out.push('_');
     }
-    if is_reserved_device_name(&out) {
+    if is_reserved_device_name(&out) || is_support_name(&out) {
         out.insert(0, '_');
     }
     out
+}
+
+/// Names the Bruno layout owns: the `environments` folder (a table tagged `environments` with a
+/// request `Local` would write over `environments/Local.bru`), `node_modules` (the loader
+/// ignores it, so such a folder would be rewritten on every run) and the two root files (a
+/// folder of that name could not be created). Matched whole, in any case.
+fn is_support_name(name: &str) -> bool {
+    [
+        "environments",
+        "node_modules",
+        "bruno.json",
+        "collection.bru",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 /// Unicode format characters (bidi overrides and isolates, zero-width, BOM, soft hyphen,
@@ -75,16 +97,24 @@ fn is_format_char(c: char) -> bool {
         '\u{00AD}'
             | '\u{061C}'
             | '\u{180E}'
+            | '\u{034F}'
+            | '\u{115F}'..='\u{1160}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
-/// `CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`, with or without an extension (Windows
-/// treats `nul.txt` as the device too), in any case.
+/// `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, `COM0-9`, `LPT0-9` (also the
+/// superscript digits `COM¹ ² ³`, which Windows reserves too), with or without an extension
+/// (Windows treats `nul.txt` as the device too), in any case.
 fn is_reserved_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
@@ -92,10 +122,23 @@ fn is_reserved_device_name(name: &str) -> bool {
         .unwrap_or("")
         .trim_end()
         .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit())
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    let Some(digit) = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut chars = digit.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+    )
 }
 
 fn safe_component(component: &str) -> bool {
@@ -216,8 +259,14 @@ fn write_atomic_with(path: &Path, bytes: &[u8], replace: bool) -> Result<bool, E
         options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o644);
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            // Created with the final mode from the first byte: a replaced 0600 file (a
+            // `Local.bru` that may hold a real token) is never readable through a 0644 temp.
+            let mode = match (&existing, replace) {
+                (Some(meta), true) => meta.mode() & 0o777,
+                _ => 0o644,
+            };
+            options.mode(mode);
         }
         let mut file = options
             .open(&temp)
@@ -244,7 +293,7 @@ fn write_atomic_with(path: &Path, bytes: &[u8], replace: bool) -> Result<bool, E
                 let _ = fs::remove_file(&temp);
                 Ok(false)
             }
-            Err(_) => {
+            Err(e) if hard_link_unsupported(&e) => {
                 // No hard links here: last check, then rename.
                 if fs::symlink_metadata(path).is_ok() || exists_ignoring_case(path) {
                     let _ = fs::remove_file(&temp);
@@ -253,6 +302,9 @@ fn write_atomic_with(path: &Path, bytes: &[u8], replace: bool) -> Result<bool, E
                 fs::rename(&temp, path).map_err(|e| io_err("could not create file", &e))?;
                 Ok(true)
             }
+            // Anything else (EACCES, ENOSPC, EIO, ...) is a failure, not a licence to
+            // check-then-rename over a file that may have appeared in the gap.
+            Err(e) => Err(io_err("could not create file", &e)),
         }
     })();
     if result.is_err() {
@@ -261,7 +313,19 @@ fn write_atomic_with(path: &Path, bytes: &[u8], replace: bool) -> Result<bool, E
     result
 }
 
-fn truncate_bytes(text: &str, max: usize) -> &str {
+/// Link errors that mean "this file system cannot hard-link" (FAT/exFAT, some network and FUSE
+/// mounts): `ENOSYS`/`ENOTSUP`/`EOPNOTSUPP` (`Unsupported`), `EXDEV` (`CrossesDevices`),
+/// `EMLINK` (`TooManyLinks`) and `EPERM` (raw 1; `EACCES` is *not* in the list).
+fn hard_link_unsupported(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::Unsupported | ErrorKind::CrossesDevices | ErrorKind::TooManyLinks
+    ) || error.raw_os_error() == Some(1)
+}
+
+/// `text` cut to at most `max` bytes at a character boundary.
+pub fn truncate_bytes(text: &str, max: usize) -> &str {
     let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -286,6 +350,10 @@ fn exists_ignoring_case(path: &Path) -> bool {
 
 /// Writes `files` (`relative path -> content`) below `root`. Every path is validated before
 /// anything is written; returns the written relative paths, in order.
+///
+/// Not transactional: each file is written atomically, but a failure part-way (disk full, a
+/// permission error, a directory swapped for a symlink mid-run) leaves the files written so
+/// far in place. A re-run is idempotent and finishes the job.
 pub fn write_files(
     root: &Path,
     files: &BTreeMap<String, String>,
@@ -307,6 +375,20 @@ pub fn write_files_guarded(
     }
     if planned.is_empty() {
         return Ok(Vec::new());
+    }
+    // Validate every target before the first byte is written (symlinked directories, a
+    // non-regular file in the way), so the avoidable failures abort a run that has changed
+    // nothing. I/O errors and races during the write loop cannot be foreseen: see below.
+    for (_, path) in &planned {
+        ensure_no_symlinks(root, path)?;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_file()
+        {
+            return Err(ExportError::UnsafePath(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
     }
     create_dirs(root, root)?;
     let mut written = Vec::new();
@@ -334,11 +416,20 @@ pub fn write_single_file(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
 }
 
 /// Reads the `.bru` files and `bruno.json` of an existing collection (`relative path ->
-/// content`). Symlinks are skipped, counts and sizes are bounded.
+/// content`). Symlinks are skipped; the walk stops at [`MAX_EXISTING_FILES`] entries and
+/// [`MAX_EXISTING_DIRS`] directories, so a pathological tree cannot grow the map. A file past
+/// the cap is not in the map, but every write that is not a regeneration is create-only and
+/// checks the disk at the moment of writing, so such a file is still never overwritten (the
+/// run reports it as skipped).
 pub fn load_existing_directory(root: &Path) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
+    let mut dirs_seen = 0usize;
     let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
+    'walk: while let Some((dir, prefix)) = stack.pop() {
+        dirs_seen += 1;
+        if dirs_seen > MAX_EXISTING_DIRS {
+            break;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -364,13 +455,14 @@ pub fn load_existing_directory(root: &Path) -> BTreeMap<String, String> {
                     stack.push((entry.path(), relative));
                 }
             } else if file_type.is_file() && (name.ends_with(".bru") || name == "bruno.json") {
-                // A file that cannot be read back (too large, not UTF-8, past the cap) still
-                // *exists*: it is recorded with empty content so it is skipped, never
-                // regenerated over.
-                let content = if files.len() < MAX_EXISTING_FILES
-                    && entry
-                        .metadata()
-                        .is_ok_and(|m| m.len() <= MAX_EXISTING_BYTES)
+                if files.len() >= MAX_EXISTING_FILES {
+                    break 'walk;
+                }
+                // A file that cannot be read back (too large, not UTF-8) still *exists*: it
+                // is recorded with empty content so it is skipped, never regenerated over.
+                let content = if entry
+                    .metadata()
+                    .is_ok_and(|m| m.len() <= MAX_EXISTING_BYTES)
                 {
                     fs::read(entry.path())
                         .map(|b| String::from_utf8_lossy(&b).into_owned())

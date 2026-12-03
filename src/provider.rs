@@ -781,9 +781,15 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 openapi = openapi.with_contributor(contributor.0.clone());
             }
             app.instance(openapi);
-            let mut docs_service = DocsService::new(DocsSettings::from_configs(
-                &record, &docs, &app_name, &app_url,
-            ));
+            let development = matches!(
+                app.config().app.env,
+                laravel::config::app::Environment::Local
+                    | laravel::config::app::Environment::Testing
+            );
+            let mut docs_service = DocsService::new(
+                DocsSettings::from_configs(&record, &docs, &app_name, &app_url)
+                    .for_environment(development),
+            );
             if let Some(sender) = &self.registry.docs_login_sender {
                 docs_service = docs_service.with_sender(sender.0.clone());
             }

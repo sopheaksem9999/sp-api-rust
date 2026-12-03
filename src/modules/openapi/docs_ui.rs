@@ -48,6 +48,9 @@ pub struct DocsSettings {
     pub access_token_key: String,
     pub email: Option<String>,
     pub allow_private_ips: bool,
+    /// Explicit opt-in that keeps `allow_private_ips` effective in a production-like
+    /// environment (see [`Self::for_environment`]).
+    pub allow_private_ips_in_production: bool,
     pub login_timeout: Duration,
     pub login_rate_limit_per_minute: u32,
     pub scalar_url: String,
@@ -85,11 +88,22 @@ impl DocsSettings {
                 .filter(|e| !e.is_empty())
                 .map(str::to_owned),
             allow_private_ips: docs.allow_private_ips,
+            allow_private_ips_in_production: docs.allow_private_ips_in_production,
             login_timeout: Duration::from_secs(docs.login_timeout_seconds.max(1)),
             login_rate_limit_per_minute: docs.login_rate_limit_per_minute,
             scalar_url: docs.scalar_url.clone(),
             scalar_integrity: docs.scalar_integrity.clone(),
         }
+    }
+
+    /// `allow_private_ips` is a development switch: outside `local` and `testing` it is ignored
+    /// (the SSRF guard stays on) unless `allow_private_ips_in_production` says so explicitly.
+    #[must_use]
+    pub fn for_environment(mut self, development: bool) -> Self {
+        if !development && !self.allow_private_ips_in_production {
+            self.allow_private_ips = false;
+        }
+        self
     }
 
     pub fn from_configs(
@@ -121,6 +135,30 @@ pub fn json_for_html(value: &Value) -> String {
             c => out.push(c),
         }
     }
+    out
+}
+
+/// Single-pass `{{NAME}}` substitution: a value is never scanned again, so a config value that
+/// itself contains `{{NONCE}}` (or any other token) is emitted literally.
+pub fn render_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        if let Some((_, value)) = values.iter().find(|(n, _)| *n == name) {
+            out.push_str(value);
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -375,7 +413,32 @@ impl std::fmt::Debug for DocsService {
 #[derive(Debug, Default)]
 struct RateLimiter {
     window_start: Option<Instant>,
-    counts: HashMap<String, u32>,
+    /// `key -> (attempts this window, sequence of the last attempt)`.
+    counts: HashMap<String, (u32, u64)>,
+    seq: u64,
+}
+
+/// Key of callers whose address is unknown. They share one bucket, with
+/// [`UNKNOWN_CLIENT_LIMIT_FACTOR`] times the per-client limit (it stands for many clients), and
+/// the bucket resets with every window, so it is a throttle, never a lock-out.
+pub const UNKNOWN_CLIENT_KEY: &str = "unknown";
+const UNKNOWN_CLIENT_LIMIT_FACTOR: u32 = 10;
+
+/// The rate-limit key of a client address: an IPv6 address counts as its `/64` (one subscriber
+/// owns a whole `/64`, so sweeping it must not mint fresh keys); no address is
+/// [`UNKNOWN_CLIENT_KEY`].
+pub fn client_rate_key(ip: Option<&str>) -> String {
+    let Some(ip) = ip.map(str::trim).filter(|ip| !ip.is_empty()) else {
+        return UNKNOWN_CLIENT_KEY.to_owned();
+    };
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Ok(addr) => addr.to_string(),
+        Err(_) => ip.chars().take(64).collect(),
+    }
 }
 
 impl DocsService {
@@ -420,18 +483,22 @@ impl DocsService {
         } else {
             format!(" integrity=\"{}\"", escape_html(&s.scalar_integrity))
         };
-        let html = PAGE_TEMPLATE
-            .replace("{{SETTINGS}}", &settings)
-            .replace("{{SCRIPT_INTEGRITY}}", &integrity)
-            .replace("{{SCRIPT_SRC}}", &escape_html(&s.scalar_url))
-            .replace(
-                "{{TITLE}}",
-                &escape_html(&format!("{} - API Docs", s.app_name)),
-            )
-            .replace("{{NONCE}}", &escape_html(nonce));
+        let title = escape_html(&format!("{} - API Docs", s.app_name));
+        let script_src = escape_html(&s.scalar_url);
+        let nonce_html = escape_html(nonce);
+        let html = render_template(
+            PAGE_TEMPLATE,
+            &[
+                ("SETTINGS", settings.as_str()),
+                ("SCRIPT_INTEGRITY", integrity.as_str()),
+                ("SCRIPT_SRC", script_src.as_str()),
+                ("TITLE", title.as_str()),
+                ("NONCE", nonce_html.as_str()),
+            ],
+        );
         let csp = format!(
             "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; worker-src blob:; \
+img-src 'self' data:; font-src 'self' data:; connect-src 'self'; worker-src blob:; \
 frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         );
         RenderedPage {
@@ -502,10 +569,15 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     }
 
     fn check_rate(&self, client_key: &str) -> Result<(), LoginFailure> {
-        let limit = self.settings.login_rate_limit_per_minute;
-        if limit == 0 {
+        let base_limit = self.settings.login_rate_limit_per_minute;
+        if base_limit == 0 {
             return Ok(());
         }
+        let limit = if client_key == UNKNOWN_CLIENT_KEY {
+            base_limit.saturating_mul(UNKNOWN_CLIENT_LIMIT_FACTOR)
+        } else {
+            base_limit
+        };
         let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let expired = limiter
@@ -522,16 +594,30 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                 .max(1)
         });
         if !limiter.counts.contains_key(client_key) && limiter.counts.len() >= MAX_TRACKED_CLIENTS {
-            // Full table: refuse unseen clients until the window ends. Evicting or resetting
-            // would let someone presenting many distinct keys wipe a victim's counter and
-            // brute-force the upstream login.
-            let mut failure = LoginFailure::new(429, "Too many login attempts");
-            failure.retry_after_seconds = Some(retry);
-            return Err(failure);
+            // Full table: evict the least recently seen tenth, so an unseen client is always
+            // served (refusing it would let anyone presenting 10k distinct keys lock everybody
+            // else out). Eviction can forget an idle client's counter; the limiter protects
+            // the upstream login from one client, and a flooder that mints keys has no use
+            // for a victim's counter.
+            let mut by_age: Vec<(u64, String)> = limiter
+                .counts
+                .iter()
+                .map(|(k, (_, seq))| (*seq, k.clone()))
+                .collect();
+            by_age.sort_unstable();
+            for (_, key) in by_age.into_iter().take(MAX_TRACKED_CLIENTS / 10) {
+                limiter.counts.remove(&key);
+            }
         }
-        let count = limiter.counts.entry(client_key.to_owned()).or_insert(0);
-        *count += 1;
-        if *count > limit {
+        limiter.seq += 1;
+        let seq = limiter.seq;
+        let entry = limiter
+            .counts
+            .entry(client_key.to_owned())
+            .or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = seq;
+        if entry.0 > limit {
             let mut failure = LoginFailure::new(429, "Too many login attempts");
             failure.retry_after_seconds = Some(retry);
             return Err(failure);

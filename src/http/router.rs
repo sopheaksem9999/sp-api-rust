@@ -44,11 +44,15 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
     let rpc_prefix = config.rpc_prefix.trim_matches('/').to_owned();
     #[cfg_attr(not(feature = "openapi"), allow(unused_variables))]
     let docs_private = config.docs_private;
+    #[cfg_attr(not(feature = "openapi"), allow(unused_variables))]
+    let docs_enabled = config.docs_enabled;
     let shared_cfg = config.clone();
 
     // PHP's web routes (`/api-docs`, outside `api_prefix`).
     #[cfg(feature = "openapi")]
-    crate::modules::openapi::http::register_web_routes(router, docs_private);
+    if docs_enabled {
+        crate::modules::openapi::http::register_web_routes(router, docs_private);
+    }
 
     // RequestIdMiddleware is idempotent: the package installs it so the request id, client
     // address and user agent are always known to the audit trail, host-installed or not.
@@ -58,7 +62,9 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
         .group(move |route| {
             // 1. Literal reserved groups first (before `{table}` wildcard routes).
             #[cfg(feature = "openapi")]
-            crate::modules::openapi::http::register_docs_routes(route, docs_private);
+            if docs_enabled {
+                crate::modules::openapi::http::register_docs_routes(route, docs_private);
+            }
 
             #[cfg(feature = "mcp")]
             {

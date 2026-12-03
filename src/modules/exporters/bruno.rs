@@ -1,7 +1,7 @@
 //! Bruno collection emitter (PHP `BrunoEmitter`): `bruno.json`, `collection.bru`,
 //! `environments/Local.bru` and one `{Folder}/{Request}.bru` per request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::json;
 
@@ -10,6 +10,56 @@ use super::{ApiClientEmitter, ExportRequest, ExportResult, one_line};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BrunoEmitter;
+
+/// An existing Bruno collection (`relative path -> content`) with the lookups a run needs
+/// indexed once, so classifying N requests against M files is O(N + M), not O(N x M).
+#[derive(Debug, Clone, Default)]
+pub struct BrunoExisting {
+    files: BTreeMap<String, String>,
+    /// Lower-cased relative paths (macOS/Windows see letter-case twins as one file).
+    paths: HashSet<String>,
+    /// `(lower-cased directory, normalised meta.name)` of every file with a name.
+    names: HashSet<(String, String)>,
+}
+
+impl BrunoExisting {
+    pub fn new(files: BTreeMap<String, String>) -> Self {
+        let paths = files.keys().map(|k| k.to_lowercase()).collect();
+        let names = files
+            .iter()
+            .filter_map(|(path, content)| {
+                let name = request_name_of(content)?;
+                // Keyed by the top-level folder: a request moved into a sub-folder of its
+                // table's folder is still the same request.
+                let dir = path.split_once('/').map_or("", |(dir, _)| dir);
+                Some((dir.to_lowercase(), name))
+            })
+            .collect();
+        Self {
+            files,
+            paths,
+            names,
+        }
+    }
+
+    pub fn files(&self) -> &BTreeMap<String, String> {
+        &self.files
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    fn has_path(&self, path: &str) -> bool {
+        self.paths.contains(&path.to_lowercase())
+    }
+}
+
+impl From<BTreeMap<String, String>> for BrunoExisting {
+    fn from(files: BTreeMap<String, String>) -> Self {
+        Self::new(files)
+    }
+}
 
 impl BrunoEmitter {
     /// Relative path of a request file.
@@ -23,7 +73,7 @@ impl BrunoEmitter {
 }
 
 impl ApiClientEmitter for BrunoEmitter {
-    type Existing = BTreeMap<String, String>;
+    type Existing = BrunoExisting;
     type Output = BTreeMap<String, String>;
 
     fn render(
@@ -33,7 +83,7 @@ impl ApiClientEmitter for BrunoEmitter {
         force: bool,
     ) -> Self::Output {
         let mut files = BTreeMap::new();
-        let has = |path: &str| has_path(existing, path);
+        let has = |path: &str| existing.is_some_and(|e| e.has_path(path));
 
         let bruno_json = serde_json::to_string_pretty(&json!({
             "version": "1",
@@ -51,7 +101,7 @@ impl ApiClientEmitter for BrunoEmitter {
         let env_path = "environments/Local.bru";
         if force || !has(env_path) {
             files.insert(env_path.to_owned(), render_environment(result));
-        } else if let Some(current) = existing.and_then(|e| e.get(env_path)) {
+        } else if let Some(current) = existing.and_then(|e| e.files.get(env_path)) {
             let with_token = add_missing_auth_token_secret(current);
             if &with_token != current {
                 files.insert(env_path.to_owned(), with_token);
@@ -77,7 +127,7 @@ impl ApiClientEmitter for BrunoEmitter {
 
     fn extract_request_names(&self, existing: Option<&Self::Existing>) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
-        for content in existing.into_iter().flat_map(BTreeMap::values) {
+        for content in existing.into_iter().flat_map(|e| e.files.values()) {
             if let Some(name) = request_name_of(content)
                 && !name.ends_with("API")
                 && !names.contains(&name)
@@ -94,36 +144,25 @@ impl ApiClientEmitter for BrunoEmitter {
         };
         // A file at the request's path is "there" whatever it calls itself (case-insensitive:
         // macOS/Windows see one file), so a hand-renamed request is skipped, not overwritten.
-        if has_path(Some(existing), &Self::request_path(folder, name)) {
+        if existing.has_path(&Self::request_path(folder, name)) {
             return true;
         }
         // Or the request lives under another file name in the same folder. PHP looked at the
         // whole collection, which also hid a same-named request of another table (a request
-        // that was never written); here the match is folder-scoped.
-        let dir = format!("{}/", sanitize_file_name(folder).to_lowercase());
-        existing.iter().any(|(path, content)| {
-            path.to_lowercase().starts_with(&dir)
-                && request_name_of(content).is_some_and(|n| n == name)
-        })
+        // that was never written); here the match is folder-scoped. Names are compared in the
+        // form `render` writes them (`one_line`).
+        existing
+            .names
+            .contains(&(sanitize_file_name(folder).to_lowercase(), one_line(name)))
     }
-}
-
-/// Case-insensitive path membership.
-fn has_path(existing: Option<&BTreeMap<String, String>>, path: &str) -> bool {
-    existing.is_some_and(|e| {
-        e.contains_key(path) || {
-            let wanted = path.to_lowercase();
-            e.keys().any(|k| k.to_lowercase() == wanted)
-        }
-    })
 }
 
 /// `name:` of the first `meta` block line (PHP: the first `name:` line).
 fn request_name_of(content: &str) -> Option<String> {
     content.lines().find_map(|line| {
         let rest = line.trim_start().strip_prefix("name:")?;
-        let name = rest.trim();
-        (!name.is_empty()).then(|| name.to_owned())
+        let name = one_line(rest);
+        (!name.is_empty()).then_some(name)
     })
 }
 
@@ -142,27 +181,41 @@ fn render_environment(result: &ExportResult) -> String {
 }
 
 fn add_missing_auth_token_secret(environment: &str) -> String {
-    if environment.lines().any(|l| l.trim() == "authToken") {
+    // Edit on `\n` text and convert back, so a CRLF file stays CRLF (never mixed endings).
+    let crlf = environment.contains("\r\n");
+    let text = environment.replace("\r\n", "\n");
+    if text.lines().any(|l| l.trim() == "authToken") {
         return environment.to_owned();
     }
-    if let Some(start) = environment.find("vars:secret")
-        && let Some(open) = environment[start..].find('[').map(|o| start + o)
-        && let Some(close) = environment[open..].find(']').map(|c| open + c)
+    let edited = if let Some(start) = text.find("vars:secret")
+        && let Some(open) = text[start..].find('[').map(|o| start + o)
+        && let Some(close) = text[open..].find(']').map(|c| open + c)
     {
-        let inner = environment[open + 1..close].trim_end();
+        let inner = text[open + 1..close].trim_end();
         let separator = if inner.trim().is_empty() { "" } else { "\n" };
         let inner = if inner.trim().is_empty() { "\n" } else { inner };
-        return format!(
+        format!(
             "{}[{inner}{separator}  authToken\n{}",
-            &environment[..open],
-            &environment[close..]
+            &text[..open],
+            &text[close..]
         )
-        .replacen("[\n\n", "[\n", 1);
+        .replacen("[\n\n", "[\n", 1)
+    } else {
+        format!("{}\n\nvars:secret [\n  authToken\n]\n", text.trim_end())
+    };
+    if crlf {
+        edited.replace('\n', "\r\n")
+    } else {
+        edited
     }
-    format!(
-        "{}\n\nvars:secret [\n  authToken\n]\n",
-        environment.trim_end()
-    )
+}
+
+/// A name usable as the key of a `key: value` line: Bruno splits at the first `:` and reads a
+/// leading `~` as "disabled", and there is no escape for either, so such a parameter or header
+/// is left out of the `.bru` file (the Postman export keeps it).
+fn is_bru_key(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !name.contains(':') && !name.starts_with('~')
 }
 
 /// `{id}` -> `:id` (Bruno path params).
@@ -198,7 +251,10 @@ fn convert_url_params(url: &str) -> String {
 /// Indents a multi-line text by two spaces; a line that would close the block is kept inside
 /// it by the indent (Bruno ends a block at a `}` in column 0).
 fn indent(text: &str) -> String {
-    text.trim().replace('\n', "\n  ")
+    text.trim()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\n  ")
 }
 
 fn render_request(request: &ExportRequest, seq: usize, access_token_key: &str) -> String {
@@ -215,9 +271,9 @@ fn render_request(request: &ExportRequest, seq: usize, access_token_key: &str) -
         one_line(&convert_url_params(&request.url_template)),
         if has_body { "json" } else { "none" }
     ));
-    if !request.path_params.is_empty() {
+    if request.path_params.iter().any(|p| is_bru_key(p)) {
         out.push_str("params:path {\n");
-        for param in &request.path_params {
+        for param in request.path_params.iter().filter(|p| is_bru_key(p)) {
             out.push_str(&format!("  {}: 1\n", one_line(param)));
         }
         out.push_str("}\n\n");
@@ -230,6 +286,7 @@ fn render_request(request: &ExportRequest, seq: usize, access_token_key: &str) -
             enabled: false,
         });
     }
+    query.retain(|p| is_bru_key(&p.name));
     if !query.is_empty() {
         out.push_str("params:query {\n");
         for param in &query {
@@ -249,6 +306,7 @@ fn render_request(request: &ExportRequest, seq: usize, access_token_key: &str) -
             "Bearer {{authToken}}".to_owned(),
         ));
     }
+    headers.retain(|(name, _)| is_bru_key(name));
     if !headers.is_empty() {
         out.push_str("headers {\n");
         for (name, value) in &headers {

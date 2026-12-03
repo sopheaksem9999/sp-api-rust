@@ -219,7 +219,9 @@ fn merge_variables(existing: Vec<Value>, generated: Vec<Value>, force: bool) -> 
             .position(|v| v.get("key").and_then(Value::as_str) == Some(key.as_str()));
         match position {
             Some(index) => {
-                if force {
+                // `--force` refreshes the generated variables, never a token the user (or the
+                // login script) stored in `authToken`.
+                if force && key != "authToken" {
                     merged[index] = variable;
                 }
             }
