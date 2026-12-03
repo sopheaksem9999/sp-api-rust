@@ -11,7 +11,7 @@ deno.lock
 .phpunit.cache/
 build/*
 build
-.claude/*
+# .claude/*
 !.claude/rules/
 .superpowers/
 .php-cs-fixer.cache
@@ -24,3 +24,4 @@ docs/qa/
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
 .mcp.json
+.env
