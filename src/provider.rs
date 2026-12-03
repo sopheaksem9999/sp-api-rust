@@ -274,7 +274,7 @@ impl SpApiRegistry {
 
     /// Declares that the in-memory record store this crate ships is what the application really
     /// uses (tests, demos). Maintenance commands that mutate stored rows, such as
-    /// `sp-api-rust:clean-audit-logs`, refuse to run without it: against a store that is not
+    /// `sp-api:clean-audit-logs`, refuse to run without it: against a store that is not
     /// the application's database they would report success and prune nothing.
     pub fn acknowledge_in_memory_store(&mut self) -> &mut Self {
         self.in_memory_store_acknowledged = true;

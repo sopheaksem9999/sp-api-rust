@@ -192,9 +192,9 @@ async fn remove_one(
         .map_err(|_| ())
 }
 
-/// `sp-api-rust:clean-temp-attachments` (PHP `sp-laravel-api:clean-temp-attachments`).
+/// `sp-api:clean-temp-attachments` (PHP `sp-laravel-api:clean-temp-attachments`).
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:clean-temp-attachments")]
+#[command(name = "sp-api:clean-temp-attachments")]
 pub(crate) struct CleanTempAttachments {
     /// Show what would be deleted without deleting.
     #[arg(long)]

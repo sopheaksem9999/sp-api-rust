@@ -56,9 +56,9 @@ sp-api-rust = { git = "<repository-url>", features = ["crud", "bulk", "openapi",
 Then register the service provider with your tables, and run the setup and validation commands:
 
 ```bash
-cargo run -- sp-api-rust:setup      # publish configuration and migrations
+cargo run -- sp-api:setup      # publish configuration and migrations
 cargo run -- migrate
-cargo run -- sp-api-rust:validate   # check the configuration
+cargo run -- sp-api:validate   # check the configuration
 ```
 
 (Replace `cargo run --` with however you invoke your application's console.)
@@ -133,17 +133,17 @@ Pagination is cursor-only (as in the PHP package's cursor mode); `page` is rejec
 
 | Command | Description |
 |---|---|
-| `sp-api-rust:setup` | Publish configuration and migrations |
-| `sp-api-rust:validate` | Validate the configuration and tables |
-| `sp-api-rust:list-tables` | List registered tables |
-| `sp-api-rust:export-openapi` | Export the OpenAPI specification file |
-| `sp-api-rust:export-bruno` | Export a Bruno API client collection |
-| `sp-api-rust:export-postman` | Export a Postman API client collection |
-| `sp-api-rust:mcp` | Run the MCP server over stdio |
-| `sp-api-rust:enable-pgsql-rls` | Enable Postgres row level security policies |
-| `sp-api-rust:clean-audit-logs` | Delete audit rows past retention |
-| `sp-api-rust:clean-temp-attachments` | Delete expired temporary attachments |
-| `sp-api-rust:clean-webhook-deliveries` | Delete old webhook delivery rows (Rust-only) |
+| `sp-api:setup` | Publish configuration and migrations |
+| `sp-api:validate` | Validate the configuration and tables |
+| `sp-api:list-tables` | List registered tables |
+| `sp-api:export-openapi` | Export the OpenAPI specification file |
+| `sp-api:export-bruno` | Export a Bruno API client collection |
+| `sp-api:export-postman` | Export a Postman API client collection |
+| `sp-api:mcp` | Run the MCP server over stdio |
+| `sp-api:enable-pgsql-rls` | Enable Postgres row level security policies |
+| `sp-api:clean-audit-logs` | Delete audit rows past retention |
+| `sp-api:clean-temp-attachments` | Delete expired temporary attachments |
+| `sp-api:clean-webhook-deliveries` | Delete old webhook delivery rows (Rust-only) |
 
 PHP also has `record`, `agent` and `boost` commands; these are not ported.
 

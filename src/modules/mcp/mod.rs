@@ -5,7 +5,7 @@
 //!
 //! - HTTP JSON-RPC 2.0 ([`http`]): `POST {api}/mcp/schema` (schema token), `POST {api}/mcp`
 //!   and `POST {api}/mcp/message` (authenticated caller);
-//! - stdio (`sp-api-rust:mcp`, [`stdio`]): explicit `--principal` and `--tenant`;
+//! - stdio (`sp-api:mcp`, [`stdio`]): explicit `--principal` and `--tenant`;
 //! - in-process agent tools (`crate::ai`, feature `ai`).
 //!
 //! Every data tool is a [`RecordService`](crate::crud::service::RecordService) call under

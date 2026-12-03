@@ -955,16 +955,16 @@ mod wired {
     #[laravel::test]
     async fn list_tables_setup_and_cache_status_run() {
         let app = app_with(None, |_| {});
-        app.command("sp-api-rust:list-tables")
+        app.command("sp-api:list-tables")
             .await
             .assert_successful()
             .assert_output_contains("notes")
             .assert_output_contains("Total:");
-        app.command("sp-api-rust:setup")
+        app.command("sp-api:setup")
             .await
             .assert_successful()
             .assert_output_contains("needs no publish step");
-        app.command("sp-api-rust:cache:status")
+        app.command("sp-api:cache:status")
             .await
             .assert_successful()
             .assert_error_output_contains("disabled");
@@ -986,17 +986,14 @@ mod wired {
             rt.app_secret = Some("SUPER-SECRET-VALUE".into());
             rt.tables = vec!["ghost".into()];
         });
-        app.command("sp-api-rust:validate")
+        app.command("sp-api:validate")
             .await
             .assert_failed()
             .assert_error_output_contains("default_per_page")
             .assert_output_missing("SUPER-SECRET-VALUE")
             .assert_error_output_missing("SUPER-SECRET-VALUE");
         let healthy = app_with(None, |_| {});
-        healthy
-            .command("sp-api-rust:validate")
-            .await
-            .assert_successful();
+        healthy.command("sp-api:validate").await.assert_successful();
     }
 
     #[test]
@@ -1087,7 +1084,7 @@ mod wired {
             )
             .await;
         }
-        app.command("sp-api-rust:clean-audit-logs --force")
+        app.command("sp-api:clean-audit-logs --force")
             .await
             .assert_successful()
             .assert_error_output_contains("Successfully deleted 3");
@@ -1204,7 +1201,7 @@ mod wired {
     async fn enable_pgsql_rls_executes_nothing_without_a_postgres_connection() {
         let app = app_with(None, |_| {});
         // No database is configured in the test app: the command fails closed.
-        app.command("sp-api-rust:enable-pgsql-rls --dry-run")
+        app.command("sp-api:enable-pgsql-rls --dry-run")
             .await
             .assert_failed();
     }
@@ -1263,24 +1260,22 @@ mod wired {
         assert_eq!(audit_count(&records).await, 8);
 
         // Never deletes without --force or --dry-run; bad options fail.
-        app.command("sp-api-rust:clean-audit-logs")
+        app.command("sp-api:clean-audit-logs").await.assert_failed();
+        app.command("sp-api:clean-audit-logs --force --days 0")
             .await
             .assert_failed();
-        app.command("sp-api-rust:clean-audit-logs --force --days 0")
-            .await
-            .assert_failed();
-        app.command("sp-api-rust:clean-audit-logs --force --batch-size 0")
+        app.command("sp-api:clean-audit-logs --force --batch-size 0")
             .await
             .assert_failed();
         assert_eq!(audit_count(&records).await, 8);
 
-        app.command("sp-api-rust:clean-audit-logs --dry-run --batch-size 2")
+        app.command("sp-api:clean-audit-logs --dry-run --batch-size 2")
             .await
             .assert_successful()
             .assert_error_output_contains("Would delete 6");
         assert_eq!(audit_count(&records).await, 8);
 
-        app.command("sp-api-rust:clean-audit-logs --force --batch-size 2")
+        app.command("sp-api:clean-audit-logs --force --batch-size 2")
             .await
             .assert_successful()
             .assert_error_output_contains("Successfully deleted 6");
@@ -1289,7 +1284,7 @@ mod wired {
             2,
             "only the recent rows of both tenants remain"
         );
-        app.command("sp-api-rust:clean-audit-logs --force")
+        app.command("sp-api:clean-audit-logs --force")
             .await
             .assert_successful()
             .assert_error_output_contains("No audit logs found");
@@ -1301,7 +1296,7 @@ mod wired {
             c.section_mut::<SpAuditConfig>().retention_days = 30;
         });
         for args in ["", "--dry-run", "--force", "--force --days 1"] {
-            app.command(&format!("sp-api-rust:clean-audit-logs {args}"))
+            app.command(&format!("sp-api:clean-audit-logs {args}"))
                 .await
                 .assert_failed()
                 .assert_error_output_contains("Refusing to run")
@@ -1314,7 +1309,7 @@ mod wired {
         let app = app_with(None, |c| {
             c.section_mut::<SpAuditConfig>().retention_days = 0;
         });
-        app.command("sp-api-rust:clean-audit-logs --force")
+        app.command("sp-api:clean-audit-logs --force")
             .await
             .assert_failed()
             .assert_error_output_contains("No retention period");

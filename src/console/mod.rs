@@ -1,4 +1,4 @@
-//! `sp-api-rust:*` console commands (PHP `src/Console/*Command.php`).
+//! `sp-api:*` console commands (PHP `src/Console/*Command.php`).
 //!
 //! Each command is a thin wrapper over a pure function here, so the behavior is tested
 //! without a console. Output names settings (keys, tables, counts); it never prints an
@@ -78,7 +78,7 @@ pub fn list_table_rows(registry: &TableRegistry) -> Vec<[String; 6]> {
 
 /// List all tables registered in the schema registry.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:list-tables")]
+#[command(name = "sp-api:list-tables")]
 pub(crate) struct ListTables {}
 
 #[laravel::console::command]
@@ -136,13 +136,13 @@ pub fn setup_lines() -> Vec<String> {
         "Environment variables the package reads:".to_owned(),
     ];
     lines.extend(ENV_KEYS.iter().map(|k| format!("  {k}")));
-    lines.push("Run `sp-api-rust:validate` to check the configuration.".to_owned());
+    lines.push("Run `sp-api:validate` to check the configuration.".to_owned());
     lines
 }
 
 /// Explain what setup does (and does not) do.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:setup")]
+#[command(name = "sp-api:setup")]
 pub(crate) struct Setup {
     /// Accepted for PHP parity; there is nothing to overwrite.
     #[arg(long)]
@@ -396,7 +396,7 @@ pub fn validate(registry: &TableRegistry, settings: &ConsoleSettings) -> Vec<Fin
 
 /// Validate the package configuration and the registered tables.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:validate")]
+#[command(name = "sp-api:validate")]
 pub(crate) struct Validate {
     /// Accepted for PHP parity; nothing is changed (there is nothing to publish).
     #[arg(long)]
@@ -440,7 +440,7 @@ fn is_cli_tenant(value: &str) -> bool {
 
 /// Show current cache namespace versions for one table or all tables.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:cache:status")]
+#[command(name = "sp-api:cache:status")]
 pub(crate) struct CacheStatus {
     /// Table to inspect (default: all registered tables).
     table: Option<String>,
@@ -563,7 +563,7 @@ pub fn refuse_unless_postgres(driver: laravel::db::Driver) -> Result<(), &'stati
 
 /// Enable PostgreSQL Row-Level Security on tenant-scoped tables.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:enable-pgsql-rls")]
+#[command(name = "sp-api:enable-pgsql-rls")]
 pub(crate) struct EnablePgsqlRls {
     /// Connection name (default: the application's default connection).
     #[arg(long)]
@@ -767,7 +767,7 @@ mod audit_cleanup {
 
     /// Clean audit logs older than the retention period.
     #[derive(clap::Parser)]
-    #[command(name = "sp-api-rust:clean-audit-logs")]
+    #[command(name = "sp-api:clean-audit-logs")]
     pub(crate) struct CleanAuditLogs {
         /// Show what would be deleted without deleting.
         #[arg(long)]
@@ -893,7 +893,7 @@ mod webhook_cleanup {
 
     /// Clean `sp_webhook_deliveries` rows older than the retention period.
     #[derive(clap::Parser)]
-    #[command(name = "sp-api-rust:clean-webhook-deliveries")]
+    #[command(name = "sp-api:clean-webhook-deliveries")]
     pub struct CleanWebhookDeliveries {
         /// Show what would be deleted without deleting.
         #[arg(long)]

@@ -1,4 +1,4 @@
-//! `sp-api-rust:export-bruno` and `sp-api-rust:export-postman` (PHP `sp-laravel-api:export-*`).
+//! `sp-api:export-bruno` and `sp-api:export-postman` (PHP `sp-laravel-api:export-*`).
 //!
 //! Output defaults: `api-client/bruno` (a folder) and `api-client/postman/collection.json`,
 //! relative to the project root. Options (PHP): `--output`, `--regen=a,b|all`, `--force`,
@@ -22,7 +22,7 @@ use crate::modules::openapi::commands::resolve_output;
 
 /// Export the OpenAPI spec to a Bruno collection folder with a sub-folder per table.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:export-bruno")]
+#[command(name = "sp-api:export-bruno")]
 pub(crate) struct ExportBruno {
     /// Output folder. Defaults to api-client/bruno (relative to the project root).
     #[arg(long)]
@@ -64,7 +64,7 @@ impl ExportBruno {
 
 /// Export the OpenAPI spec to a Postman v2.1 collection file.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:export-postman")]
+#[command(name = "sp-api:export-postman")]
 pub(crate) struct ExportPostman {
     /// Output file. Defaults to api-client/postman/collection.json (relative to the project root).
     #[arg(long)]

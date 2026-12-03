@@ -2159,22 +2159,22 @@ async fn f74_purge_removes_old_deliveries_per_tenant_and_dry_run_removes_nothing
 async fn f74_clean_command_refuses_an_unacknowledged_in_memory_store() {
     let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
     for args in ["", "--dry-run", "--force", "--force --days 1"] {
-        app.command(&format!("sp-api-rust:clean-webhook-deliveries {args}"))
+        app.command(&format!("sp-api:clean-webhook-deliveries {args}"))
             .await
             .assert_failed()
             .assert_error_output_contains("Refusing to run");
     }
     let acked = http_app_with(InMemoryWebhookQueue::new(), FakeWebhookSender::new(), true);
     acked
-        .command("sp-api-rust:clean-webhook-deliveries")
+        .command("sp-api:clean-webhook-deliveries")
         .await
         .assert_failed();
     acked
-        .command("sp-api-rust:clean-webhook-deliveries --force --days 0")
+        .command("sp-api:clean-webhook-deliveries --force --days 0")
         .await
         .assert_failed();
     acked
-        .command("sp-api-rust:clean-webhook-deliveries --force --days 30")
+        .command("sp-api:clean-webhook-deliveries --force --days 30")
         .await
         .assert_successful()
         .assert_error_output_contains("No webhook deliveries found");

@@ -72,7 +72,7 @@ pub struct SpApiDocsConfig {
     /// Overrides `servers[0].url` of the document (default `APP_URL`).
     #[env("SP_LARAVEL_API_DOCS_SERVER_URL")]
     pub server_url: Option<String>,
-    /// PHP `sp-laravel-api.openapi.output`: default file of `sp-api-rust:export-openapi`.
+    /// PHP `sp-laravel-api.openapi.output`: default file of `sp-api:export-openapi`.
     #[env("SP_LARAVEL_API_OPENAPI_OUTPUT", default = "openapi-schema.json")]
     pub export_output: String,
     /// The Scalar bundle the `/api-docs` page loads (pinned, with its SRI hash below).
@@ -351,7 +351,7 @@ pub struct SpWebhooksConfig {
     /// Most subscriptions one tenant may create (Rust-only). `0` means no limit.
     #[env("SP_WEBHOOKS_MAX_SUBSCRIPTIONS_PER_TENANT", default = 1_000)]
     pub max_subscriptions_per_tenant: u64,
-    /// Days a delivery row is kept by `sp-api-rust:clean-webhook-deliveries` (Rust-only; PHP
+    /// Days a delivery row is kept by `sp-api:clean-webhook-deliveries` (Rust-only; PHP
     /// never prunes). `0` disables the command's default.
     #[env("SP_WEBHOOKS_RETENTION_DAYS", default = 30)]
     pub retention_days: u32,

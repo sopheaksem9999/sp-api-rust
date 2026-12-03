@@ -1,4 +1,4 @@
-//! The stdio MCP server (`sp-api-rust:mcp`, PHP `McpServerCommand`): one JSON-RPC message
+//! The stdio MCP server (`sp-api:mcp`, PHP `McpServerCommand`): one JSON-RPC message
 //! per line on stdin, one response per line on stdout.
 //!
 //! A console process has no request, so who it runs as is stated once, explicitly, by the
@@ -131,7 +131,7 @@ pub fn valid_principal(id: &str) -> bool {
 
 /// Run the MCP stdio server.
 #[derive(clap::Parser)]
-#[command(name = "sp-api-rust:mcp")]
+#[command(name = "sp-api:mcp")]
 pub(crate) struct McpServe {
     /// The user every call runs as (required unless --schema-only). Their permissions
     /// apply exactly as over HTTP.

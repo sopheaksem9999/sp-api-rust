@@ -2123,7 +2123,7 @@ mod exporters {
         );
         let spec_path = tmp.join("nested/openapi.json");
         app.command(&format!(
-            "sp-api-rust:export-openapi --output {} --pretty",
+            "sp-api:export-openapi --output {} --pretty",
             spec_path.display()
         ))
         .await
@@ -2139,7 +2139,7 @@ mod exporters {
         );
         // YAML switches the extension; a bad format fails.
         app.command(&format!(
-            "sp-api-rust:export-openapi --output {} --format yaml",
+            "sp-api:export-openapi --output {} --format yaml",
             tmp.join("o.json").display()
         ))
         .await
@@ -2147,7 +2147,7 @@ mod exporters {
         let yaml = fs::read_to_string(tmp.join("o.yaml")).unwrap();
         assert!(yaml.starts_with("\"openapi\": \"3.1.0\"") && yaml.contains("\"paths\":"));
         app.command(&format!(
-            "sp-api-rust:export-openapi --output {} --format toml",
+            "sp-api:export-openapi --output {} --format toml",
             tmp.join("o.toml").display()
         ))
         .await
@@ -2157,7 +2157,7 @@ mod exporters {
         // Bruno.
         let bruno_dir = tmp.join("api-client/bruno");
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {} --dry-run",
+            "sp-api:export-bruno --output {} --dry-run",
             bruno_dir.display()
         ))
         .await
@@ -2165,7 +2165,7 @@ mod exporters {
         .assert_output_contains("+ Added");
         assert!(!bruno_dir.exists(), "--dry-run writes nothing");
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {}",
+            "sp-api:export-bruno --output {}",
             bruno_dir.display()
         ))
         .await
@@ -2177,7 +2177,7 @@ mod exporters {
         let edited = bruno_dir.join("Products/List Products.bru");
         fs::write(&edited, "meta {\n  name: List Products\n}\nHAND\n").unwrap();
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {}",
+            "sp-api:export-bruno --output {}",
             bruno_dir.display()
         ))
         .await
@@ -2189,7 +2189,7 @@ mod exporters {
             "skipped files are untouched"
         );
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {} --regen products",
+            "sp-api:export-bruno --output {} --regen products",
             bruno_dir.display()
         ))
         .await
@@ -2201,27 +2201,27 @@ mod exporters {
         );
         fs::write(&edited, "HAND2").unwrap();
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {} --regen reviews",
+            "sp-api:export-bruno --output {} --regen reviews",
             bruno_dir.display()
         ))
         .await
         .assert_successful();
         assert_eq!(fs::read_to_string(&edited).unwrap(), "HAND2");
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {} --force",
+            "sp-api:export-bruno --output {} --force",
             bruno_dir.display()
         ))
         .await
         .assert_successful();
         assert!(fs::read_to_string(&edited).unwrap().contains("meta {"));
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {} --regen nope",
+            "sp-api:export-bruno --output {} --regen nope",
             bruno_dir.display()
         ))
         .await
         .assert_exit_code(2);
         app.command(&format!(
-            "sp-api-rust:export-bruno --output {} --regen all --force",
+            "sp-api:export-bruno --output {} --regen all --force",
             bruno_dir.display()
         ))
         .await
@@ -2230,7 +2230,7 @@ mod exporters {
         // Postman.
         let postman_file = tmp.join("api-client/postman/collection.json");
         app.command(&format!(
-            "sp-api-rust:export-postman --output {}",
+            "sp-api:export-postman --output {}",
             postman_file.display()
         ))
         .await
@@ -2251,7 +2251,7 @@ mod exporters {
         )
         .unwrap();
         app.command(&format!(
-            "sp-api-rust:export-postman --output {}",
+            "sp-api:export-postman --output {}",
             postman_file.display()
         ))
         .await
@@ -2264,7 +2264,7 @@ mod exporters {
         );
         fs::write(&postman_file, "not json").unwrap();
         app.command(&format!(
-            "sp-api-rust:export-postman --output {}",
+            "sp-api:export-postman --output {}",
             postman_file.display()
         ))
         .await
@@ -2276,7 +2276,7 @@ mod exporters {
         );
         // A directory where the file belongs is refused.
         app.command(&format!(
-            "sp-api-rust:export-postman --output {}",
+            "sp-api:export-postman --output {}",
             tmp.join("api-client").display()
         ))
         .await
@@ -2761,10 +2761,7 @@ mod review_fixes_b {
                 && loaded.contains_key("Products/Get Products.bru")
         );
         app()
-            .command(&format!(
-                "sp-api-rust:export-bruno --output {}",
-                dir.display()
-            ))
+            .command(&format!("sp-api:export-bruno --output {}", dir.display()))
             .await
             .assert_successful();
         assert_eq!(fs::read(folder.join("List Products.bru")).unwrap(), latin1);
@@ -2943,7 +2940,7 @@ mod review_fixes_b {
         let file = tmp.0.join("collection.json");
         let app = app();
         app.command(&format!(
-            "sp-api-rust:export-postman --output {}",
+            "sp-api:export-postman --output {}",
             file.display()
         ))
         .await
@@ -2953,7 +2950,7 @@ mod review_fixes_b {
         let compact = serde_json::to_string(&value).unwrap();
         fs::write(&file, &compact).unwrap();
         app.command(&format!(
-            "sp-api-rust:export-postman --output {}",
+            "sp-api:export-postman --output {}",
             file.display()
         ))
         .await
@@ -3190,10 +3187,7 @@ mod followups_exporters {
         // The loader ignores `.BRU`, the plan says "added", the write-time check says no.
         fs::write(folder.join("List Products.BRU"), "mine").unwrap();
         let run = app()
-            .command(&format!(
-                "sp-api-rust:export-bruno --output {}",
-                dir.display()
-            ))
+            .command(&format!("sp-api:export-bruno --output {}", dir.display()))
             .await;
         run.assert_successful();
         assert_eq!(
@@ -3213,7 +3207,7 @@ mod followups_exporters {
         let file = tmp.0.join("c.json");
         let app = app();
         app.command(&format!(
-            "sp-api-rust:export-postman --output {}",
+            "sp-api:export-postman --output {}",
             file.display()
         ))
         .await
@@ -3229,7 +3223,7 @@ mod followups_exporters {
         }
         fs::write(&file, serde_json::to_string(&v).unwrap()).unwrap();
         app.command(&format!(
-            "sp-api-rust:export-postman --output {} --force",
+            "sp-api:export-postman --output {} --force",
             file.display()
         ))
         .await
@@ -3353,10 +3347,7 @@ mod followups_exporters {
         fs::create_dir_all(dir.join("Products")).unwrap();
         fs::write(dir.join("Products/List Products.BRU"), "mine").unwrap();
         let run = app()
-            .command(&format!(
-                "sp-api-rust:export-bruno --output {}",
-                dir.display()
-            ))
+            .command(&format!("sp-api:export-bruno --output {}", dir.display()))
             .await;
         run.assert_successful();
         let out = run.output();

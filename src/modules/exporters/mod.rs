@@ -2,7 +2,7 @@
 //! collections generated from the live OpenAPI document.
 //!
 //! Port of sp-laravel-api `ApiClientExportService`, `BrunoEmitter`, `PostmanEmitter` and the
-//! `export-bruno` / `export-postman` commands (`sp-api-rust:export-*` here). A run classifies
+//! `export-bruno` / `export-postman` commands (`sp-api:export-*` here). A run classifies
 //! every request of the fresh document against the existing collection:
 //!
 //! - `added`: not in the collection yet; written.
