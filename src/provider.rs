@@ -152,6 +152,21 @@ impl SpApiRegistry {
         self
     }
 
+    /// Registers an extra [`RecordTrigger`](crate::triggers::RecordTrigger) on one of the
+    /// attachment tables (after the module's own); for hosts that add their own rules, and
+    /// for fault injection in tests.
+    #[cfg(feature = "attachments")]
+    pub fn attachment_trigger(
+        &mut self,
+        table: impl Into<String>,
+        trigger: impl crate::triggers::RecordTrigger + 'static,
+    ) -> &mut Self {
+        self.attachment_hooks
+            .triggers
+            .push((table.into(), std::sync::Arc::new(trigger)));
+        self
+    }
+
     /// Host policy for attaching to, reading and unlinking record attachments (PHP
     /// `attachments.access.record_authorizer`); it can only refuse.
     #[cfg(feature = "attachments")]
@@ -617,8 +632,12 @@ impl ServiceProvider for SpApiRustServiceProvider {
                     app.config().app.key.as_deref(),
                 );
                 settings.image_sizes = hooks.image_sizes.clone();
-                if let Some(key) = &hooks.signing_key {
+                // The same 16-byte floor as `APP_KEY`: a shorter key is ignored and the signed
+                // flows then answer 500.
+                if let Some(key) = hooks.signing_key.as_ref().filter(|k| k.len() >= 16) {
                     settings.signing_key.clone_from(key);
+                } else if hooks.signing_key.is_some() {
+                    settings.signing_key.clear();
                 }
                 let storage: std::sync::Arc<dyn crate::modules::attachments::AttachmentStorage> =
                     hooks
@@ -637,6 +656,9 @@ impl ServiceProvider for SpApiRustServiceProvider {
                     crate::modules::attachments::SP_ATTACHMENTS,
                     std::sync::Arc::new(AttachmentTrigger::new(storage)),
                 );
+                for (table, trigger) in &hooks.triggers {
+                    records.register_trigger(table.clone(), trigger.clone());
+                }
                 app.instance(runtime);
                 app.commands()
                     .add::<crate::modules::attachments::cleanup::CleanTempAttachments>();

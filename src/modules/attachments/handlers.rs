@@ -8,8 +8,9 @@ use super::form::{Input, UploadedFile, Validator};
 use super::image::{Fit, ImageFormat, ResizeSpec, probe_dimensions, within_pixel_cap};
 use super::multipart::PartEtag;
 use super::security::{
-    UploadReject, UploadTokenClaims, classify_upload, file_headers, issue_upload_token,
-    safe_extension, sanitize_filename, verify_preview, verify_upload_token,
+    UploadReject, UploadTokenClaims, classify_upload, file_headers, is_active_mime,
+    is_blocked_mime, issue_upload_token, normalize_mime, safe_extension, sanitize_filename,
+    verify_preview, verify_upload_token,
 };
 use super::storage::{StorageError, generate_key, is_valid_key};
 use super::{
@@ -93,6 +94,17 @@ fn tenant_opts(ctx: &RpcContext) -> WriteOptions {
 
 fn valid_uuid(value: &str) -> bool {
     value.len() == 36 && uuid::Uuid::parse_str(value).is_ok()
+}
+
+/// The canonical (lower-case, hyphenated) form of a UUID; anything else is returned as it
+/// is. Ids are canonicalised at every boundary so a mixed-case spelling can neither dodge a
+/// string comparison (folder cycles) nor store a link that no lookup finds.
+fn canon(value: &str) -> String {
+    if valid_uuid(value) {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_owned()
+    }
 }
 
 /// A storage path read back from a row: relative, no `..`, no NUL, no backslash.
@@ -204,8 +216,13 @@ fn attachment_json(rt: &Rt, ctx: &RpcContext, row: Value) -> Value {
         if previewable {
             let expires = rt.now()
                 + i64::try_from(rt.settings.preview_url_ttl_seconds).unwrap_or(i64::MAX / 4);
-            let signature =
-                super::security::preview_signature(&rt.settings.signing_key, &id, &tenant, expires);
+            let signature = super::security::preview_signature(
+                &rt.settings.signing_key,
+                &id,
+                &tenant,
+                expires,
+                "",
+            );
             map.insert(
                 "preview_url".to_owned(),
                 Value::String(format!(
@@ -344,7 +361,7 @@ async fn load_attachment(ctx: &RpcContext, id: &str) -> Res<Value> {
     if !valid_uuid(id) {
         return Err(not_found("Attachment not found"));
     }
-    find_row(ctx, SP_ATTACHMENTS, json!(id), &tenant_opts(ctx))
+    find_row(ctx, SP_ATTACHMENTS, json!(canon(id)), &tenant_opts(ctx))
         .await?
         .ok_or_else(|| not_found("Attachment not found"))
 }
@@ -371,7 +388,7 @@ struct Common {
 fn read_common(v: &mut Validator<'_>, rt: &Rt) -> Common {
     let max_minutes = i64::try_from(rt.settings.max_temp_timeout_minutes).unwrap_or(i64::MAX);
     Common {
-        folder_id: v.string("folder_id", 255),
+        folder_id: v.string("folder_id", 255).map(|f| canon(&f)),
         title: v.string("title", 255),
         caption: v.string("caption", 65_535),
         record_id: v.string("record_id", 255),
@@ -501,14 +518,12 @@ async fn insert_attachment(
         .await
 }
 
-/// Removes an attachment row, its links and its file (best effort on the file).
-async fn discard_attachment(rt: &Rt, ctx: &RpcContext, id: &str) {
+/// Removes an attachment's links and row; the row's delete trigger then removes the file, so
+/// a row is never left pointing at a missing file (an orphaned file is the worse-case
+/// leftover, and the next cleanup cannot see it either way).
+async fn discard_attachment(ctx: &RpcContext, id: &str) {
     let opts = tenant_opts(ctx);
-    if let Ok(Some(row)) = find_row(ctx, SP_ATTACHMENTS, json!(id), &opts).await {
-        let (disk, path) = (s(&row, "disk"), s(&row, "path"));
-        if is_safe_relative_path(&path) {
-            let _ = rt.storage.delete(&disk, &path).await;
-        }
+    if let Ok(Some(_)) = find_row(ctx, SP_ATTACHMENTS, json!(id), &opts).await {
         if let Ok(links) = list_rows(
             ctx,
             SP_ATTACHMENT_LINKS,
@@ -555,15 +570,15 @@ async fn create_link(
 }
 
 /// Links a new attachment to the requested record and, with `replace_old`, then removes the
-/// other links of the same `(record_type, record_id, collection_name)` and the attachments
-/// nothing else links to. The old rows go only after the new link exists; on a failure the
-/// new attachment is discarded and the old ones are untouched.
-async fn link_if_requested(
-    rt: &Rt,
-    ctx: &RpcContext,
-    common: &Common,
-    attachment_id: &str,
-) -> Res<()> {
+/// other links of the same `(record_type, record_id, collection_name)` (whoever made them:
+/// PHP's tenant-wide scope) and the attachments nothing else links to.
+///
+/// The new attachment and its link are created first. The old state is read next, then the
+/// old links are removed one by one; if anything in that sequence fails, the old links
+/// already removed are put back and the new attachment is removed, so the caller sees the
+/// error and the record keeps exactly what it had. Only when every old link is gone are the
+/// attachments left without a link deleted (row first, then the file), best effort.
+async fn link_if_requested(ctx: &RpcContext, common: &Common, attachment_id: &str) -> Res<()> {
     let Some((table, record_id)) = common.link_target() else {
         return Ok(());
     };
@@ -571,16 +586,69 @@ async fn link_if_requested(
     let new_link = match create_link(ctx, attachment_id, table, record_id, collection).await {
         Ok(link) => link,
         Err(e) => {
-            discard_attachment(rt, ctx, attachment_id).await;
+            discard_attachment(ctx, attachment_id).await;
             return Err(e);
         }
     };
     if !common.replace_old {
         return Ok(());
     }
-    let opts = tenant_opts(ctx);
     let new_link_id = new_link.get("id").cloned();
-    let old_links = list_rows(
+    let (old_links, orphans) = match plan_replacement(
+        ctx,
+        (table, record_id, collection),
+        attachment_id,
+        new_link_id.as_ref(),
+    )
+    .await
+    {
+        Ok(plan) => plan,
+        Err(e) => {
+            roll_back_new(ctx, attachment_id, new_link_id.as_ref()).await;
+            return Err(e);
+        }
+    };
+    let opts = tenant_opts(ctx);
+    let mut removed: Vec<&Value> = Vec::new();
+    for old in &old_links {
+        let Some(old_id) = old.get("id") else {
+            continue;
+        };
+        if let Err(e) = ctx
+            .records()
+            .delete(SP_ATTACHMENT_LINKS, old_id, &opts, None)
+            .await
+        {
+            for gone in removed {
+                let _ = create_link(
+                    ctx,
+                    &s(gone, "attachment_id"),
+                    &s(gone, "record_type"),
+                    &s(gone, "record_id"),
+                    &s(gone, "collection_name"),
+                )
+                .await;
+            }
+            roll_back_new(ctx, attachment_id, new_link_id.as_ref()).await;
+            return Err(e);
+        }
+        removed.push(old);
+    }
+    for orphan in orphans {
+        discard_attachment(ctx, &orphan).await;
+    }
+    Ok(())
+}
+
+/// The links to remove and the attachments that nothing else will link to afterwards.
+async fn plan_replacement(
+    ctx: &RpcContext,
+    (table, record_id, collection): (&str, &str, &str),
+    attachment_id: &str,
+    new_link_id: Option<&Value>,
+) -> Res<(Vec<Value>, Vec<String>)> {
+    let opts = tenant_opts(ctx);
+    let old_links: Vec<Value> = list_rows(
         ctx,
         SP_ATTACHMENT_LINKS,
         &[
@@ -590,19 +658,18 @@ async fn link_if_requested(
         ],
         &opts,
     )
-    .await?;
-    for old in old_links {
-        let Some(old_id) = old.get("id").cloned() else {
-            continue;
-        };
-        if Some(&old_id) == new_link_id.as_ref() {
-            continue;
-        }
-        ctx.records()
-            .delete(SP_ATTACHMENT_LINKS, &old_id, &opts, None)
-            .await?;
-        let old_attachment = s(&old, "attachment_id");
-        if old_attachment.is_empty() || old_attachment == attachment_id {
+    .await?
+    .into_iter()
+    .filter(|l| l.get("id").is_some() && l.get("id") != new_link_id)
+    .collect();
+    let removing: Vec<&Value> = old_links.iter().filter_map(|l| l.get("id")).collect();
+    let mut orphans: Vec<String> = Vec::new();
+    for old in &old_links {
+        let old_attachment = s(old, "attachment_id");
+        if old_attachment.is_empty()
+            || old_attachment == attachment_id
+            || orphans.contains(&old_attachment)
+        {
             continue;
         }
         let others = list_rows(
@@ -612,11 +679,24 @@ async fn link_if_requested(
             &opts,
         )
         .await?;
-        if others.is_empty() {
-            discard_attachment(rt, ctx, &old_attachment).await;
+        if others
+            .iter()
+            .all(|l| l.get("id").is_some_and(|id| removing.contains(&id)))
+        {
+            orphans.push(old_attachment);
         }
     }
-    Ok(())
+    Ok((old_links, orphans))
+}
+
+async fn roll_back_new(ctx: &RpcContext, attachment_id: &str, new_link_id: Option<&Value>) {
+    if let Some(id) = new_link_id {
+        let _ = ctx
+            .records()
+            .delete(SP_ATTACHMENT_LINKS, id, &tenant_opts(ctx), None)
+            .await;
+    }
+    discard_attachment(ctx, attachment_id).await;
 }
 
 async fn finish_new_attachment(
@@ -626,7 +706,7 @@ async fn finish_new_attachment(
     row: Value,
 ) -> Res<Value> {
     let id = row_id(&row)?;
-    link_if_requested(rt, ctx, common, &id).await?;
+    link_if_requested(ctx, common, &id).await?;
     Ok(attachment_json(rt, ctx, row))
 }
 
@@ -713,7 +793,7 @@ pub(super) async fn upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
             fit,
             format: None,
         };
-        let resized = resize_checked(rt, &bytes, &spec)?;
+        let resized = resize_checked(rt, bytes.clone(), &spec).await?;
         bytes = Bytes::from(resized.bytes);
         mime = resized.mime;
     }
@@ -756,8 +836,15 @@ pub(super) async fn upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
 }
 
 /// Probes the header, enforces the pixel cap, then hands the bytes to the resizer.
-fn resize_checked(rt: &Rt, bytes: &[u8], spec: &ResizeSpec) -> Res<super::image::ResizedImage> {
-    let Some((w, h)) = probe_dimensions(bytes) else {
+/// Probes the header, enforces the pixel cap, then hands the bytes to the resizer on the
+/// blocking pool, at most [`super::RESIZE_CONCURRENCY`] at a time (a decode can take seconds
+/// and must neither stall the async workers nor be started without bound).
+pub(super) async fn resize_checked(
+    rt: &Rt,
+    bytes: Bytes,
+    spec: &ResizeSpec,
+) -> Res<super::image::ResizedImage> {
+    let Some((w, h)) = probe_dimensions(&bytes) else {
         return Err(rejected("The image could not be processed"));
     };
     if !within_pixel_cap(w, h, rt.settings.max_image_pixels) {
@@ -765,10 +852,17 @@ fn resize_checked(rt: &Rt, bytes: &[u8], spec: &ResizeSpec) -> Res<super::image:
     }
     let resizer = rt
         .resizer
-        .as_ref()
+        .clone()
         .ok_or_else(|| unavailable("Image resizing is not available on this server"))?;
-    resizer
-        .resize(bytes, spec)
+    let _slot = rt
+        .resize_slots
+        .acquire()
+        .await
+        .map_err(|_| server_error())?;
+    let spec = *spec;
+    tokio::task::spawn_blocking(move || resizer.resize(&bytes, &spec))
+        .await
+        .map_err(|_| rejected("The image could not be processed"))?
         .map_err(|_| rejected("The image could not be processed"))
 }
 
@@ -797,7 +891,14 @@ pub(super) async fn clone_temp(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     }
     let source_disk = s(&source, "disk");
     let source_path = s(&source, "path");
-    if !is_safe_relative_path(&source_path) {
+    // Defence in depth: the stored path must be a key this module made for this tenant.
+    if !is_safe_relative_path(&source_path)
+        || !is_valid_key(
+            &rt.settings.storage_prefix,
+            ctx.tenant.as_deref(),
+            &source_path,
+        )
+    {
         return Err(not_found("File not found on disk"));
     }
 
@@ -812,6 +913,15 @@ pub(super) async fn clone_temp(rt: &Rt, ctx: RpcContext) -> Res<Value> {
             StorageError::TooLarge => rejected("The file is too large to clone."),
             other => storage_error(&other),
         })?;
+    // A policy tightened after the upload applies to a copy too.
+    classify_upload(
+        &source_filename,
+        Some(&s(&source, "mime_type")),
+        &data[..data.len().min(8192)],
+        &rt.settings.blocked_extensions,
+        &rt.settings.allowed_extensions,
+    )
+    .map_err(|r| reject_message(&r))?;
     let key = generate_key(
         &rt.settings.storage_prefix,
         matches!(visibility.as_str(), "public" | "temp_public"),
@@ -892,6 +1002,19 @@ fn direct_enabled(rt: &Rt) -> Res<()> {
     }
 }
 
+/// `content_type` as handed to the storage driver: a normalised `type/subtype` that is not on
+/// the blocked list (so no header injection or `text/html` reaches a presigned header).
+fn read_driver_content_type(v: &mut Validator<'_>) -> Option<String> {
+    let raw = v.string("content_type", 255)?;
+    match normalize_mime(&raw) {
+        Some(mime) if !is_blocked_mime(&mime) && !is_active_mime(&mime) => Some(mime),
+        _ => {
+            v.fail("content_type", "The content type is invalid.");
+            None
+        }
+    }
+}
+
 fn ttl(rt: &Rt) -> i64 {
     i64::try_from(rt.settings.presign_ttl_seconds.max(1)).unwrap_or(i64::MAX / 4)
 }
@@ -951,7 +1074,7 @@ pub(super) async fn create_upload_url(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
     let filename = v.required_string("filename", 255);
-    let content_type = v.string("content_type", 255);
+    let content_type = read_driver_content_type(&mut v);
     let common = read_common(&mut v, rt);
     v.finish()?;
     let filename = filename.ok_or_else(server_error)?;
@@ -1109,9 +1232,6 @@ pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     )?;
     check_folder(&ctx, common.folder_id.as_deref()).await?;
     check_requested_link(rt, &ctx, &common).await?;
-    if path_in_use(&ctx, &disk, &path).await? {
-        return Err(rejected("File already exists at key"));
-    }
 
     let display_name = sanitize_filename(
         &filename
@@ -1119,74 +1239,156 @@ pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
             .or_else(|| file.map(|f| f.name.clone()))
             .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("file").to_owned()),
     );
-    let (mime, size) = if let Some(file) = file {
+    let declared = content_type
+        .as_deref()
+        .or_else(|| file.and_then(|f| f.content_type.as_deref()));
+    // One completion per token and per key at a time: the check and the insert below happen
+    // under this lock, so concurrent completions cannot both win (and nothing a loser does
+    // may touch an object a winner owns).
+    let row = {
+        let mut guard = rt.completions.lock().await;
+        if !guard.consume(&token, expires, rt.now()) {
+            return Err(conflict("This upload has already been completed"));
+        }
+        let done = complete_single(
+            rt,
+            &ctx,
+            &common,
+            &Single {
+                disk: &disk,
+                path: &path,
+                visibility: &visibility,
+                display_name: &display_name,
+                declared,
+                file,
+            },
+        )
+        .await;
+        if done.is_err() {
+            guard.release(&token);
+        }
+        done?
+    };
+    finish_new_attachment(rt, &ctx, &common, row).await
+}
+
+struct Single<'a> {
+    disk: &'a str,
+    path: &'a str,
+    visibility: &'a str,
+    display_name: &'a str,
+    declared: Option<&'a str>,
+    file: Option<&'a UploadedFile>,
+}
+
+/// The body of `complete-upload`, run under the completion lock.
+///
+/// An object a client put through a presigned URL stays writable through that URL until it
+/// expires, so it is never trusted in place: its bytes are read, checked and copied to a
+/// fresh server-made key, and the original is deleted. A later write to the old key only
+/// creates an orphan nobody references.
+async fn complete_single(
+    rt: &Rt,
+    ctx: &RpcContext,
+    common: &Common,
+    single: &Single<'_>,
+) -> Res<Value> {
+    let Single {
+        disk,
+        path,
+        visibility,
+        display_name,
+        declared,
+        file,
+    } = single;
+    if path_in_use(ctx, disk, path).await? {
+        return Err(conflict("File already exists at key"));
+    }
+    let (final_path, mime, size) = if let Some(file) = file {
         // Local / non-presigned disks: the client posts the bytes here.
         if rt
             .storage
-            .head(&disk, &path)
+            .head(disk, path)
             .await
             .map_err(|e| storage_error(&e))?
             .is_some()
         {
-            return Err(rejected("File already exists at key"));
+            return Err(conflict("File already exists at key"));
         }
         let mime = classify_upload(
-            &display_name,
-            content_type.as_deref().or(file.content_type.as_deref()),
+            display_name,
+            *declared,
             &file.bytes[..file.bytes.len().min(8192)],
             &rt.settings.blocked_extensions,
             &rt.settings.allowed_extensions,
         )
         .map_err(|r| reject_message(&r))?;
         rt.storage
-            .put(&disk, &path, file.bytes.clone(), Some(&mime))
+            .put(disk, path, file.bytes.clone(), Some(&mime))
             .await
             .map_err(|e| storage_error(&e))?;
-        (mime, file.bytes.len() as u64)
+        ((*path).to_owned(), mime, file.bytes.len() as u64)
     } else {
         let meta = rt
             .storage
-            .head(&disk, &path)
+            .head(disk, path)
             .await
             .map_err(|e| storage_error(&e))?
             .ok_or_else(|| not_found("File not found on disk"))?;
         // A presigned PUT cannot carry a size limit: enforce it on the stored object.
         if meta.size > rt.settings.max_upload_bytes {
-            let _ = rt.storage.delete(&disk, &path).await;
+            let _ = rt.storage.delete(disk, path).await;
             return Err(rejected("File exceeds the maximum allowed size"));
         }
-        let mime = verify_object(
-            rt,
-            &disk,
-            &path,
-            &display_name,
-            content_type.as_deref().or(meta.content_type.as_deref()),
-        )
-        .await?;
-        (mime, meta.size)
+        let data = rt
+            .storage
+            .get(disk, path, rt.settings.max_upload_bytes)
+            .await
+            .map_err(|e| storage_error(&e))?;
+        let mime = match classify_upload(
+            display_name,
+            declared.or(meta.content_type.as_deref()),
+            &data[..data.len().min(8192)],
+            &rt.settings.blocked_extensions,
+            &rt.settings.allowed_extensions,
+        ) {
+            Ok(mime) => mime,
+            Err(reject) => {
+                let _ = rt.storage.delete(disk, path).await;
+                return Err(reject_message(&reject));
+            }
+        };
+        let fresh = new_key(rt, ctx, visibility, display_name);
+        let size = data.len() as u64;
+        rt.storage
+            .put(disk, &fresh, data, Some(&mime))
+            .await
+            .map_err(|e| storage_error(&e))?;
+        let _ = rt.storage.delete(disk, path).await;
+        (fresh, mime, size)
     };
-    let row = match insert_attachment(
-        &ctx,
-        &common,
+    match insert_attachment(
+        ctx,
+        common,
         rt,
         &NewFile {
-            disk: &disk,
-            path: &path,
-            filename: &display_name,
+            disk,
+            path: &final_path,
+            filename: display_name,
             mime: &mime,
             size,
-            visibility: &visibility,
+            visibility,
         },
     )
     .await
     {
-        Ok(row) => row,
+        Ok(row) => Ok(row),
         Err(e) => {
-            let _ = rt.storage.delete(&disk, &path).await;
-            return Err(e);
+            // Under the lock nothing else owns this key (checked above, fresh for a copy).
+            let _ = rt.storage.delete(disk, &final_path).await;
+            Err(e)
         }
-    };
-    finish_new_attachment(rt, &ctx, &common, row).await
+    }
 }
 
 /// Sniffs the stored object and applies the upload policy; a refused object is deleted.
@@ -1236,7 +1438,7 @@ pub(super) async fn create_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Val
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
     let filename = v.required_string("filename", 255);
-    let content_type = v.string("content_type", 255);
+    let content_type = read_driver_content_type(&mut v);
     let common = read_common(&mut v, rt);
     v.finish()?;
     let filename = filename.ok_or_else(server_error)?;
@@ -1437,44 +1639,83 @@ pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<V
     })?;
     check_folder(&ctx, common.folder_id.as_deref()).await?;
     check_requested_link(rt, &ctx, &common).await?;
-    if path_in_use(&ctx, &disk, &path).await? {
-        return Err(rejected("File already exists at key"));
-    }
 
     let display_name = sanitize_filename(
         &filename.unwrap_or_else(|| path.rsplit('/').next().unwrap_or("file").to_owned()),
     );
-    let done = driver_for(rt, &disk)?
-        .complete_multipart(&disk, &path, &reference.upload_id, &parts)
+    // Same rule as `complete-upload`: one completion per token and key at a time.
+    let row = {
+        let mut guard = rt.completions.lock().await;
+        if !guard.consume(&reference.token, reference.expires, rt.now()) {
+            return Err(conflict("This upload has already been completed"));
+        }
+        let done = complete_multipart_locked(
+            rt,
+            &ctx,
+            &common,
+            &disk,
+            &path,
+            &reference.upload_id,
+            &visibility,
+            &display_name,
+            &parts,
+        )
+        .await;
+        if done.is_err() {
+            guard.release(&reference.token);
+        }
+        done?
+    };
+    finish_new_attachment(rt, &ctx, &common, row).await
+}
+
+/// Completes the multipart upload and records it, under the completion lock. Once the store
+/// has completed the upload its id is closed, so no part URL can change the object later.
+async fn complete_multipart_locked(
+    rt: &Rt,
+    ctx: &RpcContext,
+    common: &Common,
+    disk: &str,
+    path: &str,
+    upload_id: &str,
+    visibility: &str,
+    display_name: &str,
+    parts: &[PartEtag],
+) -> Res<Value> {
+    if path_in_use(ctx, disk, path).await? {
+        return Err(conflict("File already exists at key"));
+    }
+    let done = driver_for(rt, disk)?
+        .complete_multipart(disk, path, upload_id, parts)
         .await
         .map_err(|e| rejected(e.0))?;
     if done.content_length > rt.settings.max_multipart_bytes {
-        let _ = rt.storage.delete(&disk, &path).await;
+        let _ = rt.storage.delete(disk, path).await;
         return Err(rejected("File exceeds the maximum allowed size"));
     }
-    let mime = verify_object(rt, &disk, &path, &display_name, Some(&done.content_type)).await?;
-    let row = match insert_attachment(
-        &ctx,
-        &common,
+    let mime = verify_object(rt, disk, path, display_name, Some(&done.content_type)).await?;
+    match insert_attachment(
+        ctx,
+        common,
         rt,
         &NewFile {
-            disk: &disk,
-            path: &path,
-            filename: &display_name,
+            disk,
+            path,
+            filename: display_name,
             mime: &mime,
             size: done.content_length,
-            visibility: &visibility,
+            visibility,
         },
     )
     .await
     {
-        Ok(row) => row,
+        Ok(row) => Ok(row),
         Err(e) => {
-            let _ = rt.storage.delete(&disk, &path).await;
-            return Err(e);
+            // Checked free above and the lock is still held: no other row owns this object.
+            let _ = rt.storage.delete(disk, path).await;
+            Err(e)
         }
-    };
-    finish_new_attachment(rt, &ctx, &common, row).await
+    }
 }
 
 fn read_parts(v: &mut Validator<'_>, input: &Input) -> Option<Vec<PartEtag>> {
@@ -1597,7 +1838,7 @@ fn folder_fields(input: &Input, create: bool) -> Res<Map<String, Value>> {
     } else {
         v.string("name", 255)
     };
-    let parent_id = v.string("parent_id", 255);
+    let parent_id = v.string("parent_id", 255).map(|p| canon(&p));
     let scope = v.string("scope", 64);
     let visibility = v.one_of("visibility", &VISIBILITIES);
     let owner_type = v.string("owner_type", 255);
@@ -1641,16 +1882,17 @@ async fn check_parent(ctx: &RpcContext, parent: Option<&Value>, folder: Option<&
         return Err(rejected("Parent folder not found"));
     }
     let opts = tenant_opts(ctx);
-    let mut current = parent.to_owned();
+    let folder = folder.map(canon);
+    let mut current = canon(parent);
     for _ in 0..100 {
-        if folder == Some(current.as_str()) {
+        if folder.as_deref() == Some(current.as_str()) {
             return Err(rejected("A folder cannot be moved into itself"));
         }
         let Some(row) = find_row(ctx, SP_ATTACHMENT_FOLDERS, json!(current), &opts).await? else {
             return Err(rejected("Parent folder not found"));
         };
         match opt_s(&row, "parent_id") {
-            Some(next) if folder.is_some() => current = next,
+            Some(next) if folder.is_some() => current = canon(&next),
             _ => return Ok(()),
         }
     }
@@ -1666,6 +1908,7 @@ pub(super) async fn folder_item(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     if !valid_uuid(&id) {
         return Err(not_found("Folder not found"));
     }
+    let id = canon(&id);
     if ctx.method == laravel::axum::http::Method::DELETE {
         authorize_table(&ctx, SP_ATTACHMENT_FOLDERS, Action::Delete).await?;
         if rt.settings.restrict_folder_delete {
@@ -1726,6 +1969,9 @@ fn path_params(ctx: &RpcContext) -> Res<(String, String)> {
     }
 }
 
+/// Most attachments one link call may name (each costs lookups and permission checks).
+const MAX_LINK_BATCH: usize = 100;
+
 pub(super) async fn record(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     let (table, record_id) = path_params(&ctx)?;
     if ctx.method == laravel::axum::http::Method::GET {
@@ -1762,15 +2008,22 @@ async fn get_for_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str)
 async fn link_to_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str) -> Res<Value> {
     let input = Input::from_ctx(ctx, 0).await?;
     let mut v = Validator::new(&input);
-    let single = v.string("attachment_id", 255);
+    let single = v.string("attachment_id", 255).map(|id| canon(&id));
     let collection = v.string("collection_name", 255);
     let many = match input.get("attachment_ids") {
         None => None,
+        Some(Value::Array(items)) if items.len() > MAX_LINK_BATCH => {
+            v.fail(
+                "attachment_ids",
+                format!("The attachment_ids may not have more than {MAX_LINK_BATCH} items."),
+            );
+            None
+        }
         Some(Value::Array(items)) if !items.is_empty() => {
             let mut ids = Vec::new();
             for item in items {
                 match item {
-                    Value::String(s) if !s.is_empty() => ids.push(s.clone()),
+                    Value::String(s) if !s.is_empty() => ids.push(canon(s)),
                     Value::Number(n) => ids.push(n.to_string()),
                     _ => v.fail("attachment_ids", "Each attachment id must be a string."),
                 }
@@ -1870,7 +2123,7 @@ pub(super) async fn unlink_from_record(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     let attachment_id = ctx
         .params
         .get("attachment_id")
-        .cloned()
+        .map(|id| canon(id))
         .ok_or_else(|| not_found("Link not found"))?;
     authorize_target(rt, &ctx, TargetAction::Unlink, &table, &record_id).await?;
     let mut filters = vec![
@@ -1998,11 +2251,19 @@ pub(super) async fn preview(rt: &Rt, ctx: RpcContext) -> Res<RawReply> {
         .unwrap_or(0);
     let signature = ctx.query.get("signature").cloned().unwrap_or_default();
     // Verified before any lookup, so the route never reveals whether an attachment exists.
+    // Any transform parameter is part of what was signed: the issued links carry none, so
+    // the public route cannot be driven with `w`, `h`, `fit`, `format` or `size_name`.
+    let params = ["w", "h", "fit", "format", "size_name"]
+        .iter()
+        .filter_map(|k| ctx.query.get(*k).map(|v| format!("{k}={v}")))
+        .collect::<Vec<_>>()
+        .join("&");
     if !verify_preview(
         &rt.settings.signing_key,
         &id,
         &tenant,
         expires,
+        &params,
         &signature,
         rt.now(),
     ) {
@@ -2037,11 +2298,18 @@ async fn serve_row(rt: &Rt, ctx: &RpcContext, row: &Value, inline: bool) -> Res<
     };
     let data = rt
         .storage
-        .get(&disk, &path, rt.settings.max_multipart_bytes)
+        .get(&disk, &path, rt.settings.max_serve_bytes)
         .await
-        .map_err(|e| storage_error(&e))?;
+        .map_err(|e| match e {
+            StorageError::TooLarge => SpApiError::new(
+                413,
+                HttpErrorCode::GeneralError,
+                "The file is too large to be served.",
+            ),
+            other => storage_error(&other),
+        })?;
     if let Some(resize) = resize {
-        let resized = resize_checked(rt, &data, &resize.spec)?;
+        let resized = resize_checked(rt, data.clone(), &resize.spec).await?;
         return Ok(RawReply {
             status: 200,
             headers: file_headers(true, &resized.mime, &filename, resized.bytes.len()),

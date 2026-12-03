@@ -97,6 +97,8 @@ pub struct AttachmentHooks {
     pub image_sizes: BTreeMap<String, ImageSize>,
     pub signing_key: Option<Vec<u8>>,
     pub clock: Option<Clock>,
+    /// Extra record triggers (table, trigger), registered after the module's own.
+    pub triggers: Vec<(String, Arc<dyn RecordTrigger>)>,
 }
 
 impl std::fmt::Debug for AttachmentHooks {
@@ -110,6 +112,8 @@ impl std::fmt::Debug for AttachmentHooks {
 pub struct AttachmentSettings {
     pub max_upload_bytes: u64,
     pub max_multipart_bytes: u64,
+    /// Largest stored object served (whole-object, in memory); larger is `413`.
+    pub max_serve_bytes: u64,
     pub default_temp_visibility: String,
     pub max_temp_timeout_minutes: u64,
     pub temp_lifetime_minutes: u64,
@@ -145,6 +149,7 @@ impl Default for AttachmentSettings {
         Self {
             max_upload_bytes: 10_240 * 1024,
             max_multipart_bytes: 5_120 * 1024 * 1024,
+            max_serve_bytes: 50 * 1024 * 1024,
             default_temp_visibility: "temp_private".to_owned(),
             max_temp_timeout_minutes: 43_200,
             temp_lifetime_minutes: 1_440,
@@ -201,6 +206,7 @@ impl AttachmentSettings {
         Self {
             max_upload_bytes: config.max_upload_kb.saturating_mul(1024),
             max_multipart_bytes: config.max_multipart_mb.saturating_mul(1024 * 1024),
+            max_serve_bytes: config.max_serve_mb.max(1).saturating_mul(1024 * 1024),
             default_temp_visibility: default_temp,
             max_temp_timeout_minutes: config.max_temp_timeout_minutes.max(1),
             temp_lifetime_minutes: config.temp_lifetime_minutes,
@@ -329,6 +335,42 @@ pub struct AttachmentRuntime {
     pub resizer: Option<Arc<dyn ImageResizer>>,
     pub authorizer: Option<Arc<dyn AttachmentAuthorizer>>,
     clock: Clock,
+    /// Serialises "is this key free / is this token unused, then insert" so concurrent
+    /// completions of one upload cannot both win; also remembers consumed upload tokens.
+    pub(crate) completions: Arc<tokio::sync::Mutex<ConsumedTokens>>,
+    /// Bounds concurrent image transforms (each runs on the blocking pool).
+    pub(crate) resize_slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// Runs the configured resizer the way the endpoints do: header probe and pixel cap first,
+/// then on the blocking pool behind the [`RESIZE_CONCURRENCY`] semaphore.
+pub async fn resize_with_limits(
+    runtime: &AttachmentRuntime,
+    bytes: laravel::axum::body::Bytes,
+    spec: &ResizeSpec,
+) -> Result<ResizedImage, crate::error::SpApiError> {
+    handlers::resize_checked(runtime, bytes, spec).await
+}
+
+/// Concurrent image transforms allowed at once.
+pub const RESIZE_CONCURRENCY: usize = 4;
+
+/// Upload tokens already used to complete an upload, with their expiry (unix seconds).
+/// In-process: a multi-instance deployment still relies on the unique `(disk, path)` index.
+#[derive(Debug, Default)]
+pub struct ConsumedTokens(pub(crate) std::collections::HashMap<String, i64>);
+
+impl ConsumedTokens {
+    /// Marks `token` used; `false` when it already was. Entries past their expiry are dropped.
+    pub fn consume(&mut self, token: &str, expires: i64, now: i64) -> bool {
+        self.0.retain(|_, exp| *exp >= now);
+        self.0.insert(token.to_owned(), expires).is_none()
+    }
+
+    /// Frees `token` again (the completion failed before it created anything).
+    pub fn release(&mut self, token: &str) {
+        self.0.remove(token);
+    }
 }
 
 impl std::fmt::Debug for AttachmentRuntime {
@@ -348,6 +390,8 @@ impl AttachmentRuntime {
             resizer: None,
             authorizer: None,
             clock: Arc::new(|| Timestamp::now().as_second()),
+            completions: Arc::default(),
+            resize_slots: Arc::new(tokio::sync::Semaphore::new(RESIZE_CONCURRENCY)),
         }
     }
 
@@ -399,6 +443,11 @@ impl AttachmentRuntime {
 /// file lives, and cannot filter on it), `created_by` records the uploader (it drives the
 /// file ACL), and a trigger keeps `disk`, `path`, `size`, `mime_type` and `created_by` out
 /// of CRUD updates, so a row cannot be repointed at another tenant's file.
+///
+/// Folders and links are read only over the generic CRUD routes (Ruling): their writes carry
+/// rules (parent cycles and tenant, restrict-delete, link permission on the target record and
+/// read access to the attachment) that live in the RPC functions, and a link is a read
+/// grant, so the generic routes must not be a way around them.
 pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
     let base = |name: &str, pms: &[&str]| {
         let mut table = TableSchema::new(name)
@@ -452,9 +501,9 @@ pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
     let folders = stamps(
         base(SP_ATTACHMENT_FOLDERS, &["attachment"])
             .id_type(IdType::Uuid)
-            .can_create(true)
-            .can_update(true)
-            .can_delete(true)
+            .can_create(false)
+            .can_update(false)
+            .can_delete(false)
             .column(ColumnDef::new("id", ColumnType::Uuid).nullable(false))
             .column(ColumnDef::new("name", ColumnType::String).nullable(false))
             .column(ColumnDef::new("parent_id", ColumnType::String))
@@ -466,9 +515,9 @@ pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
     );
     let links = stamps(
         base(SP_ATTACHMENT_LINKS, &["attachment"])
-            .can_create(true)
-            .can_update(true)
-            .can_delete(true)
+            .can_create(false)
+            .can_update(false)
+            .can_delete(false)
             .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
             .column(ColumnDef::new("attachment_id", ColumnType::String).nullable(false))
             .column(ColumnDef::new("record_id", ColumnType::String).nullable(false))
@@ -549,7 +598,14 @@ pub fn register_rpc(rpc: &mut RpcRegistry, runtime: &Arc<AttachmentRuntime>) {
                     async move { $handler(&rt, ctx).await }
                 })
                 .methods($methods)
-                .max_body_bytes($limit),
+                .max_body_bytes($limit)
+                .body_limit_error_field(
+                    if matches!($name, "upload" | "complete-upload") {
+                        "file"
+                    } else {
+                        "body"
+                    },
+                ),
             );
         }};
     }

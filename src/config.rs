@@ -159,6 +159,10 @@ pub struct SpAttachmentsConfig {
     /// PHP has none).
     #[env("SP_ATTACHMENTS_MAX_MULTIPART_MB", default = 5_120)]
     pub max_multipart_mb: u64,
+    /// Largest stored object `view` / `download` / `preview` serve (they buffer the whole
+    /// file in memory), in megabytes; a larger object answers `413` (Rust-only bound).
+    #[env("SP_ATTACHMENTS_MAX_SERVE_MB", default = 50)]
+    pub max_serve_mb: u64,
     /// PHP `direct_upload.storage_prefix`.
     #[env("SP_ATTACHMENTS_STORAGE_PREFIX", default = "attachments")]
     pub storage_prefix: String,
@@ -167,8 +171,7 @@ pub struct SpAttachmentsConfig {
         "SP_ATTACHMENTS_BLOCKED_EXTENSIONS",
         separator = ",",
         default = vec![
-            "php", "php3", "php4", "php5", "php7", "php8", "phtml", "phar", "sh", "bash", "exe",
-            "bat", "cmd", "cgi", "pl", "py", "jsp", "asp", "aspx", "pht",
+            "php", "php2", "php3", "php4", "php5", "php6", "php7", "php8", "phps", "phtml", "phtm", "phar", "pht", "inc", "shtml", "shtm", "hta", "vbs", "ps1", "jar", "war", "sh", "bash", "exe", "bat", "cmd", "cgi", "pl", "py", "jsp", "asp", "aspx",
         ]
         .into_iter()
         .map(str::to_owned)

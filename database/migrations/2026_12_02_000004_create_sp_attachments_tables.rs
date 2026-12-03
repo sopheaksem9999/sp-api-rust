@@ -8,7 +8,7 @@
 //! indexed tenant column (`SP_TENANT_COLUMN`) to all three.
 //!
 //! Additions over PHP: `sp_attachments.created_by` (the uploader, which the file ACL uses)
-//! and a `(disk, path)` index. Like PHP the tables are created whether or not
+//! and a unique `(disk, path)` index. Like PHP the tables are created whether or not
 //! `SP_ATTACHMENTS_ENABLED` is on; without the crate's `attachments` feature this is a no-op.
 
 use laravel::db::AnyTransaction;
@@ -62,7 +62,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.timestamp("temp_timeout").nullable().index();
             table.string("created_by").nullable().index();
             table.timestamps();
-            table.index(["disk", "path"]);
+            // One row per stored object: two rows can never share (and delete) one file.
+            table.unique(["disk", "path"]);
         })
         .await?;
 

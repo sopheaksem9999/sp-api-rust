@@ -55,6 +55,24 @@ pub struct PartEtag {
     pub etag: String,
 }
 
+/// The object store behind direct and multipart uploads (an S3 / R2 client in production).
+///
+/// What an implementation must guarantee, because the module cannot check it:
+/// - `presign_put`: bind `Content-Type` (when given) and, where the store supports it, a
+///   content-length range of at most the upload limit, and keep `expires_at` short. Even so
+///   the module never trusts the object in place: `complete-upload` reads it, checks it and
+///   copies it to a fresh server key before it records anything (a presigned URL stays
+///   writable until it expires, so the original key can be overwritten afterwards).
+/// - `content_type` arguments are already normalised `type/subtype` values that are not on
+///   the blocked list; an implementation must still never copy a client string into a header
+///   without escaping it.
+/// - Presigned URLs, credentials, bucket names and keys never appear in a [`DriverError`],
+///   a log line or a `Debug` output.
+/// - `complete_multipart` must close the upload id (no part can be added or replaced
+///   afterwards) and report the final content length and type.
+/// - Abandoned uploads are not tracked by the module (no row exists before completion): set
+///   a bucket lifecycle rule that aborts incomplete multipart uploads and expires unreferenced
+///   objects under the attachments prefix.
 pub trait DirectUploadDriver: Send + Sync {
     /// Whether `disk` supports direct and multipart uploads.
     fn supports(&self, disk: &str) -> bool;

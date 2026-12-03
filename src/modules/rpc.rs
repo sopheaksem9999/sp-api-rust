@@ -259,6 +259,7 @@ pub struct RpcFunction {
     raw_handler: Option<RawRpcHandler>,
     reply_handler: Option<JsonReplyHandler>,
     max_body_bytes: Option<usize>,
+    body_limit_field: Option<String>,
     tenant_query_param: Option<String>,
     methods: Vec<Method>,
     public: bool,
@@ -277,6 +278,7 @@ impl RpcFunction {
             raw_handler: None,
             reply_handler: None,
             max_body_bytes: None,
+            body_limit_field: None,
             tenant_query_param: None,
             methods: DEFAULT_METHODS.to_vec(),
             public: false,
@@ -321,6 +323,13 @@ impl RpcFunction {
     /// declared `Content-Length` over it is refused before any byte is read.
     pub fn max_body_bytes(mut self, limit: usize) -> Self {
         self.max_body_bytes = Some(limit);
+        self
+    }
+
+    /// Reports the oversized-body refusal as a validation error on this field
+    /// (`errors.<field>`), as a file field's own size rule would.
+    pub fn body_limit_error_field(mut self, field: impl Into<String>) -> Self {
+        self.body_limit_field = Some(field.into());
         self
     }
 
@@ -796,12 +805,16 @@ async fn dispatch(
     let headers = request.headers().clone();
     let raw_body = match resolved.function.max_body_bytes {
         Some(limit) => {
+            let field = resolved.function.body_limit_field.clone();
             let too_large = || {
-                SpApiError::new(
-                    422,
-                    HttpErrorCode::InvalidRequest,
-                    "The request body is too large.",
-                )
+                let message = "The request body is too large.";
+                match &field {
+                    Some(field) => SpApiError::validation(
+                        message,
+                        BTreeMap::from([(field.clone(), vec![message.to_owned()])]),
+                    ),
+                    None => SpApiError::new(422, HttpErrorCode::InvalidRequest, message),
+                }
                 .with_request_id(request_id.clone())
             };
             let declared = headers

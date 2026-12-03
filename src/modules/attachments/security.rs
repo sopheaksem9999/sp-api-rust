@@ -10,9 +10,10 @@ use subtle::ConstantTimeEq;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Extensions never accepted (PHP `attachments.blocked_extensions` default).
-pub const DEFAULT_BLOCKED_EXTENSIONS: [&str; 20] = [
-    "php", "php3", "php4", "php5", "php7", "php8", "phtml", "phar", "sh", "bash", "exe", "bat",
-    "cmd", "cgi", "pl", "py", "jsp", "asp", "aspx", "pht",
+pub const DEFAULT_BLOCKED_EXTENSIONS: [&str; 32] = [
+    "php", "php2", "php3", "php4", "php5", "php6", "php7", "php8", "phps", "phtml", "phtm", "phar",
+    "pht", "inc", "shtml", "shtm", "hta", "vbs", "ps1", "jar", "war", "sh", "bash", "exe", "bat",
+    "cmd", "cgi", "pl", "py", "jsp", "asp", "aspx",
 ];
 
 /// Declared or detected MIME types never accepted (PHP list, plus native executables).
@@ -131,9 +132,22 @@ pub fn verify_upload_token(
     tokens_equal(&issue_upload_token(secret, claims), token)
 }
 
-/// Signature of a preview URL: bound to the attachment, tenant and expiry.
-pub fn preview_signature(secret: &[u8], id: &str, tenant: &str, expires: i64) -> String {
-    sign(secret, "sp-preview-v2", &[id, tenant, &expires.to_string()])
+/// Signature of a preview URL: bound to the attachment, tenant, expiry and the transform
+/// parameters (`params`, a canonical `w=..&h=..&fit=..&format=..&size_name=..` string; empty
+/// for a plain preview), so a holder of a link cannot drive the public route with parameters
+/// the issuer never signed.
+pub fn preview_signature(
+    secret: &[u8],
+    id: &str,
+    tenant: &str,
+    expires: i64,
+    params: &str,
+) -> String {
+    sign(
+        secret,
+        "sp-preview-v3",
+        &[id, tenant, &expires.to_string(), params],
+    )
 }
 
 pub fn verify_preview(
@@ -141,13 +155,17 @@ pub fn verify_preview(
     id: &str,
     tenant: &str,
     expires: i64,
+    params: &str,
     signature: &str,
     now: i64,
 ) -> bool {
     if expires < now {
         return false;
     }
-    tokens_equal(&preview_signature(secret, id, tenant, expires), signature)
+    tokens_equal(
+        &preview_signature(secret, id, tenant, expires, params),
+        signature,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +225,28 @@ pub fn normalize_mime(raw: &str) -> Option<String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
     };
     (ok(kind) && ok(subtype)).then_some(essence)
+}
+
+/// Whether `mime` (already normalised) is on the never-accepted list.
+pub fn is_blocked_mime(mime: &str) -> bool {
+    BLOCKED_MIMES.contains(&mime)
+}
+
+/// Types a browser would execute or render as a document when a storage origin serves the
+/// object with this `Content-Type`; never set as the type of a presigned upload.
+pub fn is_active_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/xml"
+            | "application/xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "application/ecmascript"
+    )
 }
 
 fn same_image(a: &str, b: &str) -> bool {

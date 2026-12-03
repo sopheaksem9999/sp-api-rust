@@ -42,8 +42,10 @@ fn invalid(message: &str) -> SpApiError {
 
 impl Input {
     /// Reads the request. A `multipart/form-data` body is parsed part by part and the `file`
-    /// part is cut off at `max_file_bytes` while it streams in, so a huge part is never
-    /// buffered. Other bodies are JSON (already parsed by the dispatcher); the query string
+    /// part is cut off at `max_file_bytes` (the parser stops collecting it). The dispatcher
+    /// has already read the whole body into memory, bounded by the function's body limit
+    /// (`max_upload + 1 MiB`), so peak memory is a few times the file size per request, not
+    /// unbounded. Other bodies are JSON (already parsed by the dispatcher); the query string
     /// fills in what the body does not carry.
     pub async fn from_ctx(ctx: &RpcContext, max_file_bytes: u64) -> Result<Self, SpApiError> {
         let content_type = ctx
