@@ -14,21 +14,70 @@ pub enum WriteAction {
     Upsert,
 }
 
-/// Server-controlled options applied during payload extraction.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Server-controlled options applied during payload extraction and record access.
+///
+/// Fails closed: [`Default`] enforces every access check. HTTP handlers build theirs with
+/// [`Self::for_http`]; trusted internal callers (seeders, jobs) opt out explicitly with
+/// [`Self::trusted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteOptions {
     pub override_timestamps: bool,
     pub tenant_enabled: bool,
     pub tenant_id: Option<String>,
-    /// The authenticated caller (the HTTP principal id), used for userstamps and, with
-    /// [`Self::enforce_access`], for authorization.
+    /// The authenticated caller (the HTTP principal id), used for userstamps, the
+    /// create-audit columns (`created_by`, `created_by_id`) and, with the flags below, for
+    /// authorization (`None` = anonymous).
     pub actor_id: Option<String>,
-    /// `true` for HTTP callers: [`crate::crud::service::RecordService`] runs the
-    /// [`crate::auth::AccessControl`] checks on what it actually writes and reads (nested
-    /// children, included relations) for [`Self::actor_id`] (`None` = anonymous).
-    /// `false` (the default) is a trusted internal call (seeders, RPC handlers), like PHP
-    /// `NestedWriteAuthorizer::trusted`.
+    /// [`crate::crud::service::RecordService`] runs the [`crate::auth::AccessControl`]
+    /// checks on what it actually writes and reads (nested children, included relations)
+    /// for [`Self::actor_id`]. `false` is PHP `NestedWriteAuthorizer::trusted` (RPC
+    /// handlers, seeders).
     pub enforce_access: bool,
+    /// Applies the caller's own-records restriction (PHP `OwnRecordsScope`, a global scope
+    /// on every query of the logged-in user) to reads and writes. Stays on for RPC handlers,
+    /// which PHP scopes too; only [`Self::trusted`] turns it off.
+    pub scope_own_records: bool,
+}
+
+impl Default for WriteOptions {
+    /// Fail closed: every access check on, no tenant, no actor (anonymous).
+    fn default() -> Self {
+        Self {
+            override_timestamps: false,
+            tenant_enabled: false,
+            tenant_id: None,
+            actor_id: None,
+            enforce_access: true,
+            scope_own_records: true,
+        }
+    }
+}
+
+impl WriteOptions {
+    /// The options of an HTTP call: every access check on, the header tenant (tenancy is
+    /// on when configured or when a tenant header was sent) and the authenticated caller.
+    pub fn for_http(
+        tenant_enabled: bool,
+        tenant_id: Option<String>,
+        actor_id: Option<String>,
+    ) -> Self {
+        Self {
+            tenant_enabled: tenant_enabled || tenant_id.is_some(),
+            tenant_id,
+            actor_id,
+            ..Self::default()
+        }
+    }
+
+    /// A trusted internal call (seeders, jobs): no access check, no own-records scope.
+    /// Set the tenant and actor with struct update syntax when needed.
+    pub fn trusted() -> Self {
+        Self {
+            enforce_access: false,
+            scope_own_records: false,
+            ..Self::default()
+        }
+    }
 }
 
 const TIMESTAMP_FIELDS: [&str; 3] = ["created_at", "updated_at", "deleted_at"];

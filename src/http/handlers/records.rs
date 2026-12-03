@@ -78,14 +78,8 @@ pub(crate) fn write_options_from_headers(
     actor_id: Option<String>,
 ) -> WriteOptions {
     let tenant_id = header_str(headers, &config.tenant_header).map(str::to_owned);
-    WriteOptions {
-        override_timestamps: false,
-        tenant_enabled: config.enable_tenant_id || tenant_id.is_some(),
-        tenant_id,
-        actor_id,
-        // HTTP callers: the service authorizes nested children and includes it touches.
-        enforce_access: true,
-    }
+    // HTTP callers: every access check on (nested children, includes, own records).
+    WriteOptions::for_http(config.enable_tenant_id, tenant_id, actor_id)
 }
 
 pub(crate) fn parse_path_id(raw: &str, schema: &TableSchema) -> Value {

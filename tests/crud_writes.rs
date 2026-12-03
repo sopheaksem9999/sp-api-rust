@@ -37,6 +37,7 @@ fn extractor_strips_timestamps_read_only_and_version_fields_and_applies_userstam
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("user-42".to_owned()),
         enforce_access: false,
+        scope_own_records: false,
     };
 
     let payload = json!({
@@ -100,7 +101,7 @@ fn extractor_rejects_non_object_and_missing_tenant() {
     let opts = WriteOptions {
         tenant_enabled: true,
         tenant_id: None,
-        ..Default::default()
+        ..WriteOptions::trusted()
     };
 
     let non_obj = RecordPayloadExtractor::extract(
@@ -256,6 +257,7 @@ fn extractor_strips_tenant_column_on_update_and_patch() {
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("user-42".to_owned()),
         enforce_access: false,
+        scope_own_records: false,
     };
 
     let updated = RecordPayloadExtractor::extract(
@@ -309,7 +311,7 @@ async fn nested_write_unauthorized_child_table_returns_403_and_rolls_back_parent
         tenant_enabled: true,
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("user-1".to_owned()),
-        ..Default::default()
+        ..WriteOptions::trusted()
     };
 
     let payload = json!({
@@ -388,7 +390,7 @@ async fn record_service_soft_delete_restore_force_delete_and_userstamps() {
         tenant_enabled: true,
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("creator-1".to_owned()),
-        ..Default::default()
+        ..WriteOptions::trusted()
     };
     let created = service
         .create(
@@ -540,7 +542,7 @@ async fn record_service_upsert_and_triggers_work() {
         tenant_enabled: true,
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("u-1".to_owned()),
-        ..Default::default()
+        ..WriteOptions::trusted()
     };
 
     // Upsert batch: inserts two UUID records
@@ -708,7 +710,7 @@ fn actor_opts(actor: Option<&str>) -> WriteOptions {
         tenant_enabled: true,
         tenant_id: Some("t-1".to_owned()),
         actor_id: actor.map(str::to_owned),
-        ..Default::default()
+        ..WriteOptions::trusted()
     }
 }
 

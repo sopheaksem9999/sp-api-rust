@@ -9,7 +9,7 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
-use crate::auth::own_records::CREATE_AUDIT_COLUMNS;
+use crate::auth::own_records::{CREATE_AUDIT_COLUMNS, stamp_create_audit_columns};
 use crate::auth::{
     AccessControl, Action, AuthenticatedPrincipal, OwnRecordsScope, OwnRecordsScopes, forbidden,
 };
@@ -1789,9 +1789,7 @@ impl<S: RecordStore> RecordService<S> {
             }
             (updated, false)
         } else {
-            if let Some(scope) = scope.as_ref().filter(|s| s.is_audit_column()) {
-                data.insert(scope.column.clone(), scope.owner_value());
-            }
+            Self::stamp_audit(&mut data, schema, opts);
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.before_create(&schema.name, &mut data).await?;
             }
@@ -1960,15 +1958,8 @@ impl<S: RecordStore> RecordService<S> {
             } = NestedWritePlan::extract(payload, schema)?;
             let mut data =
                 RecordPayloadExtractor::extract(parent_payload, schema, WriteAction::Create, opts)?;
-            // A restricted caller's row is stamped as its own when the owner column is a
-            // create-audit column (PHP stamps `created_by` / `created_by_id` on create).
-            if let Some(scope) = self
-                .own_scope(schema, opts)
-                .await?
-                .filter(OwnRecordsScope::is_audit_column)
-            {
-                data.insert(scope.column.clone(), scope.owner_value());
-            }
+            // PHP stamps `created_by` / `created_by_id` with the caller on every create.
+            Self::stamp_audit(&mut data, schema, opts);
             self.validator
                 .validate(&data, schema, WriteAction::Create)?;
 
@@ -2105,6 +2096,17 @@ impl<S: RecordStore> RecordService<S> {
         Ok(())
     }
 
+    /// The create-audit columns of a new row come from the actor, never the client (see
+    /// [`stamp_create_audit_columns`]).
+    fn stamp_audit(data: &mut Map<String, Value>, schema: &TableSchema, opts: &WriteOptions) {
+        stamp_create_audit_columns(
+            data,
+            schema,
+            opts.actor_id.as_deref(),
+            opts.enforce_access || opts.scope_own_records,
+        );
+    }
+
     /// The caller of an [`WriteOptions::enforce_access`] call (`None` = anonymous).
     fn access_principal(opts: &WriteOptions) -> Option<AuthenticatedPrincipal> {
         opts.actor_id
@@ -2137,15 +2139,15 @@ impl<S: RecordStore> RecordService<S> {
             .await
     }
 
-    /// For HTTP callers ([`WriteOptions::enforce_access`]): the caller's own-records
-    /// restriction on `schema` (see [`AccessControl::own_records_scope`]). Trusted calls are
-    /// never restricted.
+    /// With [`WriteOptions::scope_own_records`] (HTTP callers and RPC handlers): the
+    /// caller's own-records restriction on `schema` (see
+    /// [`AccessControl::own_records_scope`]). Trusted calls are never restricted.
     async fn own_scope(
         &self,
         schema: &TableSchema,
         opts: &WriteOptions,
     ) -> Result<Option<OwnRecordsScope>, SpApiError> {
-        if !opts.enforce_access {
+        if !opts.scope_own_records {
             return Ok(None);
         }
         let principal = Self::access_principal(opts);
@@ -2176,7 +2178,7 @@ impl<S: RecordStore> RecordService<S> {
         opts: &WriteOptions,
     ) -> Result<OwnRecordsScopes, SpApiError> {
         let mut scopes = OwnRecordsScopes::default();
-        if !opts.enforce_access {
+        if !opts.scope_own_records {
             return Ok(scopes);
         }
         let mut tables: Vec<&str> = vec![schema.name.as_str()];

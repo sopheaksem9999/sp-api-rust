@@ -71,7 +71,39 @@ pub const DEFAULT_PERMISSION_SEPARATOR: &str = ":";
 pub const DEFAULT_PERMISSION_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// A table action the pipeline authorizes.
+///
+/// Non-exhaustive: new actions (such as `ViewOwn`) are added without a breaking release, so
+/// a host's `match` needs a wildcard arm.
+///
+/// ```
+/// use sp_api_rust::auth::Action;
+/// fn is_write(action: Action) -> bool {
+///     match action {
+///         Action::Read | Action::ViewOwn => false,
+///         _ => true,
+///     }
+/// }
+/// assert!(is_write(Action::Create));
+/// ```
+///
+/// Without the wildcard arm it does not compile:
+///
+/// ```compile_fail
+/// use sp_api_rust::auth::Action;
+/// fn label(action: Action) -> &'static str {
+///     match action {
+///         Action::Read => "read",
+///         Action::Create => "create",
+///         Action::Update => "update",
+///         Action::Delete => "delete",
+///         Action::Restore => "restore",
+///         Action::ForceDelete => "force_delete",
+///         Action::ViewOwn => "view_own",
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Action {
     Read,
     Create,
@@ -122,7 +154,33 @@ impl fmt::Display for Action {
 }
 
 /// Outcome of the pipeline (PHP `PermissionUtils::DECISION_*`).
+///
+/// Non-exhaustive: a host's `match` needs a wildcard arm.
+///
+/// ```
+/// use sp_api_rust::auth::Decision;
+/// fn allowed(decision: Decision) -> bool {
+///     match decision {
+///         Decision::Allowed => true,
+///         _ => false,
+///     }
+/// }
+/// assert!(allowed(Decision::Allowed));
+/// ```
+///
+/// Without the wildcard arm it does not compile:
+///
+/// ```compile_fail
+/// use sp_api_rust::auth::Decision;
+/// fn allowed(decision: Decision) -> bool {
+///     match decision {
+///         Decision::Allowed => true,
+///         Decision::Unauthenticated | Decision::Forbidden => false,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Decision {
     Allowed,
     Unauthenticated,
@@ -245,11 +303,71 @@ pub trait PermissionStore: Send + Sync {
 
     /// Change counter, bumped on every role, permission or assignment change. The
     /// [`PermissionService`] cache drops everything when it moves (PHP
-    /// `forgetAllCachedPermissions` on role / permission / assignment changes). Stores that
-    /// return a constant must have [`PermissionService::flush`] called on changes instead.
-    fn version(&self) -> u64 {
-        0
-    }
+    /// `forgetAllCachedPermissions` on role / permission / assignment changes).
+    ///
+    /// Required, so a store cannot silently serve stale cached permissions: a store that
+    /// cannot track changes returns a constant and must have [`PermissionService::flush`]
+    /// called on every change instead.
+    ///
+    /// ```
+    /// use sp_api_rust::auth::{BoxFuture, PermissionStore, RolePermissionMap};
+    /// use sp_api_rust::error::SpApiError;
+    ///
+    /// struct Fixed;
+    /// impl PermissionStore for Fixed {
+    ///     fn role_permissions(&self) -> BoxFuture<'_, Result<RolePermissionMap, SpApiError>> {
+    ///         Box::pin(async { Ok(RolePermissionMap::new()) })
+    ///     }
+    ///     fn principal_roles<'a>(
+    ///         &'a self,
+    ///         _id: &'a str,
+    ///         _tenant: Option<&'a str>,
+    ///     ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>> {
+    ///         Box::pin(async { Ok(Vec::new()) })
+    ///     }
+    ///     fn principal_permissions<'a>(
+    ///         &'a self,
+    ///         _id: &'a str,
+    ///         _tenant: Option<&'a str>,
+    ///     ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>> {
+    ///         Box::pin(async { Ok(Vec::new()) })
+    ///     }
+    ///     // Never changes: a constant is fine.
+    ///     fn version(&self) -> u64 {
+    ///         0
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Leaving `version` out does not compile:
+    ///
+    /// ```compile_fail
+    /// use sp_api_rust::auth::{BoxFuture, PermissionStore, RolePermissionMap};
+    /// use sp_api_rust::error::SpApiError;
+    ///
+    /// struct NoVersion;
+    /// impl PermissionStore for NoVersion {
+    ///     fn role_permissions(&self) -> BoxFuture<'_, Result<RolePermissionMap, SpApiError>> {
+    ///         Box::pin(async { Ok(RolePermissionMap::new()) })
+    ///     }
+    ///     fn principal_roles<'a>(
+    ///         &'a self,
+    ///         _id: &'a str,
+    ///         _tenant: Option<&'a str>,
+    ///     ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>> {
+    ///         Box::pin(async { Ok(Vec::new()) })
+    ///     }
+    ///     fn principal_permissions<'a>(
+    ///         &'a self,
+    ///         _id: &'a str,
+    ///         _tenant: Option<&'a str>,
+    ///     ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>> {
+    ///         Box::pin(async { Ok(Vec::new()) })
+    ///     }
+    ///     // `version` missing: does not compile.
+    /// }
+    /// ```
+    fn version(&self) -> u64;
 }
 
 #[derive(Debug, Default)]

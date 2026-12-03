@@ -35,7 +35,7 @@ fn tenant_opts() -> WriteOptions {
         tenant_enabled: true,
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("u-1".to_owned()),
-        ..Default::default()
+        ..WriteOptions::trusted()
     }
 }
 
@@ -356,7 +356,7 @@ async fn stored_row(app: &Application, tenant: &str, id: i64) -> Option<Value> {
     let opts = WriteOptions {
         tenant_enabled: true,
         tenant_id: Some(tenant.to_owned()),
-        ..Default::default()
+        ..WriteOptions::trusted()
     };
     service.show("posts", &json!(id), &opts, true).await.ok()
 }

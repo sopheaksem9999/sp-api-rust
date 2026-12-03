@@ -174,16 +174,20 @@ impl RpcContext {
         &self.records
     }
 
-    /// Write options scoped like CRUD routes: the header tenant and the authenticated
-    /// caller as the userstamp actor.
+    /// Write options for reads and writes from the handler: the header tenant, the
+    /// authenticated caller as the userstamp and create-audit actor, and the caller's
+    /// own-records restriction (PHP `OwnRecordsScope` scopes every query of the logged-in
+    /// user, RPC included). Nested-write and include authorization is off: handlers are
+    /// trusted code (PHP `NestedWriteAuthorizer::trusted`).
     pub fn write_options(&self) -> WriteOptions {
         WriteOptions {
-            override_timestamps: false,
-            tenant_enabled: self.tenant_enabled,
-            tenant_id: self.tenant.0.clone(),
-            actor_id: self.user.as_ref().map(|user| user.id.clone()),
-            // Handlers are trusted code (PHP `NestedWriteAuthorizer::trusted`).
             enforce_access: false,
+            scope_own_records: true,
+            ..WriteOptions::for_http(
+                self.tenant_enabled,
+                self.tenant.0.clone(),
+                self.user.as_ref().map(|user| user.id.clone()),
+            )
         }
     }
 
@@ -719,13 +723,11 @@ async fn dispatch(
     let (id, record) = match (scope, &schema) {
         (Scope::Record(table, raw_id), Some(schema)) => {
             let id = parse_path_id(raw_id, schema);
-            let opts = WriteOptions {
-                override_timestamps: false,
+            let opts = WriteOptions::for_http(
                 tenant_enabled,
-                tenant_id: tenant.0.clone(),
-                actor_id: user.as_ref().map(|u| u.id.clone()),
-                enforce_access: true,
-            };
+                tenant.0.clone(),
+                user.as_ref().map(|u| u.id.clone()),
+            );
             let row = service
                 .show(table, &id, &opts, false)
                 .await

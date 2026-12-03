@@ -901,7 +901,7 @@ async fn host_write_authorizer_callback_still_denies_with_403() {
     let service = RecordService::new(InMemoryRecordStore::new(), registry)
         .with_authorizer(Arc::new(|table: &str, _: &WriteOptions| table != "notes"));
     let err = service
-        .create("notes", json!({"title": "x"}), &WriteOptions::default())
+        .create("notes", json!({"title": "x"}), &WriteOptions::trusted())
         .await
         .expect_err("callback denies");
     assert_eq!(
@@ -1144,7 +1144,7 @@ async fn included_relations_need_read_on_their_table() {
             .create(
                 "notes",
                 json!({"title": "n", "secrets": [{"body": "classified"}]}),
-                &WriteOptions::default(),
+                &WriteOptions::trusted(),
             )
             .await
             .unwrap();
@@ -1606,6 +1606,40 @@ mod own_records_and_rls {
                         })
                         .methods([Method::GET]),
                     );
+                    // Final review I1: host functions reading through `ctx.write_options()`.
+                    reg.register_table_fn(
+                        "tasks",
+                        "mine",
+                        RpcFunction::new(|ctx: RpcContext| async move {
+                            use sp_api_rust::crud::service::ListOptions;
+                            let page = ctx
+                                .records()
+                                .list("tasks", &[], &ctx.write_options(), &ListOptions::default())
+                                .await?;
+                            Ok(json!(
+                                page.rows
+                                    .iter()
+                                    .map(|r| r["id"].clone())
+                                    .collect::<Vec<_>>()
+                            ))
+                        })
+                        .methods([Method::GET]),
+                    );
+                    reg.register_table_fn(
+                        "tasks",
+                        "fetch",
+                        RpcFunction::new(|ctx: RpcContext| async move {
+                            let id = ctx.input("id").unwrap_or(serde_json::Value::Null);
+                            let id = id
+                                .as_str()
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .map_or(id.clone(), |n| json!(n));
+                            ctx.records()
+                                .show("tasks", &id, &ctx.write_options(), false)
+                                .await
+                        })
+                        .methods([Method::GET]),
+                    );
                     reg.access_control(access);
                 }));
             })
@@ -1950,9 +1984,10 @@ mod own_records_and_rls {
         let app = own_app(task_access());
         let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
         let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        // Explicitly trusted calls (seeders, internal jobs) are unscoped...
         let trusted = WriteOptions {
             actor_id: Some("u-1".into()),
-            ..WriteOptions::default()
+            ..WriteOptions::trusted()
         };
         service
             .show("tasks", &json!(theirs), &trusted, false)
@@ -1963,6 +1998,16 @@ mod own_records_and_rls {
             .await
             .unwrap();
         assert_eq!(page.rows.len(), 1);
+        // ...but the default fails closed: the actor is owner-scoped.
+        let default = WriteOptions {
+            actor_id: Some("u-1".into()),
+            ..WriteOptions::default()
+        };
+        let err = service
+            .show("tasks", &json!(theirs), &default, false)
+            .await
+            .expect_err("default options are scoped");
+        assert_eq!(err.status_code(), 404);
     }
 
     // -----------------------------------------------------------------------
@@ -2282,7 +2327,7 @@ mod own_records_fix_round_1 {
     use sp_api_rust::query::catalog::DbDialect;
     use sp_api_rust::query::compiler::BindValue;
 
-    async fn upsert_in(
+    pub(super) async fn upsert_in(
         app: &Application,
         who: &str,
         tenant: &str,
@@ -2295,7 +2340,12 @@ mod own_records_fix_round_1 {
             .await
     }
 
-    async fn create_in(app: &Application, who: &str, tenant: &str, body: serde_json::Value) -> i64 {
+    pub(super) async fn create_in(
+        app: &Application,
+        who: &str,
+        tenant: &str,
+        body: serde_json::Value,
+    ) -> i64 {
         let res = app
             .post("/api/v1/tenant_tasks")
             .header("X-Test-Principal", who)
@@ -2306,7 +2356,7 @@ mod own_records_fix_round_1 {
         res.json()["data"]["id"].as_i64().expect("id")
     }
 
-    async fn row(app: &Application, tenant: &str, id: i64) -> serde_json::Value {
+    pub(super) async fn row(app: &Application, tenant: &str, id: i64) -> serde_json::Value {
         let res = app
             .get(format!("/api/v1/tenant_tasks?trashed=with&id=eq.{id}"))
             .header("X-Test-Principal", "boss")
@@ -2495,6 +2545,370 @@ mod own_records_fix_round_1 {
         assert_eq!(
             reset.binds,
             vec![BindValue::String("app.tenant_id".into()), BindValue::Null]
+        );
+    }
+}
+
+// ===========================================================================
+// SPAPI-31 final review fixes: RPC handlers are owner-scoped (I1), create-audit
+// columns always come from the actor (I2), fail-closed `WriteOptions` with one HTTP
+// constructor (N1).
+// ===========================================================================
+
+mod final_review_fixes {
+    use super::own_records_and_rls::*;
+    use super::own_records_fix_round_1::{create_in, row, upsert_in};
+    use super::*;
+
+    use sp_api_rust::crud::validation::WriteOptions;
+
+    /// I1: PHP applies `OwnRecordsScope` to every RecordService query of the logged-in
+    /// user, so a host function reading through `ctx.write_options()` is scoped too.
+    #[laravel::test]
+    async fn rpc_handlers_reading_through_write_options_are_owner_scoped() {
+        let app = own_app(task_access());
+        let mine = create_task(&app, "u-1", json!({"title": "mine"})).await;
+        let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
+
+        let res = app
+            .get("/api/v1/tasks/rpc/mine")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"], json!([mine]), "{}", res.json());
+
+        assert_error(
+            &app.get(format!("/api/v1/tasks/rpc/fetch?id={theirs}"))
+                .header("X-Test-Principal", "u-1")
+                .await,
+            404,
+            10009,
+        );
+        app.get(format!("/api/v1/tasks/rpc/fetch?id={mine}"))
+            .header("X-Test-Principal", "u-1")
+            .await
+            .assert_ok();
+
+        // An unrestricted caller's function sees everything.
+        let res = app
+            .get("/api/v1/tasks/rpc/mine")
+            .header("X-Test-Principal", "boss")
+            .await;
+        assert_eq!(res.json()["data"].as_array().unwrap().len(), 2);
+    }
+
+    /// I2: `created_by` / `created_by_id` are the actor's on every HTTP create and upsert
+    /// insert, whatever the client sends (PHP `CREATE_AUDIT_COLUMNS`), restricted or not.
+    #[laravel::test]
+    async fn create_audit_columns_are_stamped_with_the_actor_on_every_create() {
+        let app = own_app(task_access());
+
+        // `boss` holds no viewOwn: still stamped.
+        let id = create_in(
+            &app,
+            "boss",
+            "A",
+            json!({"title": "forged", "created_by_id": "victim"}),
+        )
+        .await;
+        assert_eq!(row(&app, "A", id).await["created_by_id"], "boss");
+
+        let res = app
+            .post("/api/v1/tasks")
+            .header("X-Test-Principal", "boss")
+            .json(json!({"title": "forged", "created_by": "victim"}))
+            .await;
+        res.assert_status(201);
+        assert_eq!(res.json()["data"]["created_by"], "boss", "{}", res.json());
+
+        // Upsert insert branch.
+        let res = upsert_in(
+            &app,
+            "boss",
+            "A",
+            json!({"title": "fresh", "created_by_id": "victim"}),
+        )
+        .await;
+        res.assert_ok();
+        let fresh = res.json()["data"][0]["id"].as_i64().unwrap();
+        assert_eq!(row(&app, "A", fresh).await["created_by_id"], "boss");
+
+        // Bulk create.
+        #[cfg(feature = "bulk")]
+        {
+            let res = app
+                .post("/api/v1/tenant_tasks/bulk/create")
+                .header("X-Test-Principal", "boss")
+                .header("X-Tenant-ID", "A")
+                .json(json!([{"title": "bulk", "created_by_id": "victim"}]))
+                .await;
+            res.assert_ok();
+            let res = app
+                .get("/api/v1/tenant_tasks?title=eq.bulk")
+                .header("X-Test-Principal", "boss")
+                .header("X-Tenant-ID", "A")
+                .await;
+            assert_eq!(
+                res.json()["data"][0]["created_by_id"],
+                "boss",
+                "{}",
+                res.json()
+            );
+        }
+
+        // The victim does not see the forged rows as its own.
+        let res = app
+            .get("/api/v1/tenant_tasks")
+            .header("X-Test-Principal", "u-1")
+            .header("X-Tenant-ID", "A")
+            .await;
+        assert_eq!(res.json()["data"], json!([]), "{}", res.json());
+    }
+
+    /// N1: `WriteOptions` fails closed; `trusted()` is the explicit opt-out and
+    /// `for_http(..)` the one HTTP constructor.
+    #[test]
+    fn write_options_fail_closed_and_http_options_enforce_everything() {
+        let default = WriteOptions::default();
+        assert!(default.enforce_access, "default enforces access");
+        assert!(default.scope_own_records, "default scopes own records");
+
+        let trusted = WriteOptions::trusted();
+        assert!(!trusted.enforce_access && !trusted.scope_own_records);
+
+        let http = WriteOptions::for_http(true, Some("t-1".into()), Some("u-1".into()));
+        assert!(http.enforce_access && http.scope_own_records);
+        assert!(http.tenant_enabled);
+        assert_eq!(http.tenant_id.as_deref(), Some("t-1"));
+        assert_eq!(http.actor_id.as_deref(), Some("u-1"));
+        assert!(!http.override_timestamps);
+        // A tenant header switches tenancy on even when the config does not.
+        assert!(WriteOptions::for_http(false, Some("t".into()), None).tenant_enabled);
+        assert!(!WriteOptions::for_http(false, None, None).tenant_enabled);
+    }
+
+    /// N1: every HTTP route runs with enforcement. `outsider` holds no permission on
+    /// tasks (nested-child and include authorization: `enforce_access`); `u-1` holds
+    /// `viewOwn:task` (owner scoping: `scope_own_records`).
+    #[laravel::test]
+    async fn every_http_route_runs_with_enforcement() {
+        let app = own_app(task_access());
+        let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
+        let res = app
+            .post("/api/v1/projects")
+            .header("X-Test-Principal", "boss")
+            .json(json!({"name": "p"}))
+            .await;
+        res.assert_status(201);
+        let project = res.json()["data"]["id"].as_i64().unwrap();
+        let nested = json!({"name": "n", "tasks": [{"title": "child"}]});
+        let t = |path: &str| format!("/api/v1{path}");
+
+        struct Case {
+            route: &'static str,
+            method: &'static str,
+            path: String,
+            who: &'static str,
+            body: Option<serde_json::Value>,
+            status: u16,
+        }
+        let mut cases = vec![
+            // Reads.
+            Case {
+                route: "index (scope)",
+                method: "GET",
+                path: t(&format!("/tasks?id=eq.{theirs}")),
+                who: "u-1",
+                body: None,
+                status: 200,
+            },
+            Case {
+                route: "show (scope)",
+                method: "GET",
+                path: t(&format!("/tasks/{theirs}")),
+                who: "u-1",
+                body: None,
+                status: 404,
+            },
+            Case {
+                route: "index include (enforce)",
+                method: "GET",
+                path: t("/projects?select=*,tasks(*)"),
+                who: "outsider",
+                body: None,
+                status: 403,
+            },
+            // Writes with nested children (enforce).
+            Case {
+                route: "create",
+                method: "POST",
+                path: t("/projects"),
+                who: "outsider",
+                body: Some(nested.clone()),
+                status: 403,
+            },
+            Case {
+                route: "update",
+                method: "PUT",
+                path: t(&format!("/projects/{project}")),
+                who: "outsider",
+                body: Some(nested.clone()),
+                status: 403,
+            },
+            Case {
+                route: "patch",
+                method: "PATCH",
+                path: t(&format!("/projects/{project}")),
+                who: "outsider",
+                body: Some(nested.clone()),
+                status: 403,
+            },
+            // By-id writes on a foreign row (scope).
+            Case {
+                route: "update (scope)",
+                method: "PUT",
+                path: t(&format!("/tasks/{theirs}")),
+                who: "u-1",
+                body: Some(json!({"title": "x"})),
+                status: 404,
+            },
+            Case {
+                route: "patch (scope)",
+                method: "PATCH",
+                path: t(&format!("/tasks/{theirs}")),
+                who: "u-1",
+                body: Some(json!({"title": "x"})),
+                status: 404,
+            },
+            Case {
+                route: "delete (scope)",
+                method: "DELETE",
+                path: t(&format!("/tasks/{theirs}")),
+                who: "u-1",
+                body: None,
+                status: 404,
+            },
+            Case {
+                route: "restore (scope)",
+                method: "POST",
+                path: t(&format!("/tasks/{theirs}/restore")),
+                who: "u-1",
+                body: None,
+                status: 404,
+            },
+            Case {
+                route: "force (scope)",
+                method: "DELETE",
+                path: t(&format!("/tasks/{theirs}/force")),
+                who: "u-1",
+                body: None,
+                status: 404,
+            },
+            Case {
+                route: "upsert (scope)",
+                method: "POST",
+                path: t("/tasks/upsert"),
+                who: "u-1",
+                body: Some(json!({"id": theirs, "title": "x"})),
+                status: 403,
+            },
+            // Record RPC preload (scope).
+            Case {
+                route: "record rpc",
+                method: "GET",
+                path: t(&format!("/tasks/{theirs}/rpc/peek")),
+                who: "u-1",
+                body: None,
+                status: 404,
+            },
+        ];
+        if cfg!(feature = "bulk") {
+            cases.extend([
+                Case {
+                    route: "bulk/create",
+                    method: "POST",
+                    path: t("/projects/bulk/create"),
+                    who: "outsider",
+                    body: Some(json!([nested.clone()])),
+                    status: 403,
+                },
+                Case {
+                    route: "bulk/update",
+                    method: "POST",
+                    path: t("/projects/bulk/update"),
+                    who: "outsider",
+                    body: Some(json!([{"id": project, "tasks": [{"title": "c"}]}])),
+                    status: 403,
+                },
+                Case {
+                    route: "bulk (mixed)",
+                    method: "POST",
+                    path: t("/projects/bulk"),
+                    who: "outsider",
+                    body: Some(json!([nested.clone()])),
+                    status: 403,
+                },
+                Case {
+                    route: "bulk/upsert (scope)",
+                    method: "POST",
+                    path: t("/tasks/bulk/upsert?match_on=title"),
+                    who: "u-1",
+                    body: Some(json!([{"title": "theirs"}])),
+                    status: 403,
+                },
+                Case {
+                    route: "bulk/delete (scope)",
+                    method: "POST",
+                    path: t("/tasks/bulk/delete"),
+                    who: "u-1",
+                    body: Some(json!([theirs])),
+                    status: 200,
+                },
+            ]);
+        }
+
+        for case in cases {
+            let req = match case.method {
+                "GET" => app.get(&case.path),
+                "POST" => app.post(&case.path),
+                "PUT" => app.put(&case.path),
+                "PATCH" => app.patch(&case.path),
+                _ => app.delete(&case.path),
+            }
+            .header("X-Test-Principal", case.who);
+            let res = match case.body {
+                Some(body) => req.json(body).await,
+                None => req.await,
+            };
+            assert_eq!(
+                res.status().as_u16(),
+                case.status,
+                "{}: {}",
+                case.route,
+                res.json()
+            );
+            assert!(
+                !res.text().contains("\"theirs\"") || case.route == "bulk/upsert (scope)",
+                "{}: {}",
+                case.route,
+                res.json()
+            );
+        }
+        // Nothing foreign was touched, and no nested child was written.
+        let res = app
+            .get(format!("/api/v1/tasks/{theirs}"))
+            .header("X-Test-Principal", "boss")
+            .await;
+        assert_eq!(res.json()["data"]["title"], "theirs");
+        let res = app
+            .get("/api/v1/tasks")
+            .header("X-Test-Principal", "boss")
+            .await;
+        assert_eq!(
+            res.json()["data"].as_array().unwrap().len(),
+            1,
+            "{}",
+            res.json()
         );
     }
 }

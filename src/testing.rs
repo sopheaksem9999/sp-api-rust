@@ -101,7 +101,7 @@ pub fn contract_app() -> Application {
 /// When a seed row is rejected (a harness bug).
 pub async fn seed_contract_data(app: &Application) {
     let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
-    let opts = WriteOptions::default();
+    let opts = WriteOptions::trusted();
     for (name, total) in CONTRACT_SEED {
         service
             .create("customers", json!({ "name": name, "total": total }), &opts)

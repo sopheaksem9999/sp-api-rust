@@ -10,8 +10,9 @@
 //! `record.own_records_owner_columns`, default `created_by_id`, `created_by`). A table that
 //! declares none of them is not restricted.
 //!
-//! [`crate::crud::service::RecordService`] applies the scope to HTTP callers
-//! (`WriteOptions::enforce_access`) on every path PHP does: list (and its `total`,
+//! [`crate::crud::service::RecordService`] applies the scope to HTTP callers and RPC
+//! handlers (`WriteOptions::scope_own_records`, on unless `WriteOptions::trusted`) on every
+//! path PHP does: list (and its `total`,
 //! `last_cursor`, aggregates), show, update, patch, delete, restore, force delete, bulk,
 //! included relations, and relation filters (compiled SQL). Upsert refuses (`403`) an item
 //! whose primary key or conflict keys match a row the caller does not own.
@@ -33,6 +34,42 @@ pub const DEFAULT_OWNER_COLUMNS: [&str; 2] = ["created_by_id", "created_by"];
 /// PHP `RecordService::CREATE_AUDIT_COLUMNS`: owner columns the server stamps with the
 /// caller on create (they are never client data).
 pub const CREATE_AUDIT_COLUMNS: [&str; 2] = ["created_by", "created_by_id"];
+
+/// PHP `RecordService::stampCreateAuditColumns`: on a create or an upsert insert, every
+/// [`CREATE_AUDIT_COLUMNS`] entry `schema` declares holds `actor_id` (typed by the
+/// column: an integer column gets an integer id), whatever the client sent, so a caller
+/// can never author a row as someone else. Without an actor, `untrusted` callers (HTTP)
+/// lose any client value; a trusted caller's explicit value (a seeder) is kept.
+pub fn stamp_create_audit_columns(
+    data: &mut serde_json::Map<String, Value>,
+    schema: &TableSchema,
+    actor_id: Option<&str>,
+    untrusted: bool,
+) {
+    for column in CREATE_AUDIT_COLUMNS {
+        let declared = schema.columns.get(column);
+        let stamped = declared.is_some() || (column == "created_by" && schema.userstamps);
+        if !stamped {
+            continue;
+        }
+        match actor_id {
+            Some(actor) => {
+                let integer = declared
+                    .is_some_and(|c| matches!(c.col_type, ColumnType::Integer | ColumnType::BigInt))
+                    .then(|| actor.parse::<i64>().ok())
+                    .flatten();
+                data.insert(
+                    column.to_owned(),
+                    integer.map_or_else(|| Value::String(actor.to_owned()), Value::from),
+                );
+            }
+            None if untrusted => {
+                data.remove(column);
+            }
+            None => {}
+        }
+    }
+}
 
 /// Own-records settings (PHP `record.own_records_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]

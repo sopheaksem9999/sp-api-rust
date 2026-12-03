@@ -1260,7 +1260,7 @@ mod http_list {
         WriteOptions {
             tenant_enabled: true,
             tenant_id: Some(tenant.to_owned()),
-            ..Default::default()
+            ..WriteOptions::trusted()
         }
     }
 
