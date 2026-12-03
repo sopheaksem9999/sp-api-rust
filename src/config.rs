@@ -33,6 +33,18 @@ pub struct SpRecordConfig {
     pub docs_private: bool,
 }
 
+/// PostgreSQL tenant context and row-level security (PHP `record.pgsql_tenant_context.mode`
+/// and `record.tenant_column_type`).
+#[derive(Debug, Clone, Section)]
+pub struct SpPgsqlConfig {
+    /// `session` | `session_once` | `transaction_local` | `off` (unknown => `session`).
+    #[env("SP_PGSQL_TENANT_CONTEXT_MODE", default = "session")]
+    pub tenant_context_mode: String,
+    /// Tenant column type the RLS policy casts to: `string` | `integer` | `bigint` | `uuid`.
+    #[env("SP_TENANT_COLUMN_TYPE", default = "string")]
+    pub tenant_column_type: String,
+}
+
 #[derive(Debug, Clone, Section)]
 pub struct SpAttachmentsConfig {
     #[env("SP_ATTACHMENTS_MAX_UPLOAD_KB", default = 10_240)]

@@ -9,7 +9,9 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
-use crate::auth::{AccessControl, Action, AuthenticatedPrincipal};
+use crate::auth::{
+    AccessControl, Action, AuthenticatedPrincipal, OwnRecordsScope, OwnRecordsScopes, forbidden,
+};
 use crate::config::SpRecordConfig;
 use crate::crud::nested::{NestedChildOp, NestedWriteAuthorizer, NestedWritePlan, WriteAuthorizer};
 use crate::crud::sanitize::{sanitize_record, sanitize_row};
@@ -17,7 +19,7 @@ use crate::crud::validation::{
     DefaultValidator, RecordPayloadExtractor, RecordValidator, WriteAction, WriteOptions,
 };
 use crate::error::{HttpErrorCode, SpApiError};
-use crate::helpers::{PaginatedQueryPlan, paginate_query};
+use crate::helpers::{PaginatedQueryPlan, paginate_query_scoped};
 use crate::query::aggregates::TrashedMode;
 use crate::query::catalog::DbDialect;
 use crate::query::cursor::{CursorMeta, CursorOptions, CursorPaginator};
@@ -774,6 +776,14 @@ impl RecordStore for InMemoryRecordStore {
                         continue;
                     }
                     let value = Value::Object(row.clone());
+                    // The caller's own-records restriction (the SQL `WHERE` carries it too).
+                    if query
+                        .own_records
+                        .as_ref()
+                        .is_some_and(|scope| !scope.matches(&value))
+                    {
+                        continue;
+                    }
                     if let Some(expr) = &query.filter
                         && !row_matches(expr, &value, schema)?
                     {
@@ -985,9 +995,12 @@ impl<S: RecordStore> RecordService<S> {
             )
             .await;
         self.store.rollback(tx).await?;
+        let scope = self.own_scope(&schema, opts).await?;
         match found? {
-            Some(record) => Ok(record),
-            None => Err(not_found_error(&schema.name, id)),
+            Some(record) if scope.as_ref().is_none_or(|s| s.matches(&record)) => Ok(record),
+            // A row the caller does not own is answered as missing (PHP applies the owner
+            // filter to the by-id query).
+            _ => Err(not_found_error(&schema.name, id)),
         }
     }
 
@@ -1017,7 +1030,12 @@ impl<S: RecordStore> RecordService<S> {
         reject_unsupported_list_params(params)?;
 
         let tenant_id = opts.tenant_id.as_deref();
-        let plan = paginate_query(
+        // Own-records restrictions of the root and of relation-filter targets, compiled into
+        // the plan; included tables join them once the select tree is parsed.
+        let scopes = self
+            .own_scopes(&schema, &SelectTree::default(), opts)
+            .await?;
+        let plan = paginate_query_scoped(
             params,
             &schema,
             Some(&self.registry),
@@ -1026,6 +1044,7 @@ impl<S: RecordStore> RecordService<S> {
             opts.tenant_enabled,
             tenant_id,
             &list_opts.cursor,
+            (!scopes.is_empty()).then_some(&scopes),
         )?;
         if plan.list_query.distinct {
             return Err(SpApiError::new(
@@ -1040,6 +1059,12 @@ impl<S: RecordStore> RecordService<S> {
         self.validate_includes(&plan.list_query.select, &schema)?;
         self.authorize_access_includes(&plan.list_query.select, &schema, opts)
             .await?;
+        let scopes = if plan.list_query.select.relations.is_empty() {
+            scopes
+        } else {
+            self.own_scopes(&schema, &plan.list_query.select, opts)
+                .await?
+        };
 
         let mut tx = self.store.begin_tx().await?;
         let read = async {
@@ -1058,6 +1083,7 @@ impl<S: RecordStore> RecordService<S> {
                 &schema,
                 &plan.list_query.select,
                 tenant_id,
+                &scopes,
             )
             .await?;
             Ok::<_, SpApiError>((rows, page.meta, page.total_count_header, page.x_cursor))
@@ -1124,6 +1150,7 @@ impl<S: RecordStore> RecordService<S> {
         schema: &'a TableSchema,
         tree: &'a SelectTree,
         tenant_id: Option<&'a str>,
+        scopes: &'a OwnRecordsScopes,
     ) -> Pin<Box<dyn Future<Output = Result<(), SpApiError>> + Send + 'a>> {
         Box::pin(async move {
             for (name, child_tree) in &tree.relations {
@@ -1148,7 +1175,11 @@ impl<S: RecordStore> RecordService<S> {
                         .load_related(tx, relation, target, &keys, tenant_id)
                         .await?
                 };
-                self.attach_relations(tx, &mut related, target, child_tree, tenant_id)
+                // Included rows of a restricted table: only the caller's own.
+                if let Some(scope) = scopes.get(&target.name) {
+                    related.retain(|row| scope.matches(row));
+                }
+                self.attach_relations(tx, &mut related, target, child_tree, tenant_id, scopes)
                     .await?;
 
                 for row in rows.iter_mut() {
@@ -1408,6 +1439,9 @@ impl<S: RecordStore> RecordService<S> {
         else {
             return Ok(None);
         };
+        if !self.owns(schema, &current, opts).await? {
+            return Ok(None);
+        }
 
         if let Some(expected) = expected_version {
             ensure_version_matches(&current, schema, expected)?;
@@ -1475,6 +1509,9 @@ impl<S: RecordStore> RecordService<S> {
                 .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, id))?;
+            if !self.owns(&schema, &existing, opts).await? {
+                return Err(not_found_error(&schema.name, id));
+            }
             let trashed = existing.get("deleted_at").is_some_and(|v| !v.is_null());
             if !trashed {
                 return Err(SpApiError::new(
@@ -1549,8 +1586,9 @@ impl<S: RecordStore> RecordService<S> {
                 .store
                 .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
                 .await?;
-            if existing.is_none() {
-                return Err(not_found_error(&schema.name, id));
+            match existing {
+                Some(row) if self.owns(&schema, &row, opts).await? => {}
+                _ => return Err(not_found_error(&schema.name, id)),
             }
 
             for trigger in self.triggers.for_table(&schema.name) {
@@ -1662,6 +1700,11 @@ impl<S: RecordStore> RecordService<S> {
         let mut data = RecordPayloadExtractor::extract(item, schema, WriteAction::Upsert, opts)?;
         self.validator
             .validate(&data, schema, WriteAction::Upsert)?;
+        let scope = self.own_scope(schema, opts).await?;
+        if let Some(scope) = &scope {
+            self.assert_no_foreign_matches(tx, schema, &data, conflict_keys, scope)
+                .await?;
+        }
 
         let existing = self
             .store
@@ -1689,6 +1732,9 @@ impl<S: RecordStore> RecordService<S> {
             }
             (updated, false)
         } else {
+            if let Some(scope) = scope.as_ref().filter(|s| s.is_audit_column()) {
+                data.insert(scope.column.clone(), scope.owner_value());
+            }
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.before_create(&schema.name, &mut data).await?;
             }
@@ -1795,6 +1841,9 @@ impl<S: RecordStore> RecordService<S> {
         else {
             return Ok(None);
         };
+        if !self.owns(schema, &current, opts).await? {
+            return Ok(None);
+        }
 
         if let Some(ref expected) = expected_version {
             ensure_version_matches(&current, schema, expected)?;
@@ -1854,6 +1903,15 @@ impl<S: RecordStore> RecordService<S> {
             } = NestedWritePlan::extract(payload, schema)?;
             let mut data =
                 RecordPayloadExtractor::extract(parent_payload, schema, WriteAction::Create, opts)?;
+            // A restricted caller's row is stamped as its own when the owner column is a
+            // create-audit column (PHP stamps `created_by` / `created_by_id` on create).
+            if let Some(scope) = self
+                .own_scope(schema, opts)
+                .await?
+                .filter(OwnRecordsScope::is_audit_column)
+            {
+                data.insert(scope.column.clone(), scope.owner_value());
+            }
             self.validator
                 .validate(&data, schema, WriteAction::Create)?;
 
@@ -2020,6 +2078,113 @@ impl<S: RecordStore> RecordService<S> {
                 opts.tenant_id.as_deref(),
             )
             .await
+    }
+
+    /// For HTTP callers ([`WriteOptions::enforce_access`]): the caller's own-records
+    /// restriction on `schema` (see [`AccessControl::own_records_scope`]). Trusted calls are
+    /// never restricted.
+    async fn own_scope(
+        &self,
+        schema: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<Option<OwnRecordsScope>, SpApiError> {
+        if !opts.enforce_access {
+            return Ok(None);
+        }
+        let principal = Self::access_principal(opts);
+        self.access
+            .own_records_scope(schema, principal.as_ref(), opts.tenant_id.as_deref())
+            .await
+    }
+
+    /// Whether the caller may reach `row` of `schema` under its own-records restriction.
+    async fn owns(
+        &self,
+        schema: &TableSchema,
+        row: &Value,
+        opts: &WriteOptions,
+    ) -> Result<bool, SpApiError> {
+        Ok(self
+            .own_scope(schema, opts)
+            .await?
+            .is_none_or(|scope| scope.matches(row)))
+    }
+
+    /// The restrictions a list read needs: the root table, every relation target (relation
+    /// filters) and every included table, at every depth.
+    async fn own_scopes(
+        &self,
+        schema: &TableSchema,
+        tree: &SelectTree,
+        opts: &WriteOptions,
+    ) -> Result<OwnRecordsScopes, SpApiError> {
+        let mut scopes = OwnRecordsScopes::default();
+        if !opts.enforce_access {
+            return Ok(scopes);
+        }
+        let mut tables: Vec<&str> = vec![schema.name.as_str()];
+        tables.extend(schema.relations.values().map(|r| r.target_table.as_str()));
+        let mut pending: Vec<(&SelectTree, &TableSchema)> = vec![(tree, schema)];
+        while let Some((tree, parent)) = pending.pop() {
+            for (name, child) in &tree.relations {
+                let Some(relation) = parent.relations.get(name) else {
+                    continue;
+                };
+                let Ok(target) = self.registry.get(&relation.target_table) else {
+                    continue;
+                };
+                tables.push(target.name.as_str());
+                pending.push((child, target));
+            }
+        }
+        tables.sort_unstable();
+        tables.dedup();
+        for table in tables {
+            let Ok(target) = self.registry.get(table) else {
+                continue;
+            };
+            if let Some(scope) = self.own_scope(target, opts).await? {
+                scopes.insert(scope);
+            }
+        }
+        Ok(scopes)
+    }
+
+    /// PHP `OwnRecordsScope::assertNoForeignMatches`: an upsert cannot carry the owner filter
+    /// on its conflict branch, so an item whose primary key or conflict keys (every value
+    /// present and non-null) match a row the caller does not own, in any tenant, trashed or
+    /// not, is refused with `403` / `10008`.
+    async fn assert_no_foreign_matches(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        data: &Map<String, Value>,
+        conflict_keys: &[String],
+        scope: &OwnRecordsScope,
+    ) -> Result<(), SpApiError> {
+        let pk = std::slice::from_ref(&schema.primary_key);
+        let mut key_sets: Vec<&[String]> = Vec::with_capacity(2);
+        if !conflict_keys.is_empty() && conflict_keys != pk {
+            key_sets.push(conflict_keys);
+        }
+        key_sets.push(pk);
+        for keys in key_sets {
+            if keys.iter().any(|k| data.get(k).is_none_or(Value::is_null)) {
+                continue;
+            }
+            let found = if keys == pk {
+                let id = &data[&schema.primary_key];
+                self.store.find_by_id(tx, schema, id, None, true).await?
+            } else {
+                self.store
+                    .find_by_keys(tx, schema, data, keys, None)
+                    .await?
+            };
+            if found.is_some_and(|row| !scope.matches(&row)) {
+                return Err(forbidden());
+            }
+        }
+        Ok(())
     }
 
     /// For HTTP callers: every included relation's table (at every depth) must allow `read`

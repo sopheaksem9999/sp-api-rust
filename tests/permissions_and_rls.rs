@@ -1185,3 +1185,1055 @@ async fn included_relations_need_read_on_their_table() {
     res.assert_ok();
     assert!(res.text().contains("classified"));
 }
+
+// ===========================================================================
+// SPAPI-31 Task 2: own-records scope (`viewOwn:{pms_name}`), PostgreSQL tenant context
+// and the RLS inspector.
+// ===========================================================================
+
+mod own_records_and_rls {
+    use super::*;
+
+    use sp_api_rust::auth::own_records::{
+        OwnRecordsConfig, OwnRecordsScope, OwnRecordsScopes, resolve_owner_column,
+        view_own_permissions,
+    };
+    use sp_api_rust::auth::rls::{PgRlsInspector, TENANT_ISOLATION_POLICY};
+    use sp_api_rust::helpers::paginate_query_scoped;
+    use sp_api_rust::http::middleware::pg_tenant::{
+        PgTenantContext, PgTenantContextMiddleware, PgTenantContextMode, PgTenantContextOutcome,
+        PgTenantContextState, prepare_tenant_context, tenant_context_statement,
+    };
+    use sp_api_rust::query::aggregates::compile_aggregate_select;
+    use sp_api_rust::query::catalog::DbDialect;
+    use sp_api_rust::query::compiler::BindValue;
+    use sp_api_rust::query::cursor::CursorOptions;
+    use sp_api_rust::query::relations::RelationLoader;
+    use sp_api_rust::query::select::SelectTree;
+    use sp_api_rust::schema::TableRegistry;
+
+    fn tasks() -> TableSchema {
+        TableSchema::new("tasks")
+            .pms_name("task")
+            .soft_deletes(true)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("title", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("project_id", ColumnType::Integer).nullable(true))
+            .column(ColumnDef::new("created_by", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("deleted_at", ColumnType::DateTime).nullable(true))
+    }
+
+    fn projects() -> TableSchema {
+        TableSchema::new("projects")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true))
+            .relation(RelationDef::new(
+                "tasks",
+                RelationKind::HasMany,
+                "tasks",
+                "project_id",
+                "id",
+            ))
+    }
+
+    fn registry() -> TableRegistry {
+        let mut reg = TableRegistry::default();
+        reg.register_table(tasks());
+        reg.register_table(projects());
+        reg
+    }
+
+    const TASK_ACTIONS: [&str; 6] = [
+        "view:task",
+        "create:task",
+        "update:task",
+        "delete:task",
+        "restore:task",
+        "force_delete:task",
+    ];
+
+    /// `member` may do everything on tasks but only on its own rows (`viewOwn:task`);
+    /// `boss` may do everything on every row.
+    fn task_access() -> AccessControl {
+        let store = Arc::new(InMemoryPermissionStore::new());
+        for perm in TASK_ACTIONS {
+            store.grant("member", perm);
+            store.grant("boss", perm);
+        }
+        store.grant("member", "viewOwn:task");
+        store.assign_role("u-1", "member");
+        store.assign_role("u-2", "member");
+        store.assign_role("boss", "boss");
+        AccessControl::new().with_permission_service(PermissionService::new(store))
+    }
+
+    // -----------------------------------------------------------------------
+    // Pure resolution
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn owner_column_resolution_follows_php_order() {
+        let defaults = OwnRecordsConfig::default();
+        assert_eq!(defaults.permission_prefix, "viewOwn");
+        assert_eq!(defaults.owner_columns, vec!["created_by_id", "created_by"]);
+
+        // Fallback list: the first column the table declares.
+        assert_eq!(
+            resolve_owner_column(&tasks(), &defaults.owner_columns).as_deref(),
+            Some("created_by")
+        );
+        let both = tasks().column(ColumnDef::new("created_by_id", ColumnType::String));
+        assert_eq!(
+            resolve_owner_column(&both, &defaults.owner_columns).as_deref(),
+            Some("created_by_id")
+        );
+        // The table's explicit owner column wins, when declared.
+        let explicit = tasks()
+            .column(ColumnDef::new("user_id", ColumnType::BigInt))
+            .owner_column("user_id");
+        assert_eq!(
+            resolve_owner_column(&explicit, &defaults.owner_columns).as_deref(),
+            Some("user_id")
+        );
+        // An undeclared or blank explicit column falls through to the list.
+        let undeclared = tasks().owner_column("missing");
+        assert_eq!(
+            resolve_owner_column(&undeclared, &defaults.owner_columns).as_deref(),
+            Some("created_by")
+        );
+        let blank = tasks().owner_column("  ");
+        assert_eq!(
+            resolve_owner_column(&blank, &defaults.owner_columns).as_deref(),
+            Some("created_by")
+        );
+        // Nothing declared: no restriction.
+        assert_eq!(
+            resolve_owner_column(&invoices(), &defaults.owner_columns),
+            None
+        );
+
+        assert_eq!(
+            view_own_permissions(&tasks(), "viewOwn", ":"),
+            vec!["viewOwn:task".to_owned()]
+        );
+        assert_eq!(
+            view_own_permissions(&tasks().pms_names(["task", " ", "job "]), "viewOwn", "_"),
+            vec!["viewOwn_task".to_owned(), "viewOwn_job".to_owned()]
+        );
+        assert!(view_own_permissions(&projects(), "viewOwn", ":").is_empty());
+        assert!(view_own_permissions(&tasks(), "", ":").is_empty());
+    }
+
+    #[laravel::test]
+    async fn view_own_permission_restricts_and_super_admin_bypasses() {
+        let access = task_access();
+        let schema = tasks();
+        let u1 = principal("u-1");
+
+        let scope = access
+            .own_records_scope(&schema, Some(&u1), None)
+            .await
+            .unwrap()
+            .expect("member holds viewOwn:task");
+        assert_eq!(scope.table, "tasks");
+        assert_eq!(scope.column, "created_by");
+        assert_eq!(scope.owner_id, "u-1");
+
+        // Holding the full permission alone does not restrict.
+        assert_eq!(
+            access
+                .own_records_scope(&schema, Some(&principal("boss")), None)
+                .await
+                .unwrap(),
+            None
+        );
+        // Anonymous callers and tables without pms_name are never restricted.
+        assert_eq!(
+            access.own_records_scope(&schema, None, None).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            access
+                .own_records_scope(&projects(), Some(&u1), None)
+                .await
+                .unwrap(),
+            None
+        );
+        // A table that declares no owner column is not restricted.
+        assert_eq!(
+            access
+                .own_records_scope(&invoices().pms_name("task"), Some(&u1), None)
+                .await
+                .unwrap(),
+            None
+        );
+        // A super admin is never restricted.
+        let admin = task_access().with_super_admin(|p: &AuthenticatedPrincipal| p.id == "u-1");
+        assert_eq!(
+            admin
+                .own_records_scope(&schema, Some(&u1), None)
+                .await
+                .unwrap(),
+            None
+        );
+        // An empty prefix switches the feature off.
+        let off = task_access().with_own_records(OwnRecordsConfig {
+            permission_prefix: String::new(),
+            ..OwnRecordsConfig::default()
+        });
+        assert_eq!(
+            off.own_records_scope(&schema, Some(&u1), None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A custom authorizer is asked with the `view_own` action; the permission service
+        // and policies are consulted too (viewOwn only narrows, PHP ORs Gate in).
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let custom = AccessControl::new().with_authorizer(
+            move |_p: &AuthenticatedPrincipal, perm: &str, _t: &str, action: Action| {
+                log.lock().unwrap().push((perm.to_owned(), action));
+                perm == "viewOwn:task"
+            },
+        );
+        assert!(
+            custom
+                .own_records_scope(&schema, Some(&u1), None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("viewOwn:task".to_owned(), Action::ViewOwn)]
+        );
+        let via_policy = AccessControl::new()
+            .with_authorizer(|_: &AuthenticatedPrincipal, _: &str, _: &str, _: Action| false)
+            .with_policy(
+                "tasks",
+                |_: &AuthenticatedPrincipal, perm: &str, _: &str, _: Action| perm == "viewOwn:task",
+            );
+        assert!(
+            via_policy
+                .own_records_scope(&schema, Some(&u1), None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn scope_matches_rows_and_binds_typed_owner_values() {
+        let scope = OwnRecordsScope::new("tasks", "created_by", "u-1", Some(ColumnType::String));
+        assert!(scope.matches(&json!({"created_by": "u-1"})));
+        assert!(!scope.matches(&json!({"created_by": "u-2"})));
+        assert!(!scope.matches(&json!({"created_by": null})));
+        assert!(!scope.matches(&json!({"title": "no owner"})));
+        assert_eq!(scope.bind_value(), BindValue::String("u-1".into()));
+        assert_eq!(scope.owner_value(), json!("u-1"));
+
+        let numeric = OwnRecordsScope::new("tasks", "user_id", "7", Some(ColumnType::BigInt));
+        assert!(numeric.matches(&json!({"user_id": 7})));
+        assert!(numeric.matches(&json!({"user_id": "7"})));
+        assert!(!numeric.matches(&json!({"user_id": 8})));
+        assert_eq!(numeric.bind_value(), BindValue::Int(7));
+        assert_eq!(numeric.owner_value(), json!(7));
+
+        let pg = numeric.sql_condition(Some("t"), DbDialect::Postgres, 2);
+        assert_eq!(pg.sql, "t.user_id = $3");
+        assert_eq!(pg.binds, vec![BindValue::Int(7)]);
+        let lite = scope.sql_condition(None, DbDialect::Sqlite, 0);
+        assert_eq!(lite.sql, "created_by = ?");
+    }
+
+    #[test]
+    fn scope_compiles_into_list_aggregate_relation_filter_and_include_sql() {
+        let reg = registry();
+        let mut scopes = OwnRecordsScopes::default();
+        scopes.insert(OwnRecordsScope::new(
+            "tasks",
+            "created_by",
+            "u-1",
+            Some(ColumnType::String),
+        ));
+
+        // The list read of an owner-scoped table: the owner clause is ANDed after the
+        // request filter, its placeholder renumbered.
+        let plan = paginate_query_scoped(
+            &[("title", "eq.a"), ("aggregate", "count")],
+            &tasks(),
+            Some(&reg),
+            DbDialect::Postgres,
+            3,
+            false,
+            None,
+            &CursorOptions::default(),
+            Some(&scopes),
+        )
+        .unwrap();
+        let list_where = plan.list_query.where_clause.as_ref().unwrap();
+        assert!(
+            list_where.sql.contains("created_by = $2"),
+            "{}",
+            list_where.sql
+        );
+        assert_eq!(list_where.binds[1], BindValue::String("u-1".into()));
+        assert_eq!(
+            plan.list_query
+                .own_records
+                .as_ref()
+                .map(|s| s.column.as_str()),
+            Some("created_by")
+        );
+        let full = plan.where_clause.as_ref().unwrap();
+        assert!(full.sql.contains("created_by = $2"), "{}", full.sql);
+
+        // Aggregates read through the same WHERE.
+        let agg = compile_aggregate_select(
+            plan.list_query.aggregate.as_ref().unwrap(),
+            "tasks",
+            plan.list_query.where_clause.as_ref(),
+            DbDialect::Postgres,
+        );
+        assert!(agg.sql.contains("created_by = $2"), "{}", agg.sql);
+
+        // A relation filter into an owner-scoped table sees only the caller's rows.
+        let plan = paginate_query_scoped(
+            &[("tasks.title", "eq.a")],
+            &projects(),
+            Some(&reg),
+            DbDialect::Postgres,
+            3,
+            false,
+            None,
+            &CursorOptions::default(),
+            Some(&scopes),
+        )
+        .unwrap();
+        let sql = &plan.list_query.where_clause.as_ref().unwrap().sql;
+        assert!(
+            sql.contains("EXISTS (SELECT 1 FROM tasks AS _rel_tasks"),
+            "{sql}"
+        );
+        assert!(sql.contains("_rel_tasks.created_by = $2"), "{sql}");
+        assert_eq!(
+            plan.list_query.own_records, None,
+            "projects is unrestricted"
+        );
+
+        // Unscoped callers keep the exact SQL they had before.
+        let plain = paginate_query_scoped(
+            &[("title", "eq.a")],
+            &tasks(),
+            Some(&reg),
+            DbDialect::Postgres,
+            3,
+            false,
+            None,
+            &CursorOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !plain
+                .list_query
+                .where_clause
+                .as_ref()
+                .unwrap()
+                .sql
+                .contains("created_by")
+        );
+
+        // Included rows of an owner-scoped table.
+        let rel = &projects().relations["tasks"];
+        let tree = SelectTree {
+            include_all: true,
+            ..SelectTree::default()
+        };
+        let batch = RelationLoader::compile_batch_query_scoped(
+            rel,
+            &tasks(),
+            &tree,
+            &[BindValue::Int(1), BindValue::Int(2)],
+            DbDialect::Postgres,
+            None,
+            scopes.get("tasks"),
+        )
+        .unwrap();
+        assert!(batch.sql.contains("created_by = $3"), "{}", batch.sql);
+        assert_eq!(batch.binds[2], BindValue::String("u-1".into()));
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTP (in-memory store)
+    // -----------------------------------------------------------------------
+
+    fn own_app(access: AccessControl) -> Application {
+        use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+        use sp_api_rust::http::middleware::RequestIdMiddleware;
+        use sp_api_rust::http::router::register_api_routes;
+        use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
+
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(move |providers| {
+                providers.add(SpApiRustServiceProvider::new(move |reg| {
+                    reg.register_table(tasks());
+                    reg.register_table(projects());
+                    reg.access_control(access);
+                }));
+            })
+            .with_middleware(|middleware, _| {
+                middleware.append(RequestIdMiddleware);
+                middleware.append(TestAuthMiddleware);
+                middleware.append(PackageEnvelopeErrorMiddleware);
+            })
+            .with_routing(|routing, config| {
+                let cfg = config.section::<SpRecordConfig>().clone();
+                routing.routes(move |route| register_api_routes(route, &cfg));
+            })
+            .create()
+    }
+
+    async fn create_task(app: &Application, who: &str, body: serde_json::Value) -> i64 {
+        let res = app
+            .post("/api/v1/tasks")
+            .header("X-Test-Principal", who)
+            .json(body)
+            .await;
+        res.assert_status(201);
+        res.json()["data"]["id"].as_i64().expect("id")
+    }
+
+    fn ids(res: &laravel::testing::TestResponse) -> Vec<i64> {
+        let body = res.json();
+        let mut out: Vec<i64> = body["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{body}"))
+            .iter()
+            .filter_map(|r| r["id"].as_i64())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    async fn task_title(app: &Application, id: i64) -> serde_json::Value {
+        let res = app
+            .get(format!("/api/v1/tasks?trashed=with&id=eq.{id}"))
+            .header("X-Test-Principal", "boss")
+            .await;
+        res.json()["data"][0]["title"].clone()
+    }
+
+    #[laravel::test]
+    async fn view_own_callers_only_reach_their_own_rows_on_every_record_route() {
+        let app = own_app(task_access());
+        // Creates stamp the owner column with the caller (created_by is not client data).
+        let mine = create_task(&app, "u-1", json!({"title": "mine", "created_by": "u-2"})).await;
+        let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
+        let res = app
+            .get(format!("/api/v1/tasks/{mine}"))
+            .header("X-Test-Principal", "boss")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["created_by"], "u-1");
+
+        // List, total and every filter only ever see the caller's rows.
+        for url in [
+            "/api/v1/tasks".to_owned(),
+            "/api/v1/tasks?created_by=eq.u-2".to_owned(),
+            format!("/api/v1/tasks?id=eq.{theirs}"),
+            "/api/v1/tasks?or=(title.eq.theirs,title.eq.mine)".to_owned(),
+            "/api/v1/tasks?trashed=with&total=1".to_owned(),
+            "/api/v1/tasks?per_page=1&cursor=0".to_owned(),
+        ] {
+            let res = app.get(&url).header("X-Test-Principal", "u-1").await;
+            assert_eq!(res.status().as_u16(), 200, "{url}: {}", res.json());
+            let got = ids(&res);
+            assert!(!got.contains(&theirs), "{url}: {}", res.json());
+        }
+        let res = app
+            .get("/api/v1/tasks?total=1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_eq!(ids(&res), vec![mine]);
+        assert_eq!(res.json()["meta"]["total"], 1, "{}", res.json());
+        // A cursor taken from an unrestricted page cannot reach a foreign row either way.
+        let page = app
+            .get("/api/v1/tasks?per_page=1")
+            .header("X-Test-Principal", "boss")
+            .await
+            .json();
+        let cursor = page["meta"]["next_cursor"]
+            .as_str()
+            .expect("next cursor")
+            .to_owned();
+        for direction in ["next", "prev"] {
+            let res = app
+                .get(format!(
+                    "/api/v1/tasks?per_page=5&direction={direction}&cursor={cursor}"
+                ))
+                .header("X-Test-Principal", "u-1")
+                .await;
+            assert_eq!(res.status().as_u16(), 200, "{}", res.json());
+            assert!(!ids(&res).contains(&theirs), "{}", res.json());
+        }
+
+        // The unrestricted caller sees both.
+        let res = app
+            .get("/api/v1/tasks")
+            .header("X-Test-Principal", "boss")
+            .await;
+        assert_eq!(ids(&res), {
+            let mut v = vec![mine, theirs];
+            v.sort_unstable();
+            v
+        });
+
+        // By-id reads and writes on a foreign row answer 404, as if it did not exist.
+        let foreign = format!("/api/v1/tasks/{theirs}");
+        assert_error(
+            &app.get(&foreign).header("X-Test-Principal", "u-1").await,
+            404,
+            10009,
+        );
+        assert_error(
+            &app.put(&foreign)
+                .header("X-Test-Principal", "u-1")
+                .json(json!({"title": "hijacked"}))
+                .await,
+            404,
+            10009,
+        );
+        assert_error(
+            &app.patch(&foreign)
+                .header("X-Test-Principal", "u-1")
+                .json(json!({"title": "hijacked"}))
+                .await,
+            404,
+            10009,
+        );
+        assert_error(
+            &app.delete(&foreign).header("X-Test-Principal", "u-1").await,
+            404,
+            10009,
+        );
+        assert_eq!(task_title(&app, theirs).await, "theirs");
+
+        // Restore and force-delete of a foreign trashed row: 404 too.
+        app.delete(&foreign)
+            .header("X-Test-Principal", "boss")
+            .await
+            .assert_ok();
+        assert_error(
+            &app.post(format!("{foreign}/restore"))
+                .header("X-Test-Principal", "u-1")
+                .await,
+            404,
+            10009,
+        );
+        assert_error(
+            &app.delete(format!("{foreign}/force"))
+                .header("X-Test-Principal", "u-1")
+                .await,
+            404,
+            10009,
+        );
+        assert_eq!(task_title(&app, theirs).await, "theirs", "still there");
+
+        // The caller's own row works on every route.
+        let own = format!("/api/v1/tasks/{mine}");
+        app.get(&own)
+            .header("X-Test-Principal", "u-1")
+            .await
+            .assert_ok();
+        app.patch(&own)
+            .header("X-Test-Principal", "u-1")
+            .json(json!({"title": "mine 2"}))
+            .await
+            .assert_ok();
+        app.delete(&own)
+            .header("X-Test-Principal", "u-1")
+            .await
+            .assert_ok();
+        app.post(format!("{own}/restore"))
+            .header("X-Test-Principal", "u-1")
+            .await
+            .assert_ok();
+    }
+
+    #[laravel::test]
+    async fn upsert_cannot_take_over_a_foreign_row() {
+        let app = own_app(task_access());
+        let mine = create_task(&app, "u-1", json!({"title": "mine"})).await;
+        let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
+
+        // Matching a foreign row by primary key: 403, nothing written.
+        assert_error(
+            &app.post("/api/v1/tasks/upsert")
+                .header("X-Test-Principal", "u-1")
+                .json(json!({"id": theirs, "title": "hijacked"}))
+                .await,
+            403,
+            10008,
+        );
+        // Matching on another unique key (conflict_keys) is probed too.
+        assert_error(
+            &app.post("/api/v1/tasks/upsert")
+                .header("X-Test-Principal", "u-1")
+                .json(json!({
+                    "records": [{"title": "theirs", "project_id": 5}],
+                    "conflict_keys": ["title"]
+                }))
+                .await,
+            403,
+            10008,
+        );
+        assert_eq!(task_title(&app, theirs).await, "theirs");
+
+        // The caller's own row upserts; a new row is created and stamped.
+        let res = app
+            .post("/api/v1/tasks/upsert")
+            .header("X-Test-Principal", "u-1")
+            .json(json!([{"id": mine, "title": "mine 2"}, {"title": "fresh"}]))
+            .await;
+        res.assert_ok();
+        assert_eq!(task_title(&app, mine).await, "mine 2");
+        let fresh = res.json()["data"][1]["id"].as_i64().unwrap();
+        let res = app
+            .get(format!("/api/v1/tasks/{fresh}"))
+            .header("X-Test-Principal", "u-1")
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["data"]["created_by"], "u-1");
+
+        // The unrestricted caller may upsert any row.
+        app.post("/api/v1/tasks/upsert")
+            .header("X-Test-Principal", "boss")
+            .json(json!({"id": theirs, "title": "boss edit"}))
+            .await
+            .assert_ok();
+        assert_eq!(task_title(&app, theirs).await, "boss edit");
+    }
+
+    #[cfg(feature = "bulk")]
+    #[laravel::test]
+    async fn bulk_routes_only_touch_the_callers_rows() {
+        let app = own_app(task_access());
+        let mine = create_task(&app, "u-1", json!({"title": "mine"})).await;
+        let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
+
+        // bulk/update on a foreign id fails the batch as a missing record.
+        let res = app
+            .post("/api/v1/tasks/bulk/update")
+            .header("X-Test-Principal", "u-1")
+            .json(json!([{"id": mine, "title": "m"}, {"id": theirs, "title": "x"}]))
+            .await;
+        assert_error(&res, 422, 10004);
+        assert_eq!(task_title(&app, theirs).await, "theirs");
+        assert_eq!(task_title(&app, mine).await, "mine", "rolled back");
+
+        // bulk/delete skips foreign ids.
+        let res = app
+            .post("/api/v1/tasks/bulk/delete")
+            .header("X-Test-Principal", "u-1")
+            .json(json!([theirs]))
+            .await;
+        res.assert_ok();
+        assert_eq!(res.json()["meta"]["affected"], 0, "{}", res.json());
+        assert_eq!(task_title(&app, theirs).await, "theirs");
+
+        // bulk/upsert matching a foreign row: 403.
+        assert_error(
+            &app.post("/api/v1/tasks/bulk/upsert?match_on=title")
+                .header("X-Test-Principal", "u-1")
+                .json(json!([{"title": "theirs", "project_id": 1}]))
+                .await,
+            403,
+            10008,
+        );
+
+        // Mixed bulk: a foreign update is a missing record (skipped), nothing written.
+        let res = app
+            .post("/api/v1/tasks/bulk")
+            .header("X-Test-Principal", "u-1")
+            .json(json!([{"id": theirs, "title": "x"}]))
+            .await;
+        assert_eq!(res.json()["meta"]["affected"], 0, "{}", res.json());
+        assert_eq!(task_title(&app, theirs).await, "theirs");
+
+        // bulk/create stamps the owner column.
+        let res = app
+            .post("/api/v1/tasks/bulk/create")
+            .header("X-Test-Principal", "u-1")
+            .json(json!([{"title": "b1"}]))
+            .await;
+        res.assert_ok();
+        let res = app
+            .get("/api/v1/tasks?title=eq.b1")
+            .header("X-Test-Principal", "u-1")
+            .await;
+        assert_eq!(res.json()["data"][0]["created_by"], "u-1", "{}", res.json());
+    }
+
+    #[laravel::test]
+    async fn included_rows_of_an_owner_scoped_table_are_scoped_too() {
+        let app = own_app(task_access());
+        let res = app
+            .post("/api/v1/projects")
+            .header("X-Test-Principal", "boss")
+            .json(json!({"name": "p"}))
+            .await;
+        res.assert_status(201);
+        let project = res.json()["data"]["id"].as_i64().unwrap();
+        let mine = create_task(&app, "u-1", json!({"title": "mine", "project_id": project})).await;
+        let theirs = create_task(
+            &app,
+            "u-2",
+            json!({"title": "theirs", "project_id": project}),
+        )
+        .await;
+
+        for url in [
+            "/api/v1/projects?select=*,tasks(*)",
+            "/api/v1/projects?with=tasks",
+        ] {
+            let res = app.get(url).header("X-Test-Principal", "u-1").await;
+            res.assert_ok();
+            let tasks: Vec<i64> = res.json()["data"][0]["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", res.json()))
+                .iter()
+                .filter_map(|t| t["id"].as_i64())
+                .collect();
+            assert_eq!(tasks, vec![mine], "{url}");
+            assert!(!res.text().contains("theirs"), "{url}");
+        }
+        let res = app
+            .get("/api/v1/projects?select=*,tasks(*)")
+            .header("X-Test-Principal", "boss")
+            .await;
+        assert_eq!(res.json()["data"][0]["tasks"].as_array().unwrap().len(), 2);
+        let _ = theirs;
+    }
+
+    #[laravel::test]
+    async fn trusted_service_calls_are_not_owner_scoped() {
+        use sp_api_rust::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
+        use sp_api_rust::crud::validation::WriteOptions;
+        let app = own_app(task_access());
+        let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
+        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let trusted = WriteOptions {
+            actor_id: Some("u-1".into()),
+            ..WriteOptions::default()
+        };
+        service
+            .show("tasks", &json!(theirs), &trusted, false)
+            .await
+            .expect("trusted reads are unscoped");
+        let page = service
+            .list("tasks", &[], &trusted, &ListOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // PostgreSQL tenant context
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tenant_context_modes_and_statements_follow_php() {
+        assert_eq!(
+            PgTenantContextMode::parse("session"),
+            PgTenantContextMode::Session
+        );
+        assert_eq!(
+            PgTenantContextMode::parse("session_once"),
+            PgTenantContextMode::SessionOnce
+        );
+        assert_eq!(
+            PgTenantContextMode::parse("transaction_local"),
+            PgTenantContextMode::TransactionLocal
+        );
+        assert_eq!(PgTenantContextMode::parse("off"), PgTenantContextMode::Off);
+        // Unknown values fall back to `session`, as PHP does.
+        assert_eq!(
+            PgTenantContextMode::parse("bogus"),
+            PgTenantContextMode::Session
+        );
+        assert_eq!(PgTenantContextMode::default(), PgTenantContextMode::Session);
+
+        let local =
+            tenant_context_statement(PgTenantContextMode::TransactionLocal, Some("t-1")).unwrap();
+        assert_eq!(local.sql, "SELECT set_config($1, $2, true)");
+        assert_eq!(
+            local.binds,
+            vec![
+                BindValue::String("app.tenant_id".into()),
+                BindValue::String("t-1".into())
+            ]
+        );
+        let local_none =
+            tenant_context_statement(PgTenantContextMode::TransactionLocal, None).unwrap();
+        assert_eq!(local_none.binds[1], BindValue::Null);
+
+        for mode in [
+            PgTenantContextMode::Session,
+            PgTenantContextMode::SessionOnce,
+        ] {
+            let session = tenant_context_statement(mode, Some("t-1")).unwrap();
+            assert_eq!(session.sql, "SELECT set_config($1, $2, false)");
+            assert_eq!(session.binds[1], BindValue::String("t-1".into()));
+            // No tenant clears the setting (PHP `SET SESSION app.tenant_id = NULL`).
+            let cleared = tenant_context_statement(mode, Some("")).unwrap();
+            assert_eq!(cleared.binds[1], BindValue::Null);
+        }
+        assert_eq!(
+            tenant_context_statement(PgTenantContextMode::Off, Some("t")),
+            None
+        );
+    }
+
+    #[test]
+    fn prepare_tenant_context_skips_off_other_drivers_and_duplicates() {
+        let mut state = PgTenantContextState::default();
+        assert_eq!(
+            prepare_tenant_context(
+                PgTenantContextMode::Off,
+                DbDialect::Postgres,
+                Some("t-1"),
+                &mut state
+            ),
+            PgTenantContextOutcome::SkippedOff
+        );
+        assert_eq!(
+            prepare_tenant_context(
+                PgTenantContextMode::Session,
+                DbDialect::Sqlite,
+                Some("t-1"),
+                &mut state
+            ),
+            PgTenantContextOutcome::SkippedDriver
+        );
+        let PgTenantContextOutcome::Set(ctx) = prepare_tenant_context(
+            PgTenantContextMode::SessionOnce,
+            DbDialect::Postgres,
+            Some("t-1"),
+            &mut state,
+        ) else {
+            panic!("expected a context");
+        };
+        assert_eq!(ctx.tenant_id.as_deref(), Some("t-1"));
+        assert_eq!(ctx.mode, PgTenantContextMode::SessionOnce);
+        assert_eq!(
+            prepare_tenant_context(
+                PgTenantContextMode::SessionOnce,
+                DbDialect::Postgres,
+                Some("t-1"),
+                &mut state
+            ),
+            PgTenantContextOutcome::SkippedDuplicate
+        );
+        // `session` mode re-applies every time (PHP only dedupes session_once and
+        // transaction_local); another tenant is a new context.
+        assert!(matches!(
+            prepare_tenant_context(
+                PgTenantContextMode::Session,
+                DbDialect::Postgres,
+                Some("t-1"),
+                &mut state
+            ),
+            PgTenantContextOutcome::Set(_)
+        ));
+        assert!(matches!(
+            prepare_tenant_context(
+                PgTenantContextMode::Session,
+                DbDialect::Postgres,
+                Some("t-1"),
+                &mut state
+            ),
+            PgTenantContextOutcome::Set(_)
+        ));
+        assert!(matches!(
+            prepare_tenant_context(
+                PgTenantContextMode::SessionOnce,
+                DbDialect::Postgres,
+                Some("t-2"),
+                &mut state
+            ),
+            PgTenantContextOutcome::Set(_)
+        ));
+        assert_eq!(state.stats.get("skipped_off"), Some(&1));
+        assert_eq!(state.stats.get("skipped_driver"), Some(&1));
+        assert_eq!(state.stats.get("skipped_duplicate"), Some(&1));
+        assert_eq!(state.stats.get("set"), Some(&4));
+    }
+
+    fn pg_app(middlewares: Vec<PgTenantContextMiddleware>) -> Application {
+        use laravel::http::Request;
+        use sp_api_rust::envelope::ApiResponse;
+
+        async fn echo(request: Request) -> ApiResponse<serde_json::Value> {
+            let ctx = request.extension::<PgTenantContext>().map(|c| {
+                json!({
+                    "mode": c.mode.as_str(),
+                    "tenant": c.tenant_id,
+                    "sql": c.statement.sql,
+                })
+            });
+            let stats = request
+                .extension::<PgTenantContextState>()
+                .map(|s| json!(s.stats))
+                .unwrap_or(json!(null));
+            ApiResponse::ok(json!({"ctx": ctx, "stats": stats}), String::new())
+        }
+
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_middleware(move |middleware, _| {
+                for mw in middlewares {
+                    middleware.append(mw);
+                }
+            })
+            .with_routing(|routing, _| {
+                routing.api(|route| {
+                    route.get("/ctx", echo);
+                });
+            })
+            .create()
+    }
+
+    #[laravel::test]
+    async fn tenant_context_middleware_attaches_the_statement_for_postgres_only() {
+        let pg = |mode| PgTenantContextMiddleware::new(mode, DbDialect::Postgres, "X-Tenant-ID");
+
+        let app = pg_app(vec![pg(PgTenantContextMode::TransactionLocal)]);
+        let body = app
+            .get("/api/ctx")
+            .header("X-Tenant-ID", "t-9")
+            .await
+            .json();
+        assert_eq!(body["data"]["ctx"]["tenant"], "t-9", "{body}");
+        assert_eq!(body["data"]["ctx"]["mode"], "transaction_local");
+        assert_eq!(
+            body["data"]["ctx"]["sql"],
+            "SELECT set_config($1, $2, true)"
+        );
+        assert_eq!(body["data"]["stats"]["set"], 1);
+
+        // No tenant header: the context clears the setting.
+        let body = app.get("/api/ctx").await.json();
+        assert_eq!(
+            body["data"]["ctx"]["tenant"],
+            serde_json::Value::Null,
+            "{body}"
+        );
+
+        // Registered twice (global + route): applied once per request and mode.
+        let app = pg_app(vec![
+            pg(PgTenantContextMode::SessionOnce),
+            pg(PgTenantContextMode::SessionOnce),
+        ]);
+        let body = app
+            .get("/api/ctx")
+            .header("X-Tenant-ID", "t-9")
+            .await
+            .json();
+        assert_eq!(body["data"]["stats"]["set"], 1, "{body}");
+        assert_eq!(body["data"]["stats"]["skipped_duplicate"], 1, "{body}");
+
+        // Off, or not Postgres: no context.
+        for mw in [
+            pg(PgTenantContextMode::Off),
+            PgTenantContextMiddleware::new(
+                PgTenantContextMode::Session,
+                DbDialect::Sqlite,
+                "X-Tenant-ID",
+            ),
+        ] {
+            let app = pg_app(vec![mw]);
+            let body = app
+                .get("/api/ctx")
+                .header("X-Tenant-ID", "t-9")
+                .await
+                .json();
+            assert_eq!(body["data"]["ctx"], serde_json::Value::Null, "{body}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // RLS inspector (`enable-pgsql-rls` / `validate`)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rls_inspector_builds_php_policies_and_reads_inspection_rows() {
+        assert_eq!(TENANT_ISOLATION_POLICY, "tenant_isolation");
+        assert_eq!(PgRlsInspector::cast_type("integer"), "bigint");
+        assert_eq!(PgRlsInspector::cast_type("bigint"), "bigint");
+        assert_eq!(PgRlsInspector::cast_type("uuid"), "uuid");
+        assert_eq!(PgRlsInspector::cast_type("string"), "text");
+        assert_eq!(PgRlsInspector::cast_type("anything"), "text");
+
+        assert_eq!(
+            PgRlsInspector::enable_statements("orders", "tenant_id", "uuid").unwrap(),
+            vec![
+                "ALTER TABLE orders ENABLE ROW LEVEL SECURITY;".to_owned(),
+                "DROP POLICY IF EXISTS tenant_isolation ON orders;".to_owned(),
+                "CREATE POLICY tenant_isolation ON orders USING (tenant_id = current_setting('app.tenant_id', true)::uuid OR current_setting('app.tenant_id', true) IS NULL);".to_owned(),
+            ]
+        );
+        // Identifiers are never spliced unchecked.
+        assert!(
+            PgRlsInspector::enable_statements("orders; DROP TABLE x", "tenant_id", "text").is_err()
+        );
+        assert!(PgRlsInspector::enable_statements("orders", "tenant_id\"", "text").is_err());
+        assert!(PgRlsInspector::enable_statements("orders", "tenant_id", "text; --").is_err());
+        assert!(PgRlsInspector::enable_statements("public.orders", "tenant_id", "text").is_ok());
+
+        // Tenant tables: tables with a tenant column; one missing it in the DB is skipped.
+        let a = TableSchema::new("zeta").tenant("tenant_id");
+        let b = TableSchema::new("alpha").tenant("tenant_id");
+        let c = TableSchema::new("plain");
+        let d = TableSchema::new("ghost").tenant("tenant_id");
+        let has_column = |table: &str, column: &str| table != "ghost" && column == "tenant_id";
+        let resolved = PgRlsInspector::resolve([&a, &b, &c, &d], &[], has_column);
+        assert_eq!(resolved.tables, vec!["alpha", "zeta"]);
+        assert_eq!(resolved.skipped, vec!["ghost"]);
+        let only = PgRlsInspector::resolve([&a, &b, &c, &d], &["zeta".to_owned()], has_column);
+        assert_eq!(only.tables, vec!["zeta"]);
+        assert!(only.skipped.is_empty());
+
+        // The coverage query (PHP `coveredTables`), Postgres placeholders.
+        let query =
+            PgRlsInspector::covered_tables_query(&["alpha".into(), "zeta".into()]).expect("query");
+        assert_eq!(
+            query.sql,
+            "SELECT v.name FROM (VALUES ($1::text), ($2::text)) AS v(name) JOIN pg_class c ON c.oid = to_regclass(v.name) WHERE c.relkind IN ('r', 'p') AND c.relrowsecurity AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = $3)"
+        );
+        assert_eq!(
+            query.binds,
+            vec![
+                BindValue::String("alpha".into()),
+                BindValue::String("zeta".into()),
+                BindValue::String("tenant_isolation".into()),
+            ]
+        );
+        assert_eq!(PgRlsInspector::covered_tables_query(&[]), None);
+
+        let covered = PgRlsInspector::parse_covered_rows(&[
+            json!({"name": "zeta"}),
+            json!({"name": "alpha"}),
+        ])
+        .unwrap();
+        assert_eq!(covered, vec!["alpha", "zeta"]);
+        assert!(PgRlsInspector::parse_covered_rows(&[json!({"nom": "x"})]).is_err());
+        assert_eq!(
+            PgRlsInspector::uncovered(&["alpha".into(), "beta".into(), "zeta".into()], &covered),
+            vec!["beta"]
+        );
+    }
+}

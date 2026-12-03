@@ -1,0 +1,190 @@
+//! Own-records scoping (PHP `Sopheak\Core\Utilities\OwnRecordsScope`).
+//!
+//! A caller who holds `{prefix}{separator}{pms_name}` (default `viewOwn:invoice`) on a table
+//! is **restricted** to the rows whose owner column holds its principal id. Holding the
+//! permission narrows access, it never widens it: the action itself still needs its normal
+//! permission (`view:invoice`, `update:invoice`, ...). A super admin is never restricted.
+//!
+//! The owner column is the table's [`TableSchema::owner_column`] when the table declares it,
+//! else the first declared column of [`OwnRecordsConfig::owner_columns`] (PHP
+//! `record.own_records_owner_columns`, default `created_by_id`, `created_by`). A table that
+//! declares none of them is not restricted.
+//!
+//! [`crate::crud::service::RecordService`] applies the scope to HTTP callers
+//! (`WriteOptions::enforce_access`) on every path PHP does: list (and its `total`,
+//! `last_cursor`, aggregates), show, update, patch, delete, restore, force delete, bulk,
+//! included relations, and relation filters (compiled SQL). Upsert refuses (`403`) an item
+//! whose primary key or conflict keys match a row the caller does not own.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::query::catalog::DbDialect;
+use crate::query::compiler::{BindValue, CompiledWhere};
+use crate::schema::{ColumnType, TableSchema};
+
+/// PHP `config('record.own_records_permission_prefix')` default.
+pub const DEFAULT_OWN_RECORDS_PREFIX: &str = "viewOwn";
+
+/// PHP `config('record.own_records_owner_columns')` default.
+pub const DEFAULT_OWNER_COLUMNS: [&str; 2] = ["created_by_id", "created_by"];
+
+/// PHP `RecordService::CREATE_AUDIT_COLUMNS`: owner columns the server stamps with the
+/// caller on create (they are never client data).
+pub const CREATE_AUDIT_COLUMNS: [&str; 2] = ["created_by", "created_by_id"];
+
+/// Own-records settings (PHP `record.own_records_*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnRecordsConfig {
+    /// Permission prefix; `viewOwn` makes `viewOwn:invoice`. Empty switches scoping off.
+    pub permission_prefix: String,
+    /// Owner-column candidates for tables without an explicit owner column, in order.
+    pub owner_columns: Vec<String>,
+}
+
+impl Default for OwnRecordsConfig {
+    fn default() -> Self {
+        Self {
+            permission_prefix: DEFAULT_OWN_RECORDS_PREFIX.to_owned(),
+            owner_columns: DEFAULT_OWNER_COLUMNS.map(str::to_owned).to_vec(),
+        }
+    }
+}
+
+/// The `viewOwn` permissions of `schema`: `{prefix}{separator}{name}` for each non-blank
+/// `pms_name` entry. Empty when the prefix is empty or the table has no `pms_name`.
+pub fn view_own_permissions(schema: &TableSchema, prefix: &str, separator: &str) -> Vec<String> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    let mut perms: Vec<String> = Vec::new();
+    for name in schema.pms_name.iter().map(|n| n.trim()) {
+        if name.is_empty() {
+            continue;
+        }
+        let perm = format!("{prefix}{separator}{name}");
+        if !perms.contains(&perm) {
+            perms.push(perm);
+        }
+    }
+    perms
+}
+
+/// The owner column of `schema` (PHP `resolveOwnerColumn`): the explicit owner column,
+/// then each of `fallbacks`; the first one the table declares wins.
+pub fn resolve_owner_column(schema: &TableSchema, fallbacks: &[String]) -> Option<String> {
+    schema
+        .owner_column
+        .iter()
+        .chain(fallbacks)
+        .map(|c| c.trim())
+        .find(|c| !c.is_empty() && schema.columns.contains_key(*c))
+        .map(str::to_owned)
+}
+
+/// A resolved restriction: rows of `table` whose `column` holds `owner_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnRecordsScope {
+    pub table: String,
+    pub column: String,
+    /// The caller's principal id.
+    pub owner_id: String,
+    /// The owner column's declared type: integer columns compare and bind as integers.
+    pub column_type: Option<ColumnType>,
+}
+
+impl OwnRecordsScope {
+    pub fn new(
+        table: impl Into<String>,
+        column: impl Into<String>,
+        owner_id: impl Into<String>,
+        column_type: Option<ColumnType>,
+    ) -> Self {
+        Self {
+            table: table.into(),
+            column: column.into(),
+            owner_id: owner_id.into(),
+            column_type,
+        }
+    }
+
+    fn integer_owner(&self) -> Option<i64> {
+        matches!(
+            self.column_type,
+            Some(ColumnType::Integer | ColumnType::BigInt)
+        )
+        .then(|| self.owner_id.parse::<i64>().ok())
+        .flatten()
+    }
+
+    /// Whether `row` belongs to the caller. A missing or `null` owner is nobody's.
+    pub fn matches(&self, row: &Value) -> bool {
+        match row.get(&self.column) {
+            Some(Value::String(s)) => *s == self.owner_id,
+            Some(Value::Number(n)) => n.to_string() == self.owner_id,
+            _ => false,
+        }
+    }
+
+    /// The owner value written to the owner column on create.
+    pub fn owner_value(&self) -> Value {
+        self.integer_owner()
+            .map_or_else(|| Value::String(self.owner_id.clone()), Value::from)
+    }
+
+    /// The owner value as a SQL bind.
+    pub fn bind_value(&self) -> BindValue {
+        self.integer_owner()
+            .map_or_else(|| BindValue::String(self.owner_id.clone()), BindValue::Int)
+    }
+
+    /// `{qualifier.}{column} = <placeholder>` (PHP `apply` / `sqlCondition`).
+    /// `binds_before` is the number of binds already placed, for Postgres `$n` numbering.
+    pub fn sql_condition(
+        &self,
+        qualifier: Option<&str>,
+        dialect: DbDialect,
+        binds_before: usize,
+    ) -> CompiledWhere {
+        let column = match qualifier {
+            Some(q) => format!("{q}.{}", self.column),
+            None => self.column.clone(),
+        };
+        let placeholder = match dialect {
+            DbDialect::Postgres => format!("${}", binds_before + 1),
+            DbDialect::Mysql | DbDialect::Sqlite => "?".to_owned(),
+        };
+        CompiledWhere {
+            sql: format!("{column} = {placeholder}"),
+            binds: vec![self.bind_value()],
+        }
+    }
+
+    /// Whether the owner column is a create-audit column the server stamps.
+    pub fn is_audit_column(&self) -> bool {
+        CREATE_AUDIT_COLUMNS.contains(&self.column.as_str())
+    }
+}
+
+/// The restrictions of one request, by table name (root, relation-filter and include
+/// targets).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnRecordsScopes {
+    scopes: BTreeMap<String, OwnRecordsScope>,
+}
+
+impl OwnRecordsScopes {
+    pub fn insert(&mut self, scope: OwnRecordsScope) -> &mut Self {
+        self.scopes.insert(scope.table.clone(), scope);
+        self
+    }
+
+    pub fn get(&self, table: &str) -> Option<&OwnRecordsScope> {
+        self.scopes.get(table)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
+    }
+}

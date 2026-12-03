@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::auth::own_records::OwnRecordsScope;
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::DbDialect;
 use crate::query::compiler::{BindValue, CompiledWhere};
@@ -68,6 +69,29 @@ impl RelationLoader {
         dialect: DbDialect,
         tenant_id: Option<&str>,
     ) -> Result<CompiledWhere, SpApiError> {
+        Self::compile_batch_query_scoped(
+            rel,
+            target_schema,
+            select,
+            parent_ids,
+            dialect,
+            tenant_id,
+            None,
+        )
+    }
+
+    /// [`Self::compile_batch_query`] restricted to the caller's own rows of the target table
+    /// when `own_records` is set (PHP `OwnRecordsScope::apply` on the eager-load query).
+    #[allow(clippy::result_large_err)]
+    pub fn compile_batch_query_scoped(
+        rel: &RelationDef,
+        target_schema: &TableSchema,
+        select: &SelectTree,
+        parent_ids: &[BindValue],
+        dialect: DbDialect,
+        tenant_id: Option<&str>,
+        own_records: Option<&OwnRecordsScope>,
+    ) -> Result<CompiledWhere, SpApiError> {
         if parent_ids.is_empty() {
             return Err(invalid_request("parent_ids cannot be empty"));
         }
@@ -118,6 +142,11 @@ impl RelationLoader {
         {
             let p = push_bind(&mut binds, BindValue::String(tid.to_owned()), dialect);
             clauses.push(format!("{tenant_col} = {p}"));
+        }
+
+        if let Some(scope) = own_records {
+            let p = push_bind(&mut binds, scope.bind_value(), dialect);
+            clauses.push(format!("{} = {p}", scope.column));
         }
 
         if target_schema.soft_deletes {

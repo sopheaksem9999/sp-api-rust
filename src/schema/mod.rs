@@ -182,6 +182,10 @@ pub struct TableSchema {
     pub can_update: bool,
     pub can_delete: bool,
     pub can_upsert: bool,
+    /// Column holding the record owner's user id for `viewOwn:{pms_name}` scoping (PHP
+    /// `RecordTableType::$ownerColumn`). `None`: the first declared column of
+    /// [`crate::auth::own_records::OwnRecordsConfig::owner_columns`] is used.
+    pub owner_column: Option<String>,
 }
 
 impl TableSchema {
@@ -209,6 +213,7 @@ impl TableSchema {
             can_update: true,
             can_delete: true,
             can_upsert: true,
+            owner_column: None,
         }
     }
 
@@ -353,6 +358,12 @@ impl TableSchema {
         self
     }
 
+    /// Sets the owner column used by own-records scoping (PHP `ownerColumn`).
+    pub fn owner_column(mut self, column: impl Into<String>) -> Self {
+        self.owner_column = Some(column.into());
+        self
+    }
+
     /// Whether `column` never leaves the API: `deleted_at`, a name in [`Self::hidden`], or a
     /// column flagged `hidden`. Such columns are stripped from responses and cannot be
     /// filtered, sorted or used as a cursor column (their values would leak through the
@@ -382,6 +393,11 @@ impl TableRegistry {
     ) -> &mut Self {
         let schema = configure(M::base_schema());
         self.register_table(schema)
+    }
+
+    /// Every registered table, by name.
+    pub fn tables(&self) -> impl Iterator<Item = &TableSchema> {
+        self.tables.values()
     }
 
     #[allow(clippy::result_large_err)]

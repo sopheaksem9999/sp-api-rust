@@ -17,7 +17,7 @@ pub mod testing;
 pub mod triggers;
 
 pub use config::{
-    SpAttachmentsConfig, SpAuditConfig, SpMcpConfig, SpPermissionsConfig, SpRecordConfig,
-    SpWebhooksConfig,
+    SpAttachmentsConfig, SpAuditConfig, SpMcpConfig, SpPermissionsConfig, SpPgsqlConfig,
+    SpRecordConfig, SpWebhooksConfig,
 };
 pub use provider::{SpApiRegistry, SpApiRustServiceProvider};

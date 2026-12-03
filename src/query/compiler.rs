@@ -1,3 +1,4 @@
+use crate::auth::own_records::OwnRecordsScopes;
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::{DbDialect, FilterOperator};
 use crate::query::parser::{FilterCondition, FilterExpr, Quantifier};
@@ -25,6 +26,10 @@ pub struct CompileContext<'a> {
     pub tenant_enabled: bool,
     pub tenant_id: Option<&'a str>,
     pub table_alias: Option<&'a str>,
+    /// The caller's own-records restrictions: a relation filter into a restricted table
+    /// only sees the caller's rows (PHP `OwnRecordsScope::apply` on the `whereHas`
+    /// subquery). `None`: unrestricted.
+    pub own_records: Option<&'a OwnRecordsScopes>,
 }
 
 struct CompilerState<'a> {
@@ -190,6 +195,15 @@ fn compile_relation_condition(
     {
         let placeholder = state.push_bind(BindValue::String(tenant_id.to_owned()));
         clauses.push(format!("{rel_alias}.{target_tenant_col} = {placeholder}"));
+    }
+
+    if let Some(scope) = state
+        .ctx
+        .own_records
+        .and_then(|scopes| scopes.get(&rel.target_table))
+    {
+        let placeholder = state.push_bind(scope.bind_value());
+        clauses.push(format!("{rel_alias}.{} = {placeholder}", scope.column));
     }
 
     Ok(format!(

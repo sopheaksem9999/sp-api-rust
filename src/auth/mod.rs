@@ -31,6 +31,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod builtin;
+pub mod own_records;
+pub mod rls;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -45,6 +47,9 @@ use serde_json::Value;
 
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::schema::{TableRegistry, TableSchema};
+
+pub use own_records::{OwnRecordsConfig, OwnRecordsScope, OwnRecordsScopes};
+pub use rls::PgRlsInspector;
 
 /// Authenticated principal placed in request extensions by an auth layer.
 /// Client-supplied headers (e.g. `X-Actor-Id`) are never trusted for identity.
@@ -76,6 +81,9 @@ pub enum Action {
     ForceDelete,
     /// Running an RPC function that names `pms_name` permissions.
     Execute,
+    /// The own-records question (`viewOwn:{pms_name}`), PHP `OwnRecordsScope::VIEW_OWN_ACTION`:
+    /// distinct from `read` so an [`Authorizer`] cannot mistake it for the read check.
+    ViewOwn,
 }
 
 impl Action {
@@ -89,6 +97,7 @@ impl Action {
             Self::Restore => "restore",
             Self::ForceDelete => "force_delete",
             Self::Execute => "execute",
+            Self::ViewOwn => "view_own",
         }
     }
 
@@ -548,6 +557,7 @@ pub struct AccessControl {
     super_admin: Option<SuperAdminCallback>,
     policies: BTreeMap<String, Arc<dyn Policy>>,
     separator: String,
+    own_records: OwnRecordsConfig,
 }
 
 impl Default for AccessControl {
@@ -564,6 +574,7 @@ impl fmt::Debug for AccessControl {
             .field("super_admin", &self.super_admin.is_some())
             .field("policies", &self.policies.keys().collect::<Vec<_>>())
             .field("separator", &self.separator)
+            .field("own_records", &self.own_records)
             .finish()
     }
 }
@@ -576,6 +587,7 @@ impl AccessControl {
             super_admin: None,
             policies: BTreeMap::new(),
             separator: DEFAULT_PERMISSION_SEPARATOR.to_owned(),
+            own_records: OwnRecordsConfig::default(),
         }
     }
 
@@ -610,6 +622,17 @@ impl AccessControl {
     pub fn with_separator(mut self, separator: impl Into<String>) -> Self {
         self.separator = separator.into();
         self
+    }
+
+    /// Own-records settings (PHP `record.own_records_permission_prefix` /
+    /// `record.own_records_owner_columns`). Default: `viewOwn`, `created_by_id`, `created_by`.
+    pub fn with_own_records(mut self, config: OwnRecordsConfig) -> Self {
+        self.own_records = config;
+        self
+    }
+
+    pub fn own_records_config(&self) -> &OwnRecordsConfig {
+        &self.own_records
     }
 
     pub fn permission_service(&self) -> Option<&PermissionService> {
@@ -685,6 +708,79 @@ impl AccessControl {
             return Ok(permissions
                 .iter()
                 .any(|perm| authorizer.authorize(principal, perm, table, action)));
+        }
+        if let Some(service) = &self.permissions
+            && service.has_any(&principal.id, tenant, permissions).await?
+        {
+            return Ok(true);
+        }
+        Ok(self.policies.get(table).is_some_and(|policy| {
+            permissions
+                .iter()
+                .any(|perm| policy.allows(principal, perm, table, action))
+        }))
+    }
+
+    /// The own-records restriction of `principal` on `schema` (PHP
+    /// `OwnRecordsScope::ownerColumn`), or `None` when none applies: no principal, a super
+    /// admin, no `pms_name`, an empty prefix, no declared owner column, or the caller does
+    /// not hold `viewOwn:{pms_name}`.
+    ///
+    /// `viewOwn` only ever narrows access, so every grant source may restrict (PHP ORs
+    /// `Gate` into the configured mode): the custom [`Authorizer`] (asked with
+    /// [`Action::ViewOwn`]), the [`PermissionService`] and the table's [`Policy`]. A store
+    /// error is returned rather than treated as "not restricted".
+    pub async fn own_records_scope(
+        &self,
+        schema: &TableSchema,
+        principal: Option<&AuthenticatedPrincipal>,
+        tenant: Option<&str>,
+    ) -> Result<Option<OwnRecordsScope>, SpApiError> {
+        let Some(principal) = principal else {
+            return Ok(None);
+        };
+        let permissions = own_records::view_own_permissions(
+            schema,
+            &self.own_records.permission_prefix,
+            &self.separator,
+        );
+        if permissions.is_empty() || self.is_super_admin(principal) {
+            return Ok(None);
+        }
+        let Some(column) =
+            own_records::resolve_owner_column(schema, &self.own_records.owner_columns)
+        else {
+            return Ok(None);
+        };
+        if !self
+            .holds_view_own(principal, &permissions, &schema.name, tenant)
+            .await?
+        {
+            return Ok(None);
+        }
+        let column_type = schema.columns.get(&column).map(|c| c.col_type);
+        Ok(Some(OwnRecordsScope::new(
+            schema.name.clone(),
+            column,
+            principal.id.clone(),
+            column_type,
+        )))
+    }
+
+    async fn holds_view_own(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        permissions: &[String],
+        table: &str,
+        tenant: Option<&str>,
+    ) -> Result<bool, SpApiError> {
+        let action = Action::ViewOwn;
+        if let Some(authorizer) = &self.authorizer
+            && permissions
+                .iter()
+                .any(|perm| authorizer.authorize(principal, perm, table, action))
+        {
+            return Ok(true);
         }
         if let Some(service) = &self.permissions
             && service.has_any(&principal.id, tenant, permissions).await?

@@ -298,6 +298,7 @@ fn parses_and_compiles_nested_or_and_groups_with_parameterized_sql() {
         tenant_enabled: false,
         tenant_id: None,
         table_alias: None,
+        own_records: None,
     };
     let pg = compile_where(&expr, &pg_ctx).expect("pg compile should succeed");
     assert_eq!(
@@ -322,6 +323,7 @@ fn parses_and_compiles_nested_or_and_groups_with_parameterized_sql() {
         tenant_enabled: false,
         tenant_id: None,
         table_alias: None,
+        own_records: None,
     };
     let sqlite = compile_where(&expr, &sqlite_ctx).expect("sqlite compile should succeed");
     assert_eq!(
@@ -358,6 +360,7 @@ fn parses_and_compiles_quantifiers_and_dialect_ilike() {
         tenant_enabled: false,
         tenant_id: None,
         table_alias: None,
+        own_records: None,
     };
     let compiled_sqlite = compile_where(&all_neg, &sqlite_ctx).expect("sqlite compile");
     assert_eq!(
@@ -406,6 +409,7 @@ fn relation_filter_enforces_nesting_limit_and_tenant_guard() {
         tenant_enabled: true,
         tenant_id: None,
         table_alias: None,
+        own_records: None,
     };
     let tenant_err = compile_where(&expr, &missing_tenant_ctx)
         .expect_err("relation filter with missing tenant_id must fail with 422");
@@ -419,6 +423,7 @@ fn relation_filter_enforces_nesting_limit_and_tenant_guard() {
         tenant_enabled: true,
         tenant_id: Some("tenant-42"),
         table_alias: None,
+        own_records: None,
     };
     let compiled = compile_where(&expr, &scoped_ctx).expect("scoped relation filter compiles");
     assert!(compiled.sql.starts_with("EXISTS (SELECT 1 FROM vendors"));
@@ -442,6 +447,7 @@ fn rejects_unknown_column_with_422_and_handles_empty_by_column_type() {
         tenant_enabled: false,
         tenant_id: None,
         table_alias: None,
+        own_records: None,
     };
 
     let bad_col = parse_filter_param("secret_col", "eq.1", DbDialect::Postgres).unwrap();
@@ -471,6 +477,7 @@ fn compile_for_dialect(column: &str, value: &str, dialect: DbDialect) -> (String
         tenant_enabled: false,
         tenant_id: None,
         table_alias: None,
+        own_records: None,
     };
     let compiled = compile_where(&expr, &ctx)
         .unwrap_or_else(|e| panic!("failed to compile `{column}={value}` on {dialect:?}: {e}"));
@@ -628,6 +635,7 @@ fn rejects_non_finite_float_literals_with_422() {
         tenant_enabled: false,
         tenant_id: None,
         table_alias: None,
+        own_records: None,
     };
 
     for raw in ["NaN", "inf", "-inf", "Infinity", "-Infinity"] {

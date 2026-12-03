@@ -1,3 +1,4 @@
+use crate::auth::own_records::{OwnRecordsScope, OwnRecordsScopes};
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::aggregates::{
     AggregateSpec, TrashedMode, compile_search, parse_aggregate, parse_trashed, trashed_clause,
@@ -45,6 +46,9 @@ pub struct ParsedListQuery {
     /// kept for stores that cannot run `where_clause` (see [`crate::query::memory_eval`]).
     pub filter: Option<FilterExpr>,
     pub aggregate: Option<AggregateSpec>,
+    /// The caller's own-records restriction on this table, already ANDed into
+    /// `where_clause`; stores that evaluate `filter` in memory apply it to the base set.
+    pub own_records: Option<OwnRecordsScope>,
 }
 
 /// Parse all SP API query parameters (`select`, `with`, `search`, `s`, `sortby`, `order`, `distinct`,
@@ -58,6 +62,33 @@ pub fn apply_request_filters(
     max_depth: usize,
     tenant_enabled: bool,
     tenant_id: Option<&str>,
+) -> Result<ParsedListQuery, SpApiError> {
+    apply_request_filters_scoped(
+        params,
+        schema,
+        registry,
+        dialect,
+        max_depth,
+        tenant_enabled,
+        tenant_id,
+        None,
+    )
+}
+
+/// [`apply_request_filters`] for a caller with own-records restrictions: the restriction of
+/// `schema` is ANDed into the `WHERE` (after the tenant scope) and kept as
+/// [`ParsedListQuery::own_records`], and relation filters into restricted tables only match
+/// the caller's rows. `None` gives exactly [`apply_request_filters`].
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub fn apply_request_filters_scoped(
+    params: &[(&str, &str)],
+    schema: &TableSchema,
+    registry: Option<&TableRegistry>,
+    dialect: DbDialect,
+    max_depth: usize,
+    tenant_enabled: bool,
+    tenant_id: Option<&str>,
+    own_records: Option<&OwnRecordsScopes>,
 ) -> Result<ParsedListQuery, SpApiError> {
     let mut select_param: Option<&str> = None;
     let mut with_param: Option<&str> = None;
@@ -125,6 +156,7 @@ pub fn apply_request_filters(
                 tenant_enabled,
                 tenant_id,
                 table_alias: None,
+                own_records,
             };
             Some(compile_where(expr, &ctx)?)
         }
@@ -162,8 +194,21 @@ pub fn apply_request_filters(
         binds: Vec::new(),
     });
 
+    let own_scope = own_records
+        .and_then(|scopes| scopes.get(&schema.name))
+        .cloned();
+    let own_where = own_scope
+        .as_ref()
+        .map(|scope| scope.sql_condition(None, dialect, 0));
+
     let where_clause = merge_where_clauses(
-        [filter_where, search_where, tenant_where, trashed_where],
+        [
+            filter_where,
+            search_where,
+            tenant_where,
+            trashed_where,
+            own_where,
+        ],
         dialect,
     );
 
@@ -175,6 +220,7 @@ pub fn apply_request_filters(
         where_clause,
         filter,
         aggregate,
+        own_records: own_scope,
     })
 }
 
@@ -201,7 +247,7 @@ pub fn paginate_query(
     tenant_id: Option<&str>,
     cursor_opts: &CursorOptions,
 ) -> Result<PaginatedQueryPlan, SpApiError> {
-    let list_query = apply_request_filters(
+    paginate_query_scoped(
         params,
         schema,
         registry,
@@ -209,6 +255,35 @@ pub fn paginate_query(
         max_depth,
         tenant_enabled,
         tenant_id,
+        cursor_opts,
+        None,
+    )
+}
+
+/// [`paginate_query`] with the caller's own-records restrictions (see
+/// [`apply_request_filters_scoped`]). The keyset, `total` and last-page boundary all read the
+/// restricted set, so a cursor never reaches a row the caller does not own.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub fn paginate_query_scoped(
+    params: &[(&str, &str)],
+    schema: &TableSchema,
+    registry: Option<&TableRegistry>,
+    dialect: DbDialect,
+    max_depth: usize,
+    tenant_enabled: bool,
+    tenant_id: Option<&str>,
+    cursor_opts: &CursorOptions,
+    own_records: Option<&OwnRecordsScopes>,
+) -> Result<PaginatedQueryPlan, SpApiError> {
+    let list_query = apply_request_filters_scoped(
+        params,
+        schema,
+        registry,
+        dialect,
+        max_depth,
+        tenant_enabled,
+        tenant_id,
+        own_records,
     )?;
     let cursor_query = parse_cursor_params(params, &list_query.sort, schema, cursor_opts)?;
     let sql_plan =
