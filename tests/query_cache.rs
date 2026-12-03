@@ -13,14 +13,16 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sp_api_rust::SpCacheConfig;
 use sp_api_rust::auth::{AccessControl, InMemoryPermissionStore, PermissionService};
 use sp_api_rust::cache::{
-    CacheAction, CacheAdmission, CacheRequestContext, InvalidateRecordCacheListener, ManualClock,
-    MemoryQueryCacheStore, QueryCacheService,
+    CacheAction, CacheAdmission, CacheRequestContext, CacheStoreError, CacheStoreFuture,
+    InvalidateRecordCacheListener, ManualClock, MemoryQueryCacheStore, QueryCacheService,
+    QueryCacheStore,
 };
 use sp_api_rust::crud::service::{BatchOp, InMemoryRecordStore, ListOptions, RecordService};
 use sp_api_rust::crud::validation::WriteOptions;
@@ -936,7 +938,379 @@ async fn disabled_cache_reads_through_and_stores_nothing() {
     list(&h, &[], &a).await;
     seed(&h, "A", "u1", "Bolt").await;
     assert_eq!(list(&h, &[], &a).await.0, ["Acme", "Bolt"]);
-    assert!(h.cache_store.values().is_empty());
+    // Reads store no entry; only invalidation counters (see the next test) may exist.
+    assert!(
+        h.cache_store
+            .values()
+            .iter()
+            .all(|v| v.parse::<i64>().is_ok()),
+        "a disabled cache stores no entry"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: store failures, lost counters, cancellation, key growth, disabled bumps
+// ---------------------------------------------------------------------------
+
+/// Wraps the memory store with switchable faults.
+#[derive(Clone, Default)]
+struct FaultyStore {
+    inner: MemoryQueryCacheStore,
+    /// Fails every `get` of a namespace counter.
+    fail_namespace_reads: Arc<AtomicBool>,
+    /// Returns entries with a value that is not a cached page.
+    corrupt_entry_values: Arc<AtomicBool>,
+    /// Sleeps this many milliseconds before every counter write.
+    write_delay_ms: Arc<AtomicU64>,
+}
+
+impl FaultyStore {
+    async fn delay(&self) {
+        let ms = self.write_delay_ms.load(Ordering::SeqCst);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+}
+
+impl QueryCacheStore for FaultyStore {
+    fn get<'a>(&'a self, key: &'a str) -> CacheStoreFuture<'a, Option<String>> {
+        if key.contains(":ns:") && self.fail_namespace_reads.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(CacheStoreError("namespace read failed".to_owned())) });
+        }
+        if !key.contains(":ns:") && self.corrupt_entry_values.load(Ordering::SeqCst) {
+            return Box::pin(async move {
+                Ok(self.inner.get(key).await?.map(|raw| {
+                    let mut entry: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    entry["v"] = json!("not a page");
+                    entry.to_string()
+                }))
+            });
+        }
+        self.inner.get(key)
+    }
+
+    fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> CacheStoreFuture<'a, ()> {
+        self.inner.put(key, value, ttl)
+    }
+
+    fn add<'a>(&'a self, key: &'a str, value: i64, ttl: Duration) -> CacheStoreFuture<'a, bool> {
+        Box::pin(async move {
+            self.delay().await;
+            self.inner.add(key, value, ttl).await
+        })
+    }
+
+    fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64> {
+        Box::pin(async move {
+            self.delay().await;
+            self.inner.increment(key, ttl).await
+        })
+    }
+}
+
+fn harness_over(store: FaultyStore) -> Harness {
+    let clock = ManualClock::new();
+    let query_cache = QueryCacheService::new(enabled_config(), store.clone());
+    let rows = InMemoryRecordStore::new();
+    let cached = RecordService::new(rows.clone(), registry()).with_query_cache(query_cache);
+    let raw = RecordService::new(rows, registry());
+    Harness {
+        cached,
+        raw,
+        cache_store: store.inner,
+        clock,
+    }
+}
+
+#[tokio::test]
+async fn namespace_read_failure_bypasses_the_cache_instead_of_reusing_version_zero() {
+    let store = FaultyStore::default();
+    let h = harness_over(store.clone());
+    seed(&h, "A", "u1", "Acme").await;
+    let a = writer();
+    // Stored before any write moved the counters.
+    list(&h, &[], &a).await;
+    h.cached
+        .create("customers", json!({"name": "Bolt"}), &seed_opts("A", "u1"))
+        .await
+        .expect("write through the cached service bumps the namespace");
+
+    store.fail_namespace_reads.store(true, Ordering::SeqCst);
+    let before = h.cache_store.values().len();
+    let (rows, ctx) = list(&h, &[], &a).await;
+    assert_eq!(
+        rows,
+        ["Acme", "Bolt"],
+        "must read through, never a pre-write entry"
+    );
+    assert_eq!(ctx.stats().hits, 0);
+    assert_eq!(h.cache_store.values().len(), before, "and store nothing");
+}
+
+#[tokio::test]
+async fn a_lost_namespace_counter_does_not_resurrect_old_entries() {
+    let h = harness();
+    seed(&h, "A", "u1", "Acme").await;
+    let a = writer();
+    list(&h, &[], &a).await;
+    h.cached
+        .create("customers", json!({"name": "Bolt"}), &seed_opts("A", "u1"))
+        .await
+        .expect("create");
+    assert_eq!(list(&h, &[], &a).await.0, ["Acme", "Bolt"]);
+    // Counters evicted while the entries live on; then a change nobody invalidated.
+    h.cache_store.remove_matching(":ns:");
+    h.raw
+        .create("customers", json!({"name": "Cargo"}), &seed_opts("A", "u1"))
+        .await
+        .expect("raw create");
+    assert_eq!(
+        list(&h, &[], &a).await.0,
+        ["Acme", "Bolt", "Cargo"],
+        "a reset counter must not return to a version old entries were stored under"
+    );
+}
+
+#[tokio::test]
+async fn laravel_store_outside_the_application_fails_without_panicking() {
+    use sp_api_rust::cache::{LaravelCacheStore, QueryCacheStore};
+    let store = LaravelCacheStore::new(None);
+    assert!(store.get("k").await.is_err());
+    assert!(
+        store
+            .put("k", "v".to_owned(), Duration::from_secs(5))
+            .await
+            .is_err()
+    );
+    assert!(store.add("k", 1, Duration::from_secs(5)).await.is_err());
+    assert!(store.increment("k", Duration::from_secs(5)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_write_outside_the_application_still_commits_and_fires_the_sink() {
+    use sp_api_rust::cache::LaravelCacheStore;
+    let fired = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&fired);
+    let query_cache = QueryCacheService::new(enabled_config(), LaravelCacheStore::new(None));
+    let service = RecordService::new(InMemoryRecordStore::new(), registry())
+        .with_query_cache(query_cache.clone())
+        .with_event_sink(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+    let created = service
+        .create("customers", json!({"name": "Acme"}), &seed_opts("A", "u1"))
+        .await
+        .expect("the write must not panic after the commit");
+    assert_eq!(created["name"], "Acme");
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "the event sink still fires"
+    );
+    assert!(
+        query_cache.invalidation_failures() > 0,
+        "the failed bump is counted"
+    );
+    // Reads bypass the unusable store.
+    let page = service
+        .list_cached(
+            "customers",
+            &[],
+            &writer(),
+            &ListOptions::default(),
+            &CacheRequestContext::new(),
+        )
+        .await
+        .expect("list");
+    assert_eq!(page.rows.len(), 1);
+}
+
+#[tokio::test]
+async fn invalidation_survives_a_request_future_dropped_after_the_commit() {
+    let store = FaultyStore::default();
+    let h = harness_over(store.clone());
+    seed(&h, "A", "u1", "Acme").await;
+    let a = writer();
+    assert_eq!(list(&h, &[], &a).await.0, ["Acme"]);
+
+    store.write_delay_ms.store(80, Ordering::SeqCst);
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.cached
+            .create("customers", json!({"name": "Bolt"}), &seed_opts("A", "u1")),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "the request future was dropped mid-invalidation"
+    );
+    store.write_delay_ms.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        list(&h, &[], &a).await.0,
+        ["Acme", "Bolt"],
+        "the committed row must not hide behind a stale entry"
+    );
+}
+
+#[tokio::test]
+async fn show_ignores_query_parameters_for_its_key_but_not_for_admission() {
+    let h = harness();
+    let created = seed(&h, "A", "u1", "Acme").await;
+    let id = created["id"].clone();
+    let a = http(Some("A"), Some("u1"));
+    let show = |params: Vec<(&'static str, &'static str)>| {
+        let h = &h;
+        let id = id.clone();
+        let a = a.clone();
+        async move {
+            let ctx = CacheRequestContext::new();
+            h.cached
+                .show_cached("customers", &id, &params, &a, &ctx)
+                .await
+                .expect("show");
+            ctx.stats()
+        }
+    };
+    assert_eq!(show(vec![]).await.hits, 0);
+    let before = h.cache_store.values().len();
+    for junk in ["a", "b", "c"] {
+        assert_eq!(
+            show(vec![("x", junk)]).await.hits,
+            1,
+            "junk must not split the entry"
+        );
+    }
+    assert_eq!(h.cache_store.values().len(), before, "and add no entry");
+}
+
+#[tokio::test]
+async fn ignored_page_and_unknown_params_do_not_multiply_list_entries() {
+    let h = harness();
+    seed(&h, "A", "u1", "Acme").await;
+    let a = http(Some("A"), Some("u1"));
+    let ignoring = ListOptions {
+        cursor: sp_api_rust::query::cursor::CursorOptions {
+            ignore_page_param: true,
+            ..Default::default()
+        },
+        ..ListOptions::default()
+    };
+    let list_with = |params: Vec<(&'static str, &'static str)>| {
+        let h = &h;
+        let a = a.clone();
+        let opts = ignoring.clone();
+        async move {
+            let ctx = CacheRequestContext::new();
+            let result = h
+                .cached
+                .list_cached("customers", &params, &a, &opts, &ctx)
+                .await;
+            (result.is_ok(), ctx.stats())
+        }
+    };
+    list_with(vec![]).await;
+    let before = h.cache_store.values().len();
+    for page in ["1", "2", "3"] {
+        let (ok, stats) = list_with(vec![("page", page)]).await;
+        assert!(ok);
+        assert_eq!(stats.hits, 1, "an ignored `page` shares the entry");
+    }
+    for junk in ["a", "b"] {
+        let (ok, _) = list_with(vec![("nonsense", junk)]).await;
+        assert!(!ok, "unknown parameters are rejected, never cached");
+    }
+    assert_eq!(h.cache_store.values().len(), before);
+}
+
+#[tokio::test]
+async fn oversized_queries_bypass_the_cache() {
+    let h = harness();
+    seed(&h, "A", "u1", "Acme").await;
+    let a = http(Some("A"), Some("u1"));
+    let long = format!("eq.{}", "x".repeat(4096));
+    let before = h.cache_store.values().len();
+    let ctx = CacheRequestContext::new();
+    let page = h
+        .cached
+        .list_cached(
+            "customers",
+            &[("name", &long)],
+            &a,
+            &ListOptions::default(),
+            &ctx,
+        )
+        .await
+        .expect("list");
+    assert!(page.rows.is_empty());
+    assert_eq!(ctx.stats().puts, 0);
+    // Only namespace counters may have been created.
+    let entries = h
+        .cache_store
+        .values()
+        .iter()
+        .filter(|v| v.parse::<i64>().is_err())
+        .count();
+    assert_eq!(entries, 0);
+    assert!(h.cache_store.values().len() >= before);
+}
+
+#[tokio::test]
+async fn a_disabled_cache_still_bumps_so_other_instances_do_not_serve_stale_entries() {
+    let shared = MemoryQueryCacheStore::new();
+    let rows = InMemoryRecordStore::new();
+    let on = RecordService::new(rows.clone(), registry())
+        .with_query_cache(QueryCacheService::new(enabled_config(), shared.clone()));
+    let off = RecordService::new(rows, registry())
+        .with_query_cache(QueryCacheService::new(SpCacheConfig::default(), shared));
+    let a = writer();
+    let read = |service: &RecordService<InMemoryRecordStore>| {
+        let service = service.clone();
+        let a = a.clone();
+        async move {
+            names(
+                &service
+                    .list_cached(
+                        "customers",
+                        &[],
+                        &a,
+                        &ListOptions::default(),
+                        &CacheRequestContext::new(),
+                    )
+                    .await
+                    .expect("list")
+                    .rows,
+            )
+        }
+    };
+    off.create("customers", json!({"name": "Acme"}), &seed_opts("A", "u1"))
+        .await
+        .expect("create");
+    assert_eq!(read(&on).await, ["Acme"]);
+    off.create("customers", json!({"name": "Bolt"}), &seed_opts("A", "u1"))
+        .await
+        .expect("create");
+    assert_eq!(read(&on).await, ["Acme", "Bolt"]);
+}
+
+#[tokio::test]
+async fn an_undecodable_entry_is_a_miss_not_a_hit() {
+    let store = FaultyStore::default();
+    let h = harness_over(store.clone());
+    seed(&h, "A", "u1", "Acme").await;
+    let a = writer();
+    list(&h, &[], &a).await;
+    // Entries come back with their key material intact but a value that is not a page.
+    store.corrupt_entry_values.store(true, Ordering::SeqCst);
+    let (rows, ctx) = list(&h, &[], &a).await;
+    assert_eq!(rows, ["Acme"]);
+    assert_eq!(
+        ctx.stats().hits,
+        0,
+        "an entry that does not decode is not a hit"
+    );
+    assert_eq!(ctx.stats().misses, 1);
 }
 
 // ---------------------------------------------------------------------------

@@ -47,11 +47,11 @@ laravel-rust = { version = "0.1", default-features = false, features = ["databas
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "rt"] }
 
 [dev-dependencies]
 sp-api-rust = { path = ".", default-features = false, features = ["testing"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [[example]]
 name = "contract_server"

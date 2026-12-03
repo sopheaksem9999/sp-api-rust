@@ -959,6 +959,20 @@ fn reject_unsupported_list_params(params: &[(&str, &str)]) -> Result<(), SpApiEr
     Ok(())
 }
 
+/// The query parameters that key a cached list: everything the list endpoint interprets.
+/// Unknown keys never get here (they are filters on unknown columns and fail with 422); a
+/// `page` the cursor options ignore is dropped, so it cannot multiply entries.
+fn list_key_params<'p>(
+    params: &[(&'p str, &'p str)],
+    list_opts: &ListOptions,
+) -> Vec<(&'p str, &'p str)> {
+    params
+        .iter()
+        .copied()
+        .filter(|(key, _)| !(list_opts.cursor.ignore_page_param && key.trim() == "page"))
+        .collect()
+}
+
 /// Orchestrates dynamic CRUD reads and transactional writes with validation,
 /// optimistic concurrency, nested writes, userstamps, triggers, and events.
 #[derive(Clone)]
@@ -1167,7 +1181,9 @@ impl<S: RecordStore> RecordService<S> {
                 .await?
         };
 
-        // The lookup comes after every validation and authorization above.
+        // The lookup comes after every validation and authorization above. Only parameters
+        // the list endpoint interprets key an entry (a bypassed `None` key reads through).
+        let key_params = list_key_params(params, list_opts);
         let cached = match (cache, self.query_cache.as_ref()) {
             (Some(ctx), Some(query_cache))
                 if query_cache.is_cacheable(&schema, CacheAction::List, params) =>
@@ -1176,22 +1192,22 @@ impl<S: RecordStore> RecordService<S> {
                     action: CacheAction::List,
                     table: &schema,
                     id: None,
-                    params,
+                    params: &key_params,
                     tenant_enabled: opts.tenant_enabled,
                     tenant_id: opts.tenant_id.as_deref(),
                     authenticated: opts.actor_id.is_some(),
                     own_scopes: own_scope_tokens(scopes.iter()),
                     dependencies: self.cache_dependencies(&schema, &plan.list_query.select),
                 };
-                let key = query_cache.key(ctx, &spec).await;
-                if let Some(hit) = query_cache
-                    .get(ctx, &key)
-                    .await
-                    .and_then(|value| serde_json::from_value::<ListResult>(value).ok())
-                {
-                    return Ok(hit);
+                match query_cache.key(ctx, &spec).await {
+                    Some(key) => {
+                        if let Some(hit) = query_cache.get_as::<ListResult>(ctx, &key).await {
+                            return Ok(hit);
+                        }
+                        Some((query_cache, ctx, key))
+                    }
+                    None => None,
                 }
-                Some((query_cache, ctx, key))
             }
             _ => None,
         };
@@ -1282,7 +1298,9 @@ impl<S: RecordStore> RecordService<S> {
             action: CacheAction::Show,
             table: &schema,
             id: Some(id),
-            params,
+            // Show interprets no query parameter, so none may split an entry (admission
+            // above still sees them for `skip_query_params`).
+            params: &[],
             tenant_enabled: opts.tenant_enabled,
             tenant_id: opts.tenant_id.as_deref(),
             authenticated: opts.actor_id.is_some(),
@@ -1290,7 +1308,9 @@ impl<S: RecordStore> RecordService<S> {
             dependencies: Vec::new(),
         };
         let key = query_cache.key(ctx, &spec).await;
-        if let Some(hit) = query_cache.get(ctx, &key).await {
+        if let Some(key) = &key
+            && let Some(hit) = query_cache.get(ctx, key).await
+        {
             return Ok(hit);
         }
         let record = sanitize_record(
@@ -1298,8 +1318,10 @@ impl<S: RecordStore> RecordService<S> {
             &schema,
             &self.registry,
         );
-        let ttl = query_cache.ttl_for(&schema.name, 1, false);
-        query_cache.put(ctx, &key, &record, ttl).await;
+        if let Some(key) = &key {
+            let ttl = query_cache.ttl_for(&schema.name, 1, false);
+            query_cache.put(ctx, key, &record, ttl).await;
+        }
         Ok(record)
     }
 
@@ -2469,15 +2491,31 @@ impl<S: RecordStore> RecordService<S> {
 
     /// After a commit: the query cache is invalidated first (awaited, so the response that
     /// reports the write never races a stale read), then the event sink runs.
+    ///
+    /// With a query cache this runs detached ([`crate::cache::run_detached`]): the commit is
+    /// already durable, so a dropped request future (client disconnect, timeout) must not
+    /// skip the invalidation or the sink. A failing or panicking invalidation never stops the
+    /// sink.
     async fn emit_events(&self, events: Vec<RecordEvent>) {
-        if let Some(listener) = &self.cache_listener {
-            listener.handle_all(&events).await;
-        }
-        if let Some(ref sink) = self.event_sink {
-            for ev in events {
-                sink(ev);
+        let Some(listener) = self.cache_listener.clone() else {
+            if let Some(ref sink) = self.event_sink {
+                for ev in events {
+                    sink(ev);
+                }
             }
-        }
+            return;
+        };
+        let sink = self.event_sink.clone();
+        crate::cache::run_detached(async move {
+            let for_cache = events.clone();
+            crate::cache::run_detached(async move { listener.handle_all(&for_cache).await }).await;
+            if let Some(sink) = sink {
+                for ev in events {
+                    sink(ev);
+                }
+            }
+        })
+        .await;
     }
 }
 

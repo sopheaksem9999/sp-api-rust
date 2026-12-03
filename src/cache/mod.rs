@@ -61,6 +61,11 @@ const ENTRY_FORMAT: u32 = 1;
 /// Request parameters that make a read uncacheable (PHP `hasAny(['search','filter','where'])`).
 const DYNAMIC_QUERY_PARAMS: [&str; 3] = ["search", "filter", "where"];
 
+/// Largest total size (key + value bytes) of the query parameters a cached read may carry.
+pub const MAX_KEY_PARAM_BYTES: usize = 2048;
+/// Most query parameters a cached read may carry.
+pub const MAX_KEY_PARAMS: usize = 32;
+
 /// Tenant segment of a table without a tenant column: only its global namespace applies.
 const NO_TENANT_SEGMENT: &str = "-";
 /// Tenant segment of a tenant-scoped table read without a tenant (every tenant's rows).
@@ -200,6 +205,9 @@ pub trait QueryCacheStore: Send + Sync {
     fn get<'a>(&'a self, key: &'a str) -> CacheStoreFuture<'a, Option<String>>;
     /// Stores `value` under `key` for `ttl`.
     fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> CacheStoreFuture<'a, ()>;
+    /// Stores the integer `value` at `key` for `ttl` only when `key` has no live value;
+    /// returns whether it did.
+    fn add<'a>(&'a self, key: &'a str, value: i64, ttl: Duration) -> CacheStoreFuture<'a, bool>;
     /// Atomically adds one to the integer at `key` (a missing key counts as `0`, kept for
     /// `ttl`) and returns the new value.
     fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64>;
@@ -243,6 +251,11 @@ impl MemoryQueryCacheStore {
             .collect()
     }
 
+    /// Drops every entry whose key contains `needle` (simulates an eviction or a flush).
+    pub fn remove_matching(&self, needle: &str) {
+        self.lock().retain(|key, _| !key.contains(needle));
+    }
+
     fn live(&self, key: &str) -> Option<String> {
         let now = self.now();
         let mut entries = self.lock();
@@ -270,6 +283,18 @@ impl QueryCacheStore for MemoryQueryCacheStore {
         })
     }
 
+    fn add<'a>(&'a self, key: &'a str, value: i64, ttl: Duration) -> CacheStoreFuture<'a, bool> {
+        Box::pin(async move {
+            let now = self.now();
+            let mut entries = self.lock();
+            if entries.get(key).is_some_and(|(_, expires)| *expires > now) {
+                return Ok(false);
+            }
+            entries.insert(key.to_owned(), (value.to_string(), now + ttl));
+            Ok(true)
+        })
+    }
+
     fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64> {
         Box::pin(async move {
             let now = self.now();
@@ -289,8 +314,9 @@ impl QueryCacheStore for MemoryQueryCacheStore {
 /// The application's `laravel::cache` store (the default store, or [`SpCacheConfig::store`]).
 /// Expires on the application clock, so `Application::travel` moves it in tests.
 ///
-/// Only usable inside the application (HTTP requests, commands, jobs): `laravel::cache`
-/// panics outside one.
+/// Only usable inside the application (HTTP requests, commands, jobs, `laravel::task::spawn`).
+/// Outside one every operation fails with a [`CacheStoreError`] (a miss, a skipped put, a
+/// counted failed bump) instead of panicking like `laravel::cache` does.
 #[derive(Debug, Clone, Default)]
 pub struct LaravelCacheStore {
     store: Option<String>,
@@ -302,11 +328,21 @@ impl LaravelCacheStore {
     }
 
     fn repository(&self) -> Result<laravel::cache::Repository, CacheStoreError> {
-        let manager = laravel::cache::manager();
-        match self.store.as_deref() {
-            Some(name) => manager.store(name),
-            None => manager.default_store(),
+        if laravel::context::Context::current().is_none() {
+            return Err(CacheStoreError(
+                "laravel::cache is only available inside the application".to_owned(),
+            ));
         }
+        // `manager()` panics when the cache is not set up; a cache problem must never take
+        // down the request or skip the work after a commit.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let manager = laravel::cache::manager();
+            match self.store.as_deref() {
+                Some(name) => manager.store(name),
+                None => manager.default_store(),
+            }
+        }))
+        .map_err(|_| CacheStoreError("laravel::cache manager is unavailable".to_owned()))?
         .map_err(|e| CacheStoreError(e.to_string()))
     }
 }
@@ -331,6 +367,15 @@ impl QueryCacheStore for LaravelCacheStore {
         Box::pin(async move {
             self.repository()?
                 .put(key, value, ttl)
+                .await
+                .map_err(|e| CacheStoreError(e.to_string()))
+        })
+    }
+
+    fn add<'a>(&'a self, key: &'a str, value: i64, ttl: Duration) -> CacheStoreFuture<'a, bool> {
+        Box::pin(async move {
+            self.repository()?
+                .add(key, value, ttl)
                 .await
                 .map_err(|e| CacheStoreError(e.to_string()))
         })
@@ -438,6 +483,16 @@ fn hash128(material: &str) -> String {
     format!("{:016x}{:016x}", half(1), half(2))
 }
 
+/// A fresh counter starts at the current time in nanoseconds, so a counter that was lost
+/// never comes back to a value an older entry was keyed with.
+fn counter_seed() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok())
+        .unwrap_or(1)
+}
+
 fn tenant_segment<'a>(schema: &TableSchema, tenant_id: Option<&'a str>) -> &'a str {
     if schema.tenant_column.is_none() {
         NO_TENANT_SEGMENT
@@ -520,56 +575,79 @@ impl QueryCacheService {
         }
     }
 
-    async fn version(&self, ctx: Option<&CacheRequestContext>, key: &str) -> i64 {
+    /// The namespace counter at `key`, seeding a missing one. `None` when the store cannot
+    /// answer (the read must then bypass the cache: guessing a version could reproduce the
+    /// key of an entry stored before a write).
+    async fn version(&self, ctx: Option<&CacheRequestContext>, key: &str) -> Option<i64> {
         if let Some(ctx) = ctx {
             let mut state = ctx.lock();
             if let Some(version) = state.versions.get(key).copied() {
                 state.stats.namespace_memo_hits += 1;
-                return version;
+                return Some(version);
             }
         }
-        // A failed read counts as version 0: at worst a miss against stale-free entries.
-        let version = match self.store.get(key).await {
-            Ok(value) => value.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
-            Err(_) => 0,
-        };
+        let version = self.read_counter(key).await?;
         if let Some(ctx) = ctx {
             let mut state = ctx.lock();
             state.stats.namespace_reads += 1;
             state.versions.insert(key.to_owned(), version);
         }
-        version
+        Some(version)
+    }
+
+    async fn read_counter(&self, key: &str) -> Option<i64> {
+        match self.store.get(key).await.ok()? {
+            Some(raw) => raw.trim().parse::<i64>().ok(),
+            None => {
+                // A missing counter starts at a time-based seed, never at 0: a counter lost
+                // to eviction or a flush must not return to a value that live entries were
+                // stored under.
+                self.store
+                    .add(key, counter_seed(), NAMESPACE_TTL)
+                    .await
+                    .ok()?;
+                self.store.get(key).await.ok()??.trim().parse::<i64>().ok()
+            }
+        }
     }
 
     /// The current version of `table`'s namespace (global when `tenant` is `None`), for
-    /// inspection (PHP `inspectNamespaceVersion`, used by `cache:status`).
-    pub async fn inspect_namespace_version(&self, table: &str, tenant: Option<&str>) -> i64 {
+    /// inspection (PHP `inspectNamespaceVersion`, used by `cache:status`); `None` when the
+    /// store cannot answer.
+    pub async fn inspect_namespace_version(
+        &self,
+        table: &str,
+        tenant: Option<&str>,
+    ) -> Option<i64> {
         self.version(None, &self.namespace_key(table, tenant)).await
     }
 
     async fn bump(&self, key: &str) {
-        if self.store.increment(key, NAMESPACE_TTL).await.is_err() {
+        // Seed first so a missing counter jumps to a fresh seed instead of starting at 1.
+        let bumped = match self.store.add(key, counter_seed(), NAMESPACE_TTL).await {
+            Ok(_) => self.store.increment(key, NAMESPACE_TTL).await.is_ok(),
+            Err(_) => false,
+        };
+        if !bumped {
             // The write already committed: the stale entries stay reachable until their TTL.
             self.invalidation_failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Invalidates every cached read of `table`, in every tenant (PHP `invalidateTable`).
+    /// Runs even while the cache is disabled, so toggling it (or a rolling deploy with the
+    /// cache on in other instances) never leaves stale entries behind.
     pub async fn invalidate_table(&self, table: &str) {
-        if self.config.enabled {
-            self.bump(&self.namespace_key(table, None)).await;
-        }
+        self.bump(&self.namespace_key(table, None)).await;
     }
 
     /// Invalidates `table`'s cached reads in `tenant`, and the reads made without a tenant
     /// (which saw every tenant's rows) (PHP `invalidateTableForTenant`).
     pub async fn invalidate_table_for_tenant(&self, table: &str, tenant: &str) {
-        if self.config.enabled {
-            self.bump(&self.namespace_key(table, Some(tenant))).await;
-            if tenant != ALL_TENANTS_SEGMENT {
-                self.bump(&self.namespace_key(table, Some(ALL_TENANTS_SEGMENT)))
-                    .await;
-            }
+        self.bump(&self.namespace_key(table, Some(tenant))).await;
+        if tenant != ALL_TENANTS_SEGMENT {
+            self.bump(&self.namespace_key(table, Some(ALL_TENANTS_SEGMENT)))
+                .await;
         }
     }
 
@@ -581,7 +659,25 @@ impl QueryCacheService {
     /// Computes the key of a read, embedding the current namespace versions of the table
     /// and of every dependency. Compute it once, before reading the data, and pass the same
     /// key to [`Self::put`]: a write that lands in between then only orphans the entry.
-    pub async fn key(&self, ctx: &CacheRequestContext, spec: &CacheKeySpec<'_>) -> CacheKey {
+    ///
+    /// `None` means the read must bypass the cache (and store nothing): a namespace version
+    /// could not be read, or the query is larger than [`MAX_KEY_PARAM_BYTES`] /
+    /// [`MAX_KEY_PARAMS`].
+    pub async fn key(
+        &self,
+        ctx: &CacheRequestContext,
+        spec: &CacheKeySpec<'_>,
+    ) -> Option<CacheKey> {
+        if spec.params.len() > MAX_KEY_PARAMS
+            || spec
+                .params
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+                > MAX_KEY_PARAM_BYTES
+        {
+            return None;
+        }
         let mut tables: Vec<&TableSchema> = Vec::with_capacity(1 + spec.dependencies.len());
         tables.push(spec.table);
         for dependency in &spec.dependencies {
@@ -597,12 +693,12 @@ impl QueryCacheService {
             let segment = tenant_segment(table, spec.tenant_id);
             let global = self
                 .version(Some(ctx), &self.namespace_key(&table.name, None))
-                .await;
+                .await?;
             let tenant = if segment == NO_TENANT_SEGMENT {
                 0
             } else {
                 self.version(Some(ctx), &self.namespace_key(&table.name, Some(segment)))
-                    .await
+                    .await?
             };
             namespaces.push(format!("{}:{segment}:{global}.{tenant}", table.name));
             schemas.push(hash128(&format!("{table:?}")));
@@ -634,19 +730,29 @@ impl QueryCacheService {
             spec.table.name,
             hash128(&material)
         );
-        CacheKey {
+        Some(CacheKey {
             storage_key,
             material,
-        }
+        })
     }
 
     /// The cached value of `key`, if any. Store errors and foreign entries are misses.
     pub async fn get(&self, ctx: &CacheRequestContext, key: &CacheKey) -> Option<Value> {
+        self.get_as(ctx, key).await
+    }
+
+    /// [`Self::get`] decoded as `T`; an entry that does not decode is a miss, not a hit.
+    pub async fn get_as<T: serde::de::DeserializeOwned>(
+        &self,
+        ctx: &CacheRequestContext,
+        key: &CacheKey,
+    ) -> Option<T> {
         let stored = self.store.get(&key.storage_key).await.ok().flatten();
         let value = stored
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .filter(|entry| entry.get("k").and_then(Value::as_str) == Some(&key.material))
-            .and_then(|mut entry| entry.get_mut("v").map(Value::take));
+            .and_then(|mut entry| entry.get_mut("v").map(Value::take))
+            .and_then(|value| serde_json::from_value::<T>(value).ok());
         ctx.count(|stats| {
             if value.is_some() {
                 stats.hits += 1;
@@ -747,7 +853,7 @@ impl InvalidateRecordCacheListener {
 
     /// Handles a transaction's events, bumping each namespace once.
     pub async fn handle_all(&self, events: &[RecordEvent]) {
-        if !self.cache.is_enabled() || events.is_empty() {
+        if events.is_empty() {
             return;
         }
         let mut targets: BTreeSet<(String, Option<String>)> = BTreeSet::new();
@@ -784,5 +890,22 @@ impl InvalidateRecordCacheListener {
                 }
             }
         }
+    }
+}
+
+/// Runs `work` to completion even when the caller's future is dropped (a client that
+/// disconnects right after a commit must not skip the invalidation that follows it): as a
+/// `laravel::task::spawn` task inside the application, a Tokio task otherwise, inline when
+/// there is no runtime. A panic in `work` is contained.
+pub(crate) async fn run_detached<F>(work: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if laravel::context::Context::current().is_some() {
+        let _ = laravel::task::spawn(work).await;
+    } else if tokio::runtime::Handle::try_current().is_ok() {
+        let _ = tokio::spawn(work).await;
+    } else {
+        work.await;
     }
 }
