@@ -1115,6 +1115,7 @@ impl<S: RecordStore> RecordService<S> {
         action: WriteAction,
         data: &mut Map<String, Value>,
         opts: &WriteOptions,
+        current: Option<&Value>,
     ) -> Result<(), SpApiError> {
         let Some(guard) = &self.webhook_guard else {
             return Ok(());
@@ -1125,6 +1126,7 @@ impl<S: RecordStore> RecordService<S> {
                 action,
                 data,
                 opts,
+                current,
                 access: &self.access,
                 registry: &self.registry,
             })
@@ -1139,6 +1141,7 @@ impl<S: RecordStore> RecordService<S> {
         _action: WriteAction,
         _data: &mut Map<String, Value>,
         _opts: &WriteOptions,
+        _current: Option<&Value>,
     ) -> Result<(), SpApiError> {
         Ok(())
     }
@@ -2140,7 +2143,7 @@ impl<S: RecordStore> RecordService<S> {
         let mut data = RecordPayloadExtractor::extract(item, schema, WriteAction::Upsert, opts)?;
         self.validator
             .validate(&data, schema, WriteAction::Upsert)?;
-        self.run_webhook_guard(schema, WriteAction::Upsert, &mut data, opts)
+        self.run_webhook_guard(schema, WriteAction::Upsert, &mut data, opts, None)
             .await?;
         let scope = self.own_scope(schema, opts).await?;
         if let Some(scope) = &scope {
@@ -2287,7 +2290,20 @@ impl<S: RecordStore> RecordService<S> {
         } = NestedWritePlan::extract(payload, schema)?;
         let mut data = RecordPayloadExtractor::extract(parent_payload, schema, action, opts)?;
         self.validator.validate(&data, schema, action)?;
-        self.run_webhook_guard(schema, action, &mut data, opts)
+        // The stored row, for the guard only (an unchanged endpoint url is not a re-point).
+        #[cfg(feature = "webhooks")]
+        let guard_current = if self.webhook_guard.is_some()
+            && crate::modules::webhooks::is_webhook_table(&schema.name)
+        {
+            self.store
+                .find_by_id(tx, schema, id, opts.tenant_id.as_deref(), false)
+                .await?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "webhooks"))]
+        let guard_current: Option<Value> = None;
+        self.run_webhook_guard(schema, action, &mut data, opts, guard_current.as_ref())
             .await?;
 
         let Some(current) = self
@@ -2364,7 +2380,7 @@ impl<S: RecordStore> RecordService<S> {
             Self::stamp_audit(&mut data, schema, opts);
             self.validator
                 .validate(&data, schema, WriteAction::Create)?;
-            self.run_webhook_guard(schema, WriteAction::Create, &mut data, opts)
+            self.run_webhook_guard(schema, WriteAction::Create, &mut data, opts, None)
                 .await?;
             #[cfg(feature = "webhooks")]
             self.enforce_webhook_caps(tx, schema, opts).await?;

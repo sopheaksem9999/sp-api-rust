@@ -210,7 +210,8 @@ impl UrlSecurityValidator {
             return Err(UrlRejection::UserInfo);
         }
         let port = url.port_or_known_default().ok_or(UrlRejection::Malformed)?;
-        if !self.allowed_ports.is_empty() && !self.allowed_ports.contains(&port) {
+        // Port 0 is never a destination (it is also the fail-closed marker of a bad list).
+        if port == 0 || (!self.allowed_ports.is_empty() && !self.allowed_ports.contains(&port)) {
             return Err(UrlRejection::Port);
         }
         match url.host().ok_or(UrlRejection::Malformed)? {

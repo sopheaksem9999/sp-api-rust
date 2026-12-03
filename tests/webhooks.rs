@@ -1789,7 +1789,7 @@ async fn f74_a_flooding_tenant_fills_its_own_backlog_and_cannot_starve_another()
     subscribe(&h, "ta", &a, "notes", "created").await;
     let b = endpoint(&h, "tb", "https://hooks.example.com/b").await;
     subscribe(&h, "tb", &b, "notes", "created").await;
-    h.queue.delay_dispatch(Duration::from_millis(400));
+    h.queue.delay_dispatch(Duration::from_millis(600));
     for i in 0..6 {
         h.service
             .create("notes", json!({"title": format!("a{i}")}), &opts("ta"))
@@ -1801,14 +1801,27 @@ async fn f74_a_flooding_tenant_fills_its_own_backlog_and_cannot_starve_another()
         .create("notes", json!({"title": "b"}), &opts("tb"))
         .await
         .unwrap();
-    // One batch of `ta` holds ITS single permit for 400 ms; `tb` runs on the other global
-    // permit and is delivered in about one delay, not behind ta's backlog.
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let jobs = h.queue.jobs();
-    assert!(
-        jobs.iter().any(|j| j.tenant_id.as_deref() == Some("tb")),
-        "tenant b starved: {jobs:?}"
-    );
+    // One batch of `ta` holds ITS single permit for 600 ms; `tb` runs on the other global
+    // permit and is delivered after about one delay, not behind ta's backlog (a second ta
+    // batch could only finish after about 1200 ms). Polled, not slept, so a loaded machine
+    // only needs to deliver tb before ta's second batch: 600 ms of slack.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let jobs = h.queue.jobs();
+        if jobs.iter().any(|j| j.tenant_id.as_deref() == Some("tb")) {
+            let ta = jobs
+                .iter()
+                .filter(|j| j.tenant_id.as_deref() == Some("ta"))
+                .count();
+            assert!(
+                ta <= 1,
+                "tb was delivered behind ta's backlog ({ta} ta jobs)"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "tenant b starved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let stats = h.trigger.stats();
     assert!(
         stats.dropped_events >= 3,
@@ -1817,8 +1830,12 @@ async fn f74_a_flooding_tenant_fills_its_own_backlog_and_cannot_starve_another()
     assert_eq!(stats.dropped_deliveries, 0, "units are not mixed");
     assert_eq!(stats.endpoints_truncated, 0);
     assert!(stats.last_error.as_deref().unwrap().contains("backlog"));
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    // Gates of idle tenants are released.
+    // Everything drains and the gates of idle tenants (and the counters) are released.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while h.trigger.active_tenant_gates() > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "gates leaked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(h.trigger.stats().failures, 0);
 }
 
@@ -2000,7 +2017,7 @@ async fn f74_put_or_patch_url_without_read_all_is_a_clear_403() {
         .put(format!("/api/v1/sp_webhook_endpoints/{ep}"))
         .header("X-Tenant-ID", "t1")
         .header("X-Test-Principal", "n1")
-        .json(json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}))
+        .json(json!({"name": "n", "url": "https://hooks.example.com/other", "secret": SECRET}))
         .await;
     assert_eq!(res.status().as_u16(), 403);
     let body = res.json();
@@ -2013,6 +2030,14 @@ async fn f74_put_or_patch_url_without_read_all_is_a_clear_403() {
         "{body}"
     );
     assert!(!body.to_string().contains("notes"), "no table names leak");
+    // A PUT that leaves the url unchanged re-points nothing: allowed without read-all.
+    let res = app
+        .put(format!("/api/v1/sp_webhook_endpoints/{ep}"))
+        .header("X-Tenant-ID", "t1")
+        .header("X-Test-Principal", "n1")
+        .json(json!({"name": "renamed", "url": "https://hooks.example.com/in", "secret": SECRET}))
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.json());
     // A client id on create is a 422 over HTTP.
     let res = post(
         &app,
@@ -2067,11 +2092,18 @@ async fn f74_delivery_rows_of_tables_the_caller_cannot_read_are_not_visible() {
     assert!(rows[0]["payload"].to_string().contains("private-title"));
     let id = rows[0]["id"].as_str().unwrap().to_owned();
     // `viewer` / `nonote` hold view:webhook but cannot read notes; `ownonly` only own rows.
-    for who in ["v1", "n1", "o1", "p1"] {
+    // `plain` holds no view:webhook at all: refused at the table level.
+    assert_eq!(
+        get(&app, path, Some("p1"), "t1").await.status().as_u16(),
+        403
+    );
+    for who in ["v1", "n1", "o1"] {
         let res = get(&app, path, Some(who), "t1").await;
-        if res.status().as_u16() == 403 {
-            continue;
-        }
+        assert_eq!(
+            res.status().as_u16(),
+            200,
+            "{who} must be answered, not refused"
+        );
         let body = res.json();
         assert_eq!(body["data"].as_array().unwrap().len(), 0, "{who}: {body}");
         assert!(!body.to_string().contains("private-title"), "{who}");
@@ -2146,4 +2178,293 @@ async fn f74_clean_command_refuses_an_unacknowledged_in_memory_store() {
         .await
         .assert_successful()
         .assert_error_output_contains("No webhook deliveries found");
+}
+
+#[tokio::test]
+async fn f74_fix_purge_never_deletes_live_deliveries() {
+    let h = harness_with(on());
+    for status in ["pending", "retrying", "success", "failed", "dropped"] {
+        h.service
+            .create(
+                SP_WEBHOOK_DELIVERIES,
+                json!({"endpoint_id": "e", "event": "notes.created", "payload": "{}", "status": status, "created_at": "2020-01-01T00:00:00.000000Z"}),
+                &WriteOptions {
+                    override_timestamps: true,
+                    ..opts("t1")
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let now = laravel::time::Timestamp::now();
+    let dry = purge_deliveries(&h.service, 30, 2, true, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (dry.found, dry.deleted),
+        (3, 0),
+        "dry run counts terminal rows only"
+    );
+    let real = purge_deliveries(&h.service, 30, 2, false, now)
+        .await
+        .unwrap();
+    assert_eq!((real.found, real.deleted), (3, 3));
+    let left: Vec<String> = rows(&h, SP_WEBHOOK_DELIVERIES)
+        .await
+        .iter()
+        .map(|r| r["status"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(left.len(), 2);
+    assert!(left.contains(&"pending".to_owned()) && left.contains(&"retrying".to_owned()));
+}
+
+#[tokio::test]
+async fn f74_fix_tenantless_work_is_bound_only_by_the_global_limits() {
+    // Per-tenant defaults of 1 must not throttle a setup without tenants.
+    let h = harness_with(WebhookSettings {
+        max_pending_per_tenant: 1,
+        max_concurrency_per_tenant: 1,
+        ..on()
+    });
+    let none = WriteOptions::trusted();
+    let ep = h
+        .service
+        .create(
+            SP_WEBHOOK_ENDPOINTS,
+            json!({"name": "ep", "url": "https://hooks.example.com/in", "secret": SECRET}),
+            &none,
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.service
+        .create(
+            SP_WEBHOOK_SUBSCRIPTIONS,
+            json!({"endpoint_id": ep, "table_name": "tasks", "event": "created"}),
+            &none,
+        )
+        .await
+        .unwrap();
+    h.queue.delay_dispatch(Duration::from_millis(300));
+    for i in 0..4 {
+        h.service
+            .create("tasks", json!({"name": format!("t{i}")}), &none)
+            .await
+            .unwrap();
+    }
+    // Four batches run together (global 8), not one after another (4 x 300 ms).
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(h.queue.jobs().len(), 4);
+    assert_eq!(h.trigger.stats().dropped_events, 0);
+}
+
+#[tokio::test]
+async fn f74_fix_busy_tenants_cannot_lock_a_new_tenant_out_of_the_shared_backlog() {
+    let h = harness_with(WebhookSettings {
+        max_concurrency: 1,
+        max_concurrency_per_tenant: 1,
+        max_pending_per_tenant: 5,
+        max_pending_global: 40,
+        ..on()
+    });
+    let tenants: Vec<String> = (0..13).map(|i| format!("t{i}")).collect();
+    for t in &tenants {
+        let e = endpoint(&h, t, "https://hooks.example.com/in").await;
+        subscribe(&h, t, &e, "notes", "created").await;
+    }
+    h.queue.delay_dispatch(Duration::from_secs(30));
+    // 12 tenants each push to their cap (60 attempts for a shared backlog of 40).
+    for t in &tenants[..12] {
+        for i in 0..5 {
+            h.service
+                .create("notes", json!({"title": format!("{t}-{i}")}), &opts(t))
+                .await
+                .unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = h.trigger.stats().dropped_events;
+    assert!(
+        before > 0,
+        "the busy tenants are held below the shared limit"
+    );
+    // A 13th tenant with nothing waiting is still admitted.
+    h.service
+        .create("notes", json!({"title": "late"}), &opts(&tenants[12]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        h.trigger.stats().dropped_events,
+        before,
+        "the 13th tenant was admitted"
+    );
+    assert!(h.trigger.active_tenant_gates() >= 13);
+}
+
+#[tokio::test]
+async fn f74_fix_caps_hold_inside_one_bulk_batch() {
+    use sp_api_rust::crud::service::BatchOp;
+    let h = h74(
+        WebhookSettings {
+            max_endpoints_per_tenant: 2,
+            ..on()
+        },
+        true,
+    );
+    let ops = (0..5)
+        .map(|i| {
+            BatchOp::Create(json!({"name": "n", "url": format!("https://hooks.example.com/{i}"), "secret": SECRET}))
+        })
+        .collect();
+    let err = h
+        .service
+        .batch(SP_WEBHOOK_ENDPOINTS, ops, &opts("t1"), |_, _| None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+    assert!(
+        rows(&h, SP_WEBHOOK_ENDPOINTS).await.is_empty(),
+        "the batch rolls back whole"
+    );
+}
+
+#[tokio::test]
+async fn f74_fix_dropped_rows_are_bounded_per_batch_but_counters_stay_exact() {
+    let h = harness_with(WebhookSettings {
+        max_endpoints_per_event: 1,
+        ..on()
+    });
+    for i in 0..151 {
+        let e = endpoint(&h, "t1", &format!("https://hooks.example.com/{i}")).await;
+        subscribe(&h, "t1", &e, "notes", "created").await;
+    }
+    h.service
+        .create("notes", json!({"title": "x"}), &opts("t1"))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while h.trigger.stats().drop_rows_logged < 100 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stats = h.trigger.stats();
+    assert_eq!(stats.endpoints_truncated, 150);
+    assert_eq!(stats.drop_rows_logged, 100);
+    let all = h
+        .service
+        .list(
+            SP_WEBHOOK_DELIVERIES,
+            &[("per_page", "500")],
+            &WriteOptions::trusted(),
+            &ListOptions::default(),
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(all.iter().filter(|r| r["status"] == "dropped").count(), 100);
+}
+
+#[test]
+fn f74_fix_an_invalid_port_list_blocks_everything_and_port_zero_is_never_allowed() {
+    use sp_api_rust::SpWebhooksConfig;
+    let with = |ports: &str| {
+        let config = SpWebhooksConfig {
+            allowed_ports: Some(ports.to_owned()),
+            ..SpWebhooksConfig::default()
+        };
+        sp_api_rust::modules::webhooks::validator_for(&WebhookSettings::from_config(&config))
+    };
+    for bad in ["abc", "0", "99999", ",,"] {
+        let v = with(bad);
+        for url in [
+            "https://hooks.example.com/",
+            "https://hooks.example.com:0/",
+            "http://hooks.example.com:80/",
+            "https://hooks.example.com:8443/",
+        ] {
+            assert!(v.check_static(url).is_err(), "{bad} should block {url}");
+        }
+    }
+    let mixed = with("80, xx, 8443");
+    assert!(mixed.check_static("http://hooks.example.com/").is_ok());
+    assert!(
+        mixed
+            .check_static("https://hooks.example.com:8443/")
+            .is_ok()
+    );
+    assert!(mixed.check_static("https://hooks.example.com/").is_err());
+    assert_eq!(
+        UrlSecurityValidator::new(false).check_static("http://hooks.example.com:0/"),
+        Err(UrlRejection::Port)
+    );
+}
+
+#[test]
+fn f74_fix_empty_env_values_are_unset_for_the_alias() {
+    use sp_api_rust::SpWebhooksConfig;
+    let c = SpWebhooksConfig::default().with_aliases(|name| match name {
+        "SP_WEBHOOKS_ENABLED" => Some(String::new()),
+        "SP_LARAVEL_API_WEBHOOKS_ENABLED" => Some("true".to_owned()),
+        "SP_LARAVEL_API_WEBHOOKS_QUEUE" => Some(" ".to_owned()),
+        _ => None,
+    });
+    assert!(
+        c.enabled,
+        "an empty Rust var does not suppress the PHP alias"
+    );
+    assert!(c.queue_name.is_none(), "a blank alias is unset too");
+}
+
+#[tokio::test]
+async fn f74_fix_url_length_counts_characters_and_unchanged_long_urls_can_stay() {
+    use sp_api_rust::crud::service::RecordStore;
+    let h = h74(on(), true);
+    // 200 two-byte characters in the path: 200 chars, over 400 bytes.
+    let multibyte = format!("https://hooks.example.com/{}", "é".repeat(200));
+    let _ = endpoint(&h, "t1", &multibyte).await;
+
+    // A row longer than the column (written by another tool) keeps working: unrelated edits
+    // pass, only a changed url is held to the limit.
+    let long = format!("https://hooks.example.com/{}", "a".repeat(300));
+    let schema = h
+        .service
+        .registry()
+        .get(SP_WEBHOOK_ENDPOINTS)
+        .unwrap()
+        .clone();
+    let store = h.service.store();
+    let mut tx = store.begin_tx().await.unwrap();
+    let row =
+        json!({"name": "old", "url": long, "secret": SECRET, "is_active": true, "tenant_id": "t1"});
+    let created = store
+        .insert(&mut tx, &schema, row.as_object().unwrap().clone())
+        .await
+        .unwrap();
+    store.commit(tx).await.unwrap();
+    let id = created["id"].clone();
+    h.service
+        .update(
+            SP_WEBHOOK_ENDPOINTS,
+            &id,
+            json!({"name": "renamed", "url": long, "secret": SECRET}),
+            &opts("t1"),
+            None,
+        )
+        .await
+        .unwrap();
+    let err = h
+        .service
+        .update(
+            SP_WEBHOOK_ENDPOINTS,
+            &id,
+            json!({"name": "renamed", "url": format!("{long}b"), "secret": SECRET}),
+            &opts("t1"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
 }

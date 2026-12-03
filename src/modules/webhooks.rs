@@ -83,7 +83,7 @@ const ALWAYS_EXCLUDED: [&str; 2] = ["password", "remember_token"];
 const USER_AGENT: &str = concat!("sp-api-rust-webhooks/", env!("CARGO_PKG_VERSION"));
 const REDACTED: &str = "[redacted]";
 
-fn is_webhook_table(name: &str) -> bool {
+pub(crate) fn is_webhook_table(name: &str) -> bool {
     matches!(
         name,
         SP_WEBHOOK_ENDPOINTS | SP_WEBHOOK_SUBSCRIPTIONS | SP_WEBHOOK_DELIVERIES
@@ -141,6 +141,8 @@ pub struct WebhookSettings {
     /// `0` means no limit.
     pub max_endpoints_per_event: usize,
     pub max_concurrency: usize,
+    /// Batches in flight or waiting, all tenants together.
+    pub max_pending_global: usize,
     /// Batches one tenant may have in flight or waiting; `0` means no per-tenant limit.
     pub max_pending_per_tenant: usize,
     /// Batches one tenant may process at once (at least 1).
@@ -174,6 +176,9 @@ impl WebhookSettings {
             max_endpoints_per_event: usize::try_from(config.max_endpoints_per_event)
                 .unwrap_or(usize::MAX),
             max_concurrency: usize::try_from(config.max_concurrency).unwrap_or(8).max(1),
+            max_pending_global: usize::try_from(config.max_pending_global)
+                .unwrap_or(1000)
+                .max(1),
             max_pending_per_tenant: usize::try_from(config.max_pending_per_tenant)
                 .unwrap_or(usize::MAX),
             max_concurrency_per_tenant: usize::try_from(config.max_concurrency_per_tenant)
@@ -846,7 +851,8 @@ const MAX_DROP_ROWS_PER_BATCH: usize = 100;
 /// Batches (observer calls) that may wait for a permit, all tenants together; beyond it new
 /// ones are dropped and counted instead of piling up tasks. Each tenant is further bound by
 /// `max_pending_per_tenant`, so one tenant cannot use up this shared allowance.
-const MAX_PENDING_BATCHES: usize = 1000;
+/// Share of the shared backlog open to tenants that already have batches waiting.
+const BACKLOG_SHARE_PERCENT: usize = 80;
 /// Deliveries one batch may create (a bulk write of N rows x M endpoints).
 const MAX_DELIVERIES_PER_BATCH: usize = 5000;
 /// Subscription rows read per event (paged); beyond it the rest is dropped and counted.
@@ -947,6 +953,15 @@ impl<S: RecordStore + Clone + 'static> WebhookTrigger<S> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .map(str::to_owned),
         }
+    }
+
+    /// Tenant gates in use (a gate exists only while its tenant has batches waiting or running).
+    pub fn active_tenant_gates(&self) -> usize {
+        self.inner
+            .tenants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Subscription lookups made so far.
@@ -1285,41 +1300,82 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
 impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
     /// Takes a place in the backlog of `tenant`: `None` when the shared or the tenant's
     /// allowance is full (the caller drops the batch).
-    fn admit(&self, tenant: &Option<String>) -> Option<Arc<TenantGate>> {
-        if self.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_BATCHES {
+    ///
+    /// - Tenantless work (tenancy off, trusted writes) is one workload: only the global
+    ///   limits apply, so the per-tenant defaults never throttle a single-tenant setup.
+    /// - A tenant that already has batches waiting is admitted only while the shared backlog
+    ///   is below [`BACKLOG_SHARE_PERCENT`] of its limit; the rest is reserved for tenants
+    ///   with nothing waiting, so a few busy tenants cannot lock everyone else out.
+    fn admit(self: &Arc<Self>, tenant: &Option<String>) -> Option<Admission<S>> {
+        let global = self.settings.max_pending_global;
+        if self.pending.fetch_add(1, Ordering::SeqCst) >= global {
             self.pending.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        let per_tenant = self.settings.max_pending_per_tenant;
+        let tenantless = tenant.is_none();
+        let per_tenant = if tenantless {
+            0
+        } else {
+            self.settings.max_pending_per_tenant
+        };
         // Incremented under the map lock so an idle gate is never removed under a new user.
         let mut map = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
         let gate = map
             .entry(tenant.clone())
             .or_insert_with(|| {
+                let permits = if tenantless {
+                    self.settings.max_concurrency
+                } else {
+                    self.settings.max_concurrency_per_tenant
+                };
                 Arc::new(TenantGate {
                     pending: AtomicUsize::new(0),
-                    permits: tokio::sync::Semaphore::new(
-                        self.settings.max_concurrency_per_tenant.max(1),
-                    ),
+                    permits: tokio::sync::Semaphore::new(permits.max(1)),
                 })
             })
             .clone();
-        if per_tenant > 0 && gate.pending.load(Ordering::SeqCst) >= per_tenant {
+        let waiting = gate.pending.load(Ordering::SeqCst);
+        let over_tenant = per_tenant > 0 && waiting >= per_tenant;
+        let over_share = !tenantless
+            && waiting > 0
+            && self.pending.load(Ordering::SeqCst) > global * BACKLOG_SHARE_PERCENT / 100;
+        if over_tenant || over_share {
+            if waiting == 0 {
+                map.remove(tenant);
+            }
             drop(map);
             self.pending.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
         gate.pending.fetch_add(1, Ordering::SeqCst);
-        Some(gate)
+        drop(map);
+        Some(Admission {
+            inner: self.clone(),
+            tenant: tenant.clone(),
+            gate,
+        })
     }
+}
 
-    fn release(&self, tenant: &Option<String>, gate: &Arc<TenantGate>) {
-        let mut map = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
-        if gate.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-            map.remove(tenant);
+/// A place in the backlog; released on drop, so an aborted task cannot leak the counters.
+struct Admission<S: RecordStore + Clone + 'static> {
+    inner: Arc<TriggerInner<S>>,
+    tenant: Option<String>,
+    gate: Arc<TenantGate>,
+}
+
+impl<S: RecordStore + Clone + 'static> Drop for Admission<S> {
+    fn drop(&mut self) {
+        let mut map = self
+            .inner
+            .tenants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.gate.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            map.remove(&self.tenant);
         }
         drop(map);
-        self.pending.fetch_sub(1, Ordering::SeqCst);
+        self.inner.pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1332,7 +1388,7 @@ impl<S: RecordStore + Clone + 'static> WebhookObserver for WebhookTrigger<S> {
             }
             // Bounded backlog, shared AND per tenant: a flood of writes of one tenant fills
             // its own allowance, not everyone's.
-            let Some(gate) = inner.admit(&tenant) else {
+            let Some(admission) = inner.admit(&tenant) else {
                 inner
                     .dropped_events
                     .fetch_add(events.len(), Ordering::SeqCst);
@@ -1341,7 +1397,7 @@ impl<S: RecordStore + Clone + 'static> WebhookObserver for WebhookTrigger<S> {
             };
             // The tenant's own permit first, then a global one: batches waiting behind a
             // slow tenant hold no global permit, so other tenants keep flowing.
-            let tenant_permit = gate.permits.acquire().await;
+            let tenant_permit = admission.gate.permits.acquire().await;
             let permit = inner.permits.acquire().await;
             let mut cache = GroupCache::new();
             let mut batch = BatchState::default();
@@ -1360,7 +1416,7 @@ impl<S: RecordStore + Clone + 'static> WebhookObserver for WebhookTrigger<S> {
             }
             drop(permit);
             drop(tenant_permit);
-            inner.release(&tenant, &gate);
+            drop(admission);
         })
     }
 }
@@ -1592,8 +1648,11 @@ pub async fn purge_deliveries<S: RecordStore + Clone + 'static>(
     let mut report = PurgeReport::default();
     let mut cursor = String::new();
     for _ in 0..MAX_BATCHES {
+        // Terminal rows only: a `pending` (or still retrying) row belongs to a live job that
+        // will update it, however old it is.
         let mut params = vec![
             ("created_at", filter.as_str()),
+            ("status", "in.(success,failed,dropped)"),
             ("per_page", per_page.as_str()),
             ("skip_total", "true"),
         ];
@@ -1664,6 +1723,8 @@ pub struct GuardContext<'a> {
     /// The validated payload; the guard may fill defaults.
     pub data: &'a mut Map<String, Value>,
     pub opts: &'a WriteOptions,
+    /// The stored row of an update / patch of a webhook table (`None` otherwise).
+    pub current: Option<&'a Value>,
     pub access: &'a AccessControl,
     pub registry: &'a TableRegistry,
 }
@@ -1775,8 +1836,13 @@ impl WebhookWriteGuard {
         refuse_client_id(&ctx)?;
         // Re-pointing an endpoint redirects every feed subscribed to it: only a caller who
         // could read every table may do that. (A full PUT always carries the url.)
+        // An unchanged url (a PUT always carries it) re-points nothing.
+        let url_changed = ctx
+            .data
+            .get("url")
+            .is_some_and(|new| ctx.current.is_none_or(|row| row.get("url") != Some(new)));
         if matches!(ctx.action, WriteAction::Update | WriteAction::Patch)
-            && ctx.data.contains_key("url")
+            && url_changed
             && ctx.opts.enforce_access
         {
             require_read_all(&ctx).await.map_err(explain_read_all)?;
@@ -1785,7 +1851,9 @@ impl WebhookWriteGuard {
             let url = url
                 .as_str()
                 .ok_or_else(|| field_error("url", "The url must be a string."))?;
-            if url.len() > MAX_ENDPOINT_URL_LEN {
+            // Characters, like PHP `max:255`; only when the url is being set or changed, so
+            // an existing longer row can still have unrelated fields edited.
+            if url_changed && url.chars().count() > MAX_ENDPOINT_URL_LEN {
                 return Err(field_error(
                     "url",
                     "The url may not be greater than 255 characters.",

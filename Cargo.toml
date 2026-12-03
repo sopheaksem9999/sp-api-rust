@@ -93,3 +93,7 @@ required-features = ["realtime", "audit"]
 [[test]]
 name = "mcp"
 required-features = ["mcp"]
+
+[[test]]
+name = "webhooks_env_alias"
+required-features = ["webhooks"]

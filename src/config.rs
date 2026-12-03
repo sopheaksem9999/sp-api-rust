@@ -294,6 +294,11 @@ pub struct SpWebhooksConfig {
     /// Webhook fan-out batches processed at once per process (Rust-only bound).
     #[env("SP_WEBHOOKS_MAX_CONCURRENCY", default = 8)]
     pub max_concurrency: u64,
+    /// Fan-out batches in flight or waiting, all tenants together (tenants that already have
+    /// batches waiting are admitted only up to 80% of it; the rest is reserved for tenants
+    /// with nothing waiting). Rust-only bound.
+    #[env("SP_WEBHOOKS_MAX_PENDING", default = 1_000)]
+    pub max_pending_global: u64,
     /// Fan-out batches ONE tenant may have in flight or waiting; beyond it that tenant's
     /// batches are dropped and counted, so a flooding tenant cannot fill the shared backlog
     /// (Rust-only bound). `0` means no per-tenant limit.
@@ -331,11 +336,13 @@ impl SpWebhooksConfig {
     /// [`Self::effective`] over an injectable environment lookup.
     #[must_use]
     pub fn with_aliases(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        // An empty variable is unset (as for the section's own `#[env]` reads).
+        let set = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
         let pick = |rust: &str, php: &str| -> Option<String> {
-            if lookup(rust).is_some() {
+            if set(rust).is_some() {
                 return None;
             }
-            lookup(php)
+            set(php)
         };
         if let Some(v) = pick("SP_WEBHOOKS_ENABLED", "SP_LARAVEL_API_WEBHOOKS_ENABLED") {
             self.enabled = matches!(
@@ -344,7 +351,7 @@ impl SpWebhooksConfig {
             );
         }
         if let Some(v) = pick("SP_WEBHOOKS_QUEUE", "SP_LARAVEL_API_WEBHOOKS_QUEUE") {
-            self.queue_name = Some(v).filter(|v| !v.trim().is_empty());
+            self.queue_name = Some(v);
         }
         if let Some(v) = pick(
             "SP_WEBHOOKS_MAX_PAYLOAD",
