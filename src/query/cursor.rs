@@ -183,14 +183,14 @@ impl CursorPaginator {
                 }
                 if cursor_col == pk {
                     let pk_val = if tok.val.is_null() { &tok.id } else { &tok.val };
-                    let bind = cursor_value_bind(pk_val, column_type(schema, pk))?;
+                    let bind = cursor_value_bind(pk_val, column_type(schema, pk), dialect)?;
                     let p1 = placeholder(dialect, 1);
                     Some(CompiledWhere {
                         sql: format!("{pk} {op} {p1}"),
                         binds: vec![bind],
                     })
                 } else if tok.val.is_null() {
-                    let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk))?;
+                    let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk), dialect)?;
                     let p1 = placeholder(dialect, 1);
                     let sql = if effective_asc {
                         // NULLs are last: only the NULL rows after the cursor's key remain.
@@ -206,8 +206,9 @@ impl CursorPaginator {
                         binds: vec![pk_bind],
                     })
                 } else {
-                    let col_bind = cursor_value_bind(&tok.val, column_type(schema, cursor_col))?;
-                    let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk))?;
+                    let col_bind =
+                        cursor_value_bind(&tok.val, column_type(schema, cursor_col), dialect)?;
+                    let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk), dialect)?;
                     let p1 = placeholder(dialect, 1);
                     let p2 = placeholder(dialect, 2);
                     let p3 = placeholder(dialect, 3);
@@ -439,15 +440,17 @@ pub(crate) fn column_type(schema: &TableSchema, column: &str) -> Option<ColumnTy
 }
 
 /// [`json_to_bind`] for a cursor token value of a column of type `col_type`: a `DateTime`
-/// value must be `null` or a date-time string, and binds as canonical UTC text (the token itself
-/// keeps the row's text, so paging stays lossless). Anything else is forged: 422.
+/// value must be `null` or a date-time string, and binds as UTC text in `dialect`'s form (see
+/// [`datetime::format_for_dialect`]; the token itself keeps the row's text, so paging stays
+/// lossless). Anything else is forged: 422.
 #[allow(clippy::result_large_err)]
 pub(crate) fn cursor_value_bind(
     value: &Value,
     col_type: Option<ColumnType>,
+    dialect: DbDialect,
 ) -> Result<BindValue, SpApiError> {
     match (value, col_type) {
-        (Value::String(s), Some(ColumnType::DateTime)) => datetime::normalize(s)
+        (Value::String(s), Some(ColumnType::DateTime)) => datetime::normalize_for(s, dialect)
             .map(BindValue::String)
             .ok_or_else(invalid_datetime_token),
         (Value::Null, _) | (_, None) => json_to_bind(value),

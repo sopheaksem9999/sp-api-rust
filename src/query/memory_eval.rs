@@ -28,6 +28,8 @@
 //!   are bound as canonical UTC by `coerce_bind_value` (invalid ones are 422), row values and
 //!   cursor values are parsed by [`crate::query::datetime::parse_instant`], and `date_*` take the
 //!   UTC date of a row's instant.
+//! - Values are bound in PostgreSQL's form ([`MEMORY_DIALECT`]): this evaluator follows
+//!   PostgreSQL semantics wherever the dialects differ.
 
 use std::cmp::Ordering;
 
@@ -41,10 +43,13 @@ use crate::query::compiler::{
 use crate::query::cursor::{
     CursorPaginator, CursorQuery, CursorToken, column_type, cursor_value_bind, reads_backwards,
 };
-use crate::query::datetime::parse_instant;
+use crate::query::datetime::{date_prefix, parse_instant};
 use crate::query::parser::{FilterCondition, FilterExpr, Quantifier};
 use crate::query::select::{SortOrder, SortSpec};
 use crate::schema::{ColumnType, TableSchema};
+
+/// The dialect whose bind forms and semantics this evaluator mirrors.
+const MEMORY_DIALECT: DbDialect = DbDialect::Postgres;
 
 /// SQL truth value: `Some(true)`, `Some(false)` or `None` (unknown / `NULL`).
 type Truth = Option<bool>;
@@ -217,11 +222,11 @@ fn eval_op(
     col_type: Option<ColumnType>,
 ) -> Result<Truth, SpApiError> {
     let eq_to = |raw: &str| -> Result<Truth, SpApiError> {
-        let bind = coerce_bind_value(raw, col_type)?;
+        let bind = coerce_bind_value(raw, col_type, MEMORY_DIALECT)?;
         Ok(compare_typed(value, &bind, col_type).map(|o| o == Ordering::Equal))
     };
     let cmp_with = |raw: &str, accept: fn(Ordering) -> bool| -> Result<Truth, SpApiError> {
-        let bind = coerce_bind_value(raw, col_type)?;
+        let bind = coerce_bind_value(raw, col_type, MEMORY_DIALECT)?;
         Ok(compare_typed(value, &bind, col_type).map(accept))
     };
     let is_string_col = matches!(col_type, Some(ColumnType::String | ColumnType::Text));
@@ -322,7 +327,7 @@ fn eval_in(
     }
     let binds = values
         .iter()
-        .map(|raw| coerce_bind_value(raw, col_type))
+        .map(|raw| coerce_bind_value(raw, col_type, MEMORY_DIALECT))
         .collect::<Result<Vec<_>, _>>()?;
     let mut acc = Some(false);
     for bind in &binds {
@@ -346,8 +351,8 @@ fn eval_between(
             values.len()
         )));
     };
-    let low = coerce_bind_value(low, col_type)?;
-    let high = coerce_bind_value(high, col_type)?;
+    let low = coerce_bind_value(low, col_type, MEMORY_DIALECT)?;
+    let high = coerce_bind_value(high, col_type, MEMORY_DIALECT)?;
     Ok(kleene_and(
         compare_typed(value, &low, col_type).map(|o| o != Ordering::Less),
         compare_typed(value, &high, col_type).map(|o| o != Ordering::Greater),
@@ -402,29 +407,18 @@ fn eval_date(
     col_type: Option<ColumnType>,
     accept: fn(Ordering) -> bool,
 ) -> Result<Truth, SpApiError> {
-    let bind = date_part(raw.trim())
+    let bind = date_prefix(raw.trim())
         .ok_or_else(|| invalid_request(format!("Invalid date filter value `{raw}`")))?;
     let row_date = match value {
         Value::String(s) => match col_type {
             Some(ColumnType::DateTime) => parse_instant(s)
                 .map(|ts| ts.strftime("%Y-%m-%d").to_string())
-                .or_else(|| date_part(s.trim()).map(str::to_owned)),
-            _ => date_part(s.trim()).map(str::to_owned),
+                .or_else(|| date_prefix(s.trim()).map(str::to_owned)),
+            _ => date_prefix(s.trim()).map(str::to_owned),
         },
         _ => None,
     };
     Ok(row_date.map(|d| accept(d.as_str().cmp(bind))))
-}
-
-fn date_part(s: &str) -> Option<&str> {
-    let date = s.get(..10)?;
-    let b = date.as_bytes();
-    let shape_ok = b.iter().enumerate().all(|(i, c)| match i {
-        4 | 7 => *c == b'-',
-        _ => c.is_ascii_digit(),
-    });
-    let rest_ok = s.len() == 10 || matches!(s.as_bytes()[10], b'T' | b't' | b' ');
-    (shape_ok && rest_ok).then_some(date)
 }
 
 /// [`compare`] for a column of type `col_type`: on a `DateTime` column a string row value and
@@ -725,10 +719,14 @@ fn validate_keyset_token(
         } else {
             &token.val
         };
-        cursor_value_bind(pk_val, column_type(schema, pk))?;
+        cursor_value_bind(pk_val, column_type(schema, pk), MEMORY_DIALECT)?;
     } else {
-        cursor_value_bind(&token.val, column_type(schema, cursor_column))?;
-        cursor_value_bind(&token.id, column_type(schema, pk))?;
+        cursor_value_bind(
+            &token.val,
+            column_type(schema, cursor_column),
+            MEMORY_DIALECT,
+        )?;
+        cursor_value_bind(&token.id, column_type(schema, pk), MEMORY_DIALECT)?;
     }
     Ok(())
 }
@@ -771,7 +769,7 @@ pub fn apply_last_boundary(
     total: Option<u64>,
 ) -> Result<Option<Vec<Value>>, SpApiError> {
     let Some(plan) =
-        CursorPaginator::compile_last_boundary(q, sort, schema, DbDialect::Postgres, total)?
+        CursorPaginator::compile_last_boundary(q, sort, schema, MEMORY_DIALECT, total)?
     else {
         return Ok(None);
     };
@@ -929,16 +927,6 @@ mod tests {
             validate_filter(&cond("name", FilterOperator::DateEq, &["soon"]), &s).unwrap_err();
         assert!(err.to_string().contains("soon"));
         assert!(validate_filter(&cond("amount", FilterOperator::Gt, &["1.5"]), &s).is_ok());
-    }
-
-    #[test]
-    fn date_part_shape() {
-        assert_eq!(date_part("2026-01-02"), Some("2026-01-02"));
-        assert_eq!(date_part("2026-01-02T03:04:05Z"), Some("2026-01-02"));
-        assert_eq!(date_part("2026-01-02 03:04:05"), Some("2026-01-02"));
-        assert_eq!(date_part("2026-1-02"), None);
-        assert_eq!(date_part("2026-01-023"), None);
-        assert_eq!(date_part("soon"), None);
     }
 
     #[test]

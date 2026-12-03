@@ -531,8 +531,13 @@ fn compile_date_cmp(
     operator: FilterOperator,
     state: &mut CompilerState<'_>,
 ) -> Result<String, SpApiError> {
-    let val = first_value(values, operator)?.to_owned();
-    let p = state.push_bind(BindValue::String(val));
+    // Bind the value's date (its validated `YYYY-MM-DD` prefix), not the raw text: SQLite's
+    // `DATE()` would apply a time and offset in it, and an invalid date must be a 422, not a
+    // database error. The in-memory evaluator compares the same prefix.
+    let raw = first_value(values, operator)?;
+    let date = datetime::date_prefix(raw.trim())
+        .ok_or_else(|| invalid_request(format!("Invalid date filter value `{raw}`")))?;
+    let p = state.push_bind(BindValue::String(date.to_owned()));
     Ok(format!("DATE({col_ref}) {sql_op} DATE({p})"))
 }
 
@@ -584,7 +589,7 @@ fn push_typed(
     col_type: Option<ColumnType>,
     state: &mut CompilerState<'_>,
 ) -> Result<String, SpApiError> {
-    let bind = coerce_bind_value(raw, col_type)?;
+    let bind = coerce_bind_value(raw, col_type, state.ctx.dialect)?;
     Ok(state.push_bind(bind))
 }
 
@@ -592,6 +597,7 @@ fn push_typed(
 pub(crate) fn coerce_bind_value(
     raw: &str,
     col_type: Option<ColumnType>,
+    dialect: DbDialect,
 ) -> Result<BindValue, SpApiError> {
     match col_type {
         Some(ColumnType::Integer | ColumnType::BigInt) => raw
@@ -616,9 +622,10 @@ pub(crate) fn coerce_bind_value(
                 "Invalid boolean filter value `{raw}`"
             ))),
         },
-        // Bound as an instant in canonical UTC text, the way the database casts the string:
-        // offsets apply, no offset is UTC, a bare date is midnight (SPAPI-67).
-        Some(ColumnType::DateTime) => datetime::normalize(raw)
+        // Bound as an instant in UTC text, the way the database casts the string: offsets
+        // apply, no offset is UTC, a bare date is midnight (SPAPI-67). The text is in the
+        // dialect's form (SPAPI-68): SQLite compares it with the stored text.
+        Some(ColumnType::DateTime) => datetime::normalize_for(raw, dialect)
             .map(BindValue::String)
             .ok_or_else(|| invalid_request(format!("Invalid datetime filter value `{raw}`"))),
         _ => Ok(BindValue::String(raw.to_owned())),

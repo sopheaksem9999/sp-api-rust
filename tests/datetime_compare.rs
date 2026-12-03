@@ -689,3 +689,219 @@ fn forged_non_string_cursor_values_on_a_datetime_column_return_422_in_both_evalu
     assert!(CursorPaginator::compile_keyset(&q, &sort, &schema, DbDialect::Postgres).is_ok());
     assert!(apply_keyset(tie_seed(), &q, &sort, &schema).is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// SPAPI-68: DateTime binds in each database's form
+// ---------------------------------------------------------------------------
+
+fn filter_binds(column: &str, raw: &str, dialect: DbDialect) -> Vec<BindValue> {
+    apply_request_filters(
+        &[(column, raw)],
+        &events_schema(),
+        None,
+        dialect,
+        3,
+        false,
+        None,
+    )
+    .unwrap()
+    .where_clause
+    .expect("a where clause")
+    .binds
+}
+
+fn s(v: &str) -> BindValue {
+    BindValue::String(v.to_owned())
+}
+
+#[test]
+fn datetime_filter_binds_use_each_dialects_text_form() {
+    for (raw, pg, mysql, sqlite) in [
+        (
+            "gte.2026-12-03T17:00:00+07:00",
+            "2026-12-03T10:00:00.000000Z",
+            "2026-12-03 10:00:00.000000",
+            "2026-12-03 10:00:00",
+        ),
+        (
+            "lt.2026-12-03T17:00:00.5+07:00",
+            "2026-12-03T10:00:00.500000Z",
+            "2026-12-03 10:00:00.500000",
+            "2026-12-03 10:00:00.500",
+        ),
+        (
+            "eq.2026-12-03 10:00:00.123456",
+            "2026-12-03T10:00:00.123456Z",
+            "2026-12-03 10:00:00.123456",
+            "2026-12-03 10:00:00.123456",
+        ),
+        (
+            "gt.2026-12-03",
+            "2026-12-03T00:00:00.000000Z",
+            "2026-12-03 00:00:00.000000",
+            "2026-12-03 00:00:00",
+        ),
+    ] {
+        assert_eq!(
+            filter_binds("created_at", raw, DbDialect::Postgres),
+            vec![s(pg)],
+            "{raw}"
+        );
+        assert_eq!(
+            filter_binds("created_at", raw, DbDialect::Mysql),
+            vec![s(mysql)],
+            "{raw}"
+        );
+        assert_eq!(
+            filter_binds("created_at", raw, DbDialect::Sqlite),
+            vec![s(sqlite)],
+            "{raw}"
+        );
+    }
+    // Lists and ranges too.
+    assert_eq!(
+        filter_binds(
+            "created_at",
+            "between.2026-12-03T00:00:00Z,2026-12-04T01:02:03.000004+01:00",
+            DbDialect::Sqlite
+        ),
+        vec![s("2026-12-03 00:00:00"), s("2026-12-04 00:02:03.000004")]
+    );
+    assert_eq!(
+        filter_binds(
+            "created_at",
+            "in.(2026-12-03T00:00:00Z,2026-12-04T00:00:00Z)",
+            DbDialect::Mysql
+        ),
+        vec![
+            s("2026-12-03 00:00:00.000000"),
+            s("2026-12-04 00:00:00.000000")
+        ]
+    );
+}
+
+#[test]
+fn datetime_cursor_binds_use_each_dialects_text_form() {
+    let schema = events_schema();
+    let sort = SortSpec {
+        column: "created_at".to_owned(),
+        order: SortOrder::Desc,
+    };
+    let q = CursorQuery {
+        cursor: Some(CursorToken {
+            col: "created_at".to_owned(),
+            val: json!("2026-12-03T17:00:00.12345+07:00"),
+            id: json!(4),
+        }),
+        direction: CursorDirection::Next,
+        cursor_column: "created_at".to_owned(),
+        per_page: 2,
+        include_total: false,
+    };
+    for (dialect, want) in [
+        (DbDialect::Postgres, "2026-12-03T10:00:00.123450Z"),
+        (DbDialect::Mysql, "2026-12-03 10:00:00.123450"),
+        (DbDialect::Sqlite, "2026-12-03 10:00:00.123450"),
+    ] {
+        let wc = CursorPaginator::compile_keyset(&q, &sort, &schema, dialect)
+            .unwrap()
+            .where_clause
+            .unwrap();
+        assert_eq!(
+            wc.binds,
+            vec![s(want), s(want), BindValue::Int(4)],
+            "{dialect:?}"
+        );
+    }
+}
+
+/// SQLite compares the stored text: the bound form must sort like the instant it stands for
+/// against Laravel's `Y-m-d H:i:s[.fraction]` text.
+#[test]
+fn sqlite_bind_text_sorts_like_the_instant() {
+    let instants = [
+        "2026-12-03T09:59:59.999999Z",
+        "2026-12-03T10:00:00Z",
+        "2026-12-03T10:00:00.000001Z",
+        "2026-12-03T10:00:00.01Z",
+        "2026-12-03T10:00:00.1Z",
+        "2026-12-03T10:00:00.123Z",
+        "2026-12-03T10:00:00.1234Z",
+        "2026-12-03T10:00:00.5Z",
+        "2026-12-03T10:00:01Z",
+        "2026-12-04T00:00:00Z",
+    ];
+    let texts: Vec<String> = instants
+        .iter()
+        .map(
+            |raw| match filter_binds("created_at", &format!("eq.{raw}"), DbDialect::Sqlite)[0] {
+                BindValue::String(ref t) => t.clone(),
+                ref other => panic!("{other:?}"),
+            },
+        )
+        .collect();
+    for pair in texts.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "`{}` must sort before `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+    // Laravel's default stored text for a whole second is matched exactly.
+    assert_eq!(texts[1], "2026-12-03 10:00:00");
+}
+
+#[test]
+fn date_operators_validate_and_bind_the_date_on_every_dialect() {
+    let schema = events_schema();
+    for raw in [
+        "date_eq.soon",
+        "date_gt.2026-13-45",
+        "date_lt.2026-02-30",
+        "date_gte.12/03/2026",
+        "not.date_eq.2026-12-3",
+    ] {
+        for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+            let err = apply_request_filters(
+                &[("created_at", raw)],
+                &schema,
+                None,
+                dialect,
+                3,
+                false,
+                None,
+            )
+            .expect_err(raw);
+            assert_422(&err, "Invalid date filter value");
+        }
+    }
+    // The in-memory evaluator refuses the same values, with the same message.
+    let expr = sp_api_rust::query::parser::FilterExpr::Condition(
+        sp_api_rust::query::parser::FilterCondition {
+            relation: None,
+            column: "created_at".to_owned(),
+            operator: sp_api_rust::query::catalog::FilterOperator::DateGt,
+            negated: false,
+            quantifier: None,
+            values: vec!["2026-13-45".to_owned()],
+        },
+    );
+    let err = sp_api_rust::query::memory_eval::validate_filter(&expr, &schema).unwrap_err();
+    assert_422(&err, "Invalid date filter value `2026-13-45`");
+
+    // The bound value is the date itself (the value's `YYYY-MM-DD` prefix, as in memory), so
+    // no database applies the value's time or offset (SQLite's `DATE()` would).
+    for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+        assert_eq!(
+            filter_binds("created_at", "date_eq.2026-12-03T23:00:00-05:00", dialect),
+            vec![s("2026-12-03")],
+            "{dialect:?}"
+        );
+        assert_eq!(
+            filter_binds("due_on", "date_lte.2026-12-03", dialect),
+            vec![s("2026-12-03")],
+            "{dialect:?}"
+        );
+    }
+}
