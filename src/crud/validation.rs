@@ -268,10 +268,10 @@ impl RecordValidator for DefaultValidator {
             if let Some(col) = schema.columns.get(key)
                 && !matches_column_type(value, col.col_type)
             {
-                errors.entry(key.clone()).or_default().push(format!(
-                    "The {} field must be a valid {:?}.",
-                    key, col.col_type
-                ));
+                errors
+                    .entry(key.clone())
+                    .or_default()
+                    .push(type_error_message(key, col.col_type));
             }
         }
 
@@ -293,16 +293,27 @@ fn is_required_on_create(col: &crate::schema::ColumnDef, schema: &TableSchema) -
         && schema.version_column.as_deref() != Some(col.name.as_str())
 }
 
+/// PHP maps date/timestamp columns to Laravel's `date` rule, with its message.
+fn type_error_message(key: &str, col_type: ColumnType) -> String {
+    match col_type {
+        ColumnType::Date | ColumnType::DateTime => format!("The {key} field must be a valid date."),
+        other => format!("The {key} field must be a valid {other:?}."),
+    }
+}
+
 fn matches_column_type(value: &Value, col_type: ColumnType) -> bool {
     match col_type {
         ColumnType::Integer | ColumnType::BigInt => value.is_i64() || value.is_u64(),
         ColumnType::Float | ColumnType::Decimal => value.is_number(),
         ColumnType::Boolean => value.is_boolean(),
-        ColumnType::String
-        | ColumnType::Text
-        | ColumnType::Date
-        | ColumnType::DateTime
-        | ColumnType::Uuid => value.is_string(),
+        ColumnType::String | ColumnType::Text | ColumnType::Uuid => value.is_string(),
+        // Laravel `date` parity, but stricter (SPAPI-67): only what `parse_instant` reads
+        // (offset forms, no offset as UTC, a bare date), never `strtotime` words such as
+        // `tomorrow`. The query engine compares these columns as instants, so stored text that
+        // is not a date-time would break filters and cursor paging.
+        ColumnType::Date | ColumnType::DateTime => value
+            .as_str()
+            .is_some_and(|s| crate::query::datetime::parse_instant(s).is_some()),
         ColumnType::Json => true,
     }
 }

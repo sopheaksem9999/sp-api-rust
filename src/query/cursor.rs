@@ -375,13 +375,17 @@ pub(crate) fn json_to_bind(value: &Value) -> Result<BindValue, SpApiError> {
     }
 }
 
+fn invalid_datetime_token() -> SpApiError {
+    invalid_request("Invalid cursor token: cursor value is not a valid datetime")
+}
+
 pub(crate) fn column_type(schema: &TableSchema, column: &str) -> Option<ColumnType> {
     schema.columns.get(column).map(|c| c.col_type)
 }
 
 /// [`json_to_bind`] for a cursor token value of a column of type `col_type`: a `DateTime`
-/// string must be a date-time and binds as canonical UTC text (the token itself keeps the row's
-/// text, so paging stays lossless). A forged one is a 422.
+/// value must be `null` or a date-time string, and binds as canonical UTC text (the token itself
+/// keeps the row's text, so paging stays lossless). Anything else is forged: 422.
 #[allow(clippy::result_large_err)]
 pub(crate) fn cursor_value_bind(
     value: &Value,
@@ -390,9 +394,9 @@ pub(crate) fn cursor_value_bind(
     match (value, col_type) {
         (Value::String(s), Some(ColumnType::DateTime)) => datetime::normalize(s)
             .map(BindValue::String)
-            .ok_or_else(|| {
-                invalid_request("Invalid cursor token: cursor value is not a valid datetime")
-            }),
+            .ok_or_else(invalid_datetime_token),
+        (Value::Null, _) | (_, None) => json_to_bind(value),
+        (_, Some(ColumnType::DateTime)) => Err(invalid_datetime_token()),
         _ => json_to_bind(value),
     }
 }

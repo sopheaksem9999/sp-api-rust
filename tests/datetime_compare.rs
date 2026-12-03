@@ -25,6 +25,9 @@ fn events_schema() -> TableSchema {
         .column(ColumnDef::new("name", ColumnType::String))
         .column(ColumnDef::new("created_at", ColumnType::DateTime))
         .column(ColumnDef::new("updated_at", ColumnType::DateTime))
+        // Client-writable date columns.
+        .column(ColumnDef::new("due_at", ColumnType::DateTime))
+        .column(ColumnDef::new("due_on", ColumnType::Date))
 }
 
 fn ids(rows: &[Value]) -> Vec<i64> {
@@ -527,4 +530,162 @@ async fn service_list_filters_sorts_and_pages_datetime_as_instants() {
         .await
         .unwrap_err();
     assert_422(&err, "Invalid datetime filter value");
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: write validation (I1) and non-string cursor values (M4)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn writing_a_non_date_to_a_date_column_is_422_even_when_trusted() {
+    let svc = service();
+    for opts in [
+        WriteOptions::trusted(),
+        WriteOptions {
+            override_timestamps: true,
+            ..WriteOptions::trusted()
+        },
+    ] {
+        for (field, bad) in [
+            ("due_at", json!("tbd")),
+            ("due_at", json!("2026-13-01T00:00:00Z")),
+            ("due_at", json!(5)),
+            ("due_on", json!("someday")),
+            ("created_at", json!("yesterday-ish")),
+        ] {
+            if field == "created_at" && !opts.override_timestamps {
+                continue; // stripped from the payload without override_timestamps
+            }
+            let err = svc
+                .create("events", json!({"name": "x", field: bad}), &opts)
+                .await
+                .expect_err(&format!("{field}={bad} must be refused"));
+            assert_eq!(err.status_code(), 422, "{field}={bad}");
+            assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+            let body = err.to_json_body("req");
+            assert_eq!(body["error_code"], 10004);
+            assert_eq!(
+                body["errors"][field],
+                json!([format!("The {field} field must be a valid date.")]),
+                "{field}={bad}"
+            );
+        }
+    }
+
+    // Updates are validated too.
+    let opts = WriteOptions::trusted();
+    let created = svc
+        .create("events", json!({"name": "ok"}), &opts)
+        .await
+        .unwrap();
+    let err = svc
+        .update(
+            "events",
+            &created["id"],
+            json!({"due_at": "tbd"}),
+            &opts,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), 422);
+    assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn valid_date_values_in_any_accepted_form_are_written_and_page_cleanly() {
+    let svc = service();
+    let opts = WriteOptions::trusted();
+    let values = [
+        "2026-12-03T17:00:00.12345+07:00", // 10:00:00.12345Z
+        "2026-12-03T10:00:00.123451Z",
+        "2026-12-03 10:00:00",
+        "2026-12-03",
+        "2026-12-03T10:00:00.123450Z",
+        "2026-12-03T10:00:00.9Z",
+    ];
+    for v in values {
+        svc.create(
+            "events",
+            json!({"name": "n", "due_at": v, "due_on": "2026-12-03"}),
+            &opts,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{v} should be accepted: {e}"));
+    }
+
+    // ids 1..=6 in insert order; asc by instant: 4 (00:00), 3 (10:00), 1=5 (.12345), 2, 6.
+    let list_opts = ListOptions::default();
+    for (order, expected) in [
+        ("asc", vec![4, 3, 1, 5, 2, 6]),
+        ("desc", vec![6, 2, 5, 1, 3, 4]),
+    ] {
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let mut params: Vec<(&str, &str)> =
+                vec![("sortby", "due_at"), ("order", order), ("per_page", "2")];
+            if let Some(ref c) = cursor {
+                params.push(("cursor", c));
+            }
+            let page = svc
+                .list("events", &params, &opts, &list_opts)
+                .await
+                .unwrap();
+            if page.rows.is_empty() {
+                break;
+            }
+            seen.extend(ids(&page.rows));
+            cursor = page.meta.next_cursor;
+        }
+        assert_eq!(seen, expected, "order {order}");
+    }
+}
+
+#[test]
+fn forged_non_string_cursor_values_on_a_datetime_column_return_422_in_both_evaluators() {
+    let schema = events_schema();
+    let sort = SortSpec {
+        column: "created_at".to_owned(),
+        order: SortOrder::Desc,
+    };
+    for val in [json!(5), json!(true), json!(1.5)] {
+        for direction in [CursorDirection::Next, CursorDirection::Prev] {
+            let q = CursorQuery {
+                cursor: Some(CursorToken {
+                    col: "created_at".to_owned(),
+                    val: val.clone(),
+                    id: json!(3),
+                }),
+                direction,
+                cursor_column: "created_at".to_owned(),
+                per_page: 2,
+                include_total: false,
+            };
+            let sql_err = CursorPaginator::compile_keyset(&q, &sort, &schema, DbDialect::Postgres)
+                .expect_err(&format!("{val} must be refused"));
+            let mem_err = apply_keyset(tie_seed(), &q, &sort, &schema).unwrap_err();
+            assert_422(
+                &sql_err,
+                "Invalid cursor token: cursor value is not a valid datetime",
+            );
+            assert_eq!(mem_err.to_string(), sql_err.to_string());
+            assert_eq!(mem_err.error_code(), sql_err.error_code());
+        }
+    }
+
+    // A NULL cursor value stays valid (NULL rows page through the NULL tie-break).
+    let q = CursorQuery {
+        cursor: Some(CursorToken {
+            col: "created_at".to_owned(),
+            val: Value::Null,
+            id: json!(3),
+        }),
+        direction: CursorDirection::Next,
+        cursor_column: "created_at".to_owned(),
+        per_page: 2,
+        include_total: false,
+    };
+    assert!(CursorPaginator::compile_keyset(&q, &sort, &schema, DbDialect::Postgres).is_ok());
+    assert!(apply_keyset(tie_seed(), &q, &sort, &schema).is_ok());
 }

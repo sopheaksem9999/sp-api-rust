@@ -12,8 +12,7 @@
 //! - date only (`2026-12-03`): midnight UTC.
 //!
 //! The canonical text (stamps, normalized binds) is fixed-precision UTC,
-//! `YYYY-MM-DDTHH:MM:SS.ffffffZ`: Laravel's date serialization, microseconds as the database
-//! keeps them.
+//! `YYYY-MM-DDTHH:MM:SS.ffffffZ` (Laravel's date serialization), rounded to microseconds.
 
 use laravel::time::civil::{Date, DateTime};
 use laravel::time::tz::TimeZone;
@@ -46,8 +45,7 @@ fn has_offset(s: &str) -> bool {
         .is_some_and(|time| time.contains(['Z', 'z', '+']) || time.contains('-'))
 }
 
-/// Canonical text of an instant: UTC, microseconds (rounded half away from zero, as
-/// PostgreSQL rounds input), `Z`.
+/// Canonical text of an instant: UTC, rounded to microseconds, `Z`.
 pub fn format_instant(ts: Timestamp) -> String {
     let rounded = ts
         .round(
