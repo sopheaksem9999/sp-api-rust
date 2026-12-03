@@ -13,7 +13,7 @@ use sp_api_rust::schema::{
 #[test]
 fn parses_all_catalog_operators_on_postgres_and_round_trips() {
     let all = FilterOperatorCatalog::all_operators();
-    assert_eq!(all.len(), 43);
+    assert_eq!(all.len(), 44);
 
     for &op in all {
         let token = op.as_str();
@@ -93,6 +93,7 @@ fn normalizes_negated_pairs_and_sets_negated_flag_for_others() {
 fn rejects_double_negation_with_422_naming_the_operator() {
     let invalid = [
         ("not.not_like", "not_like"),
+        ("not.not_ilike", "not_ilike"),
         ("not.neq", "neq"),
         ("not.not_in", "not_in"),
         ("not.is_not", "is_not"),
@@ -581,6 +582,10 @@ fn like_and_ilike_wrap_the_value_as_a_contains_pattern_like_php() {
             // JS client: `{ name: { not: { ilike: 'x' } } }` -> `name=not.ilike.x`.
             ("not.ilike.x", &neg_ilike, "%x%"),
             ("not.ilike.a*b", &neg_ilike, "%a%b%"),
+            // SPAPI-71: bare `not_ilike` equals `not.ilike` exactly.
+            ("not_ilike.x", &neg_ilike, "%x%"),
+            ("not_ilike.a*b", &neg_ilike, "%a%b%"),
+            ("not_ilike.100\\%", &neg_ilike, "%100\\%%"),
         ] {
             let (got_sql, binds) = compile_for_dialect("display_name", value, dialect);
             assert_eq!(&got_sql, sql, "`{value}` on {dialect:?}");
@@ -765,4 +770,26 @@ fn rejects_non_finite_float_literals_with_422() {
             "for `{raw}`"
         );
     }
+}
+
+/// SPAPI-71: `not_ilike` parses bare, equals `not.ilike` once compiled, and cannot be negated.
+#[test]
+fn not_ilike_is_a_bare_operator_equal_to_not_dot_ilike() {
+    for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+        let resolved = FilterOperatorCatalog::parse("not_ilike", dialect).expect("parses");
+        assert_eq!(resolved.operator, FilterOperator::NotIlike);
+        assert!(!resolved.negated);
+        assert_eq!(FilterOperator::NotIlike.as_str(), "not_ilike");
+        for value in ["x", "a*b", "%_", "O'Brien'; DROP TABLE t;--"] {
+            let bare = compile_for_dialect("display_name", &format!("not_ilike.{value}"), dialect);
+            let dotted =
+                compile_for_dialect("display_name", &format!("not.ilike.{value}"), dialect);
+            assert_eq!(bare, dotted, "`{value}` on {dialect:?}");
+            assert!(
+                !bare.0.contains("DROP"),
+                "value must stay a bound parameter"
+            );
+        }
+    }
+    assert!(FilterOperator::ALL.contains(&FilterOperator::NotIlike));
 }

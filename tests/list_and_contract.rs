@@ -232,6 +232,19 @@ fn like_family() {
         matching_ids(&[("name", "not.ilike.*acme*")]),
         vec![2, 3, 5, 6]
     );
+    // SPAPI-71: bare `not_ilike` equals `not.ilike` (case-insensitive, `*` alias).
+    assert_eq!(
+        matching_ids(&[("name", "not_ilike.acme")]),
+        vec![2, 3, 5, 6]
+    );
+    assert_eq!(
+        matching_ids(&[("name", "not_ilike.*acme*")]),
+        matching_ids(&[("name", "not.ilike.*acme*")])
+    );
+    assert_eq!(
+        matching_ids(&[("name", "not_ilike.ac*bs")]),
+        matching_ids(&[("name", "not.ilike.ac*bs")])
+    );
     assert_eq!(
         matching_ids(&[("name", "not_like.Inc")]),
         vec![2, 3, 4, 5, 6]
@@ -266,10 +279,11 @@ fn like_family() {
         matching_ids(&[("notes", "not.contains.zzz")]),
         vec![1, 2, 4, 5, 6]
     );
-    // Backslash escapes a wildcard (default LIKE escape); the value is not escaped for the
-    // caller, so `%` / `_` stay wildcards inside the contains pattern.
-    assert_eq!(matching_ids(&[("notes", r"like.100\%")]), vec![4]);
-    assert_eq!(matching_ids(&[("notes", r"like.a\_b")]), vec![5]);
+    // SPAPI-71: no escape character (PHP escapes nothing; SQLite has none), so `\` is a
+    // literal and `%` / `_` stay wildcards inside the contains pattern.
+    assert_eq!(matching_ids(&[("notes", "like.100%")]), vec![4]);
+    assert_eq!(matching_ids(&[("notes", r"like.100\%")]), Vec::<i64>::new());
+    assert_eq!(matching_ids(&[("notes", r"like.a\_b")]), Vec::<i64>::new());
     assert_eq!(matching_ids(&[("notes", "like.a_b")]), vec![5]);
     assert_eq!(matching_ids(&[("notes", "like._")]), vec![1, 4, 5, 6]);
 }

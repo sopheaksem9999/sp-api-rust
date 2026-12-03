@@ -396,15 +396,19 @@ fn compile_single_op(
             let p = state.push_bind(BindValue::String(pat));
             Ok(format!("{col_ref} NOT LIKE {p}"))
         }
-        FilterOperator::Ilike => {
+        FilterOperator::Ilike | FilterOperator::NotIlike => {
             // PHP's relation-filter `ilike` keeps `*` literal; Rust shares this path, so `*` -> `%` there too.
             let pat = ilike_pattern(first_value(values, operator)?);
             let p = state.push_bind(BindValue::String(pat));
-            match dialect {
-                DbDialect::Postgres => Ok(format!("{col_ref} ILIKE {p}")),
-                DbDialect::Mysql | DbDialect::Sqlite => {
-                    Ok(format!("LOWER({col_ref}) LIKE LOWER({p})"))
-                }
+            let positive = match dialect {
+                DbDialect::Postgres => format!("{col_ref} ILIKE {p}"),
+                DbDialect::Mysql | DbDialect::Sqlite => format!("LOWER({col_ref}) LIKE LOWER({p})"),
+            };
+            // Bare `not_ilike` is `not.ilike`: same wrapper, same NULL behaviour.
+            if operator == FilterOperator::NotIlike {
+                Ok(format!("NOT ({positive})"))
+            } else {
+                Ok(positive)
             }
         }
         FilterOperator::Regex | FilterOperator::Match => {

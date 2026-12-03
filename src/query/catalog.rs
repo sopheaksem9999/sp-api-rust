@@ -38,6 +38,7 @@ pub enum FilterOperator {
     EndsWith,
     NotEndsWith,
     Ilike,
+    NotIlike,
     Regex,
     Match,
     Imatch,
@@ -88,6 +89,7 @@ impl FilterOperator {
         Self::EndsWith,
         Self::NotEndsWith,
         Self::Ilike,
+        Self::NotIlike,
         Self::Regex,
         Self::Match,
         Self::Imatch,
@@ -135,6 +137,7 @@ impl FilterOperator {
             Self::EndsWith => "ends_with",
             Self::NotEndsWith => "not_ends_with",
             Self::Ilike => "ilike",
+            Self::NotIlike => "not_ilike",
             Self::Regex => "regex",
             Self::Match => "match",
             Self::Imatch => "imatch",
@@ -204,6 +207,7 @@ impl FilterOperator {
             "ends_with" => Some(Self::EndsWith),
             "not_ends_with" => Some(Self::NotEndsWith),
             "ilike" => Some(Self::Ilike),
+            "not_ilike" => Some(Self::NotIlike),
             "regex" => Some(Self::Regex),
             "match" => Some(Self::Match),
             "imatch" => Some(Self::Imatch),
@@ -258,6 +262,7 @@ impl FilterOperator {
                 | Self::IsNot
                 | Self::NotEmpty
                 | Self::NotLike
+                | Self::NotIlike
                 | Self::NotStartsWith
                 | Self::NotEndsWith
                 | Self::NotBetween

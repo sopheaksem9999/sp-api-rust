@@ -253,6 +253,11 @@ fn eval_op(
             false,
         )),
         FilterOperator::Ilike => like_truth(value, &ilike_pattern(first_value(values, op)?), true),
+        FilterOperator::NotIlike => kleene_not(like_truth(
+            value,
+            &ilike_pattern(first_value(values, op)?),
+            true,
+        )),
         FilterOperator::StartsWith => {
             like_truth(value, &format!("{}%", first_value(values, op)?), false)
         }
@@ -476,8 +481,8 @@ fn compare(value: &Value, bind: &BindValue) -> Option<Ordering> {
 /// Assumes PostgreSQL semantics, which is what the compiler's SQL means on Postgres:
 /// - `like` is case-sensitive (MySQL's default collations and SQLite's ASCII `LIKE` are not);
 ///   `ilike` (`case_insensitive`) lowercases both sides with Unicode rules.
-/// - `\` is the escape character (Postgres and MySQL default; SQLite has none unless
-///   `ESCAPE` is given, and the compiler does not emit one), so `\%` / `\_` are literals.
+/// - There is no escape character (SPAPI-71): `\` is a literal, as on SQLite (no default
+///   escape) and as in PHP, which escapes nothing. `%` / `_` in the value stay wildcards.
 /// - Non-string values are matched on their text (`1234`, `true`); `NULL` is unknown.
 fn like_truth(value: &Value, pattern: &str, case_insensitive: bool) -> Truth {
     let text = match value {
@@ -502,10 +507,8 @@ enum LikeToken {
 
 fn like_tokens(pattern: &str) -> Vec<LikeToken> {
     let mut out = Vec::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
+    for c in pattern.chars() {
         let tok = match c {
-            '\\' => LikeToken::Lit(chars.next().unwrap_or('\\')),
             '%' => LikeToken::AnySeq,
             '_' => LikeToken::AnyChar,
             other => LikeToken::Lit(other),
@@ -518,7 +521,7 @@ fn like_tokens(pattern: &str) -> Vec<LikeToken> {
     out
 }
 
-/// SQL `LIKE` match: `%` any sequence, `_` one character, `\` escapes the next character.
+/// SQL `LIKE` match: `%` any sequence, `_` one character, no escape character.
 fn like_match(text: &str, pattern: &str) -> bool {
     let text: Vec<char> = text.chars().collect();
     let pat = like_tokens(pattern);
@@ -823,11 +826,13 @@ mod tests {
         assert!(!like_match("abbc", "a_c"));
         assert!(like_match("", "%"));
         assert!(!like_match("", "_"));
-        assert!(like_match("a%b", r"a\%b"));
-        assert!(!like_match("axb", r"a\%b"));
-        assert!(like_match("a_b", r"a\_b"));
-        assert!(!like_match("axb", r"a\_b"));
-        assert!(like_match(r"a\b", r"a\\b"));
+        // SPAPI-71: no escape character (PHP escapes nothing; SQLite has none): `\` is literal.
+        assert!(like_match(r"100\%", r"100\%"));
+        assert!(like_match(r"100\xyz", r"100\%"));
+        assert!(!like_match("100%", r"100\%"));
+        assert!(like_match(r"a\b", r"a\b"));
+        assert!(!like_match(r"a\b", r"a\\b"));
+        assert!(like_match(r"a\_b", r"a\_b") && like_match(r"a\xb", r"a\_b"));
         assert!(like_match("mississippi", "%iss%ppi"));
         assert!(like_match("mississippi", "m%%s_s%"));
         assert!(!like_match("mississippi", "%x%"));
@@ -837,6 +842,33 @@ mod tests {
         assert_eq!(like_truth(&Value::Null, "%", false), None);
         // Numbers are matched on their text.
         assert_eq!(like_truth(&json!(1234), "12%", false), Some(true));
+    }
+
+    #[test]
+    fn not_ilike_equals_not_dot_ilike_including_null_and_case() {
+        let s = schema();
+        for (name, value, expected) in [
+            (json!("ACME Corp"), "acme", false),
+            (json!("Globex"), "acme", true),
+            (json!("Ac me"), "ac*me", false),
+            (json!("Acxxme"), "ac*me", false),
+            (json!("Globex"), "ac*me", true),
+            (Value::Null, "acme", false),
+        ] {
+            let row = json!({"id": 1, "name": name});
+            let bare = cond("name", FilterOperator::NotIlike, &[value]);
+            let mut dotted = cond("name", FilterOperator::Ilike, &[value]);
+            if let FilterExpr::Condition(c) = &mut dotted {
+                c.negated = true;
+            }
+            let got = row_matches(&bare, &row, &s).unwrap();
+            assert_eq!(
+                got,
+                row_matches(&dotted, &row, &s).unwrap(),
+                "{row} {value}"
+            );
+            assert_eq!(got, expected, "{row} {value}");
+        }
     }
 
     #[test]
@@ -894,6 +926,7 @@ mod tests {
             FilterOperator::Lte,
             FilterOperator::Like,
             FilterOperator::NotLike,
+            FilterOperator::NotIlike,
         ] {
             let expr = cond("amount", op, &["1"]);
             assert!(!row_matches(&expr, &row, &s).unwrap(), "{op:?}");

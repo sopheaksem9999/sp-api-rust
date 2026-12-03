@@ -555,6 +555,7 @@ fn operators_for(ty: ColumnType) -> Vec<&'static str> {
             "neq",
             "like",
             "ilike",
+            "not_ilike",
             "starts_with",
             "ends_with",
             "contains",
