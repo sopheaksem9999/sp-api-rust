@@ -374,6 +374,7 @@ async fn http_bulk_routes_404_when_bulk_operations_disabled() {
         let res = app
             .post(path)
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "tester")
             .json(json!([{"title": "A"}]))
             .await;
         res.assert_status(404);
@@ -384,6 +385,7 @@ async fn http_bulk_routes_404_when_bulk_operations_disabled() {
     // Nothing was written through any of them.
     app.get("/api/v1/posts/1")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 }
@@ -402,6 +404,7 @@ async fn http_bulk_max_exceeded_returns_422_and_mixed_413() {
         let res = app
             .post(path)
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "tester")
             .json(three.clone())
             .await;
         res.assert_status(422);
@@ -414,6 +417,7 @@ async fn http_bulk_max_exceeded_returns_422_and_mixed_413() {
     let mixed = app
         .post("/api/v1/posts/bulk")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(three)
         .await;
     mixed.assert_status(413);
@@ -421,6 +425,7 @@ async fn http_bulk_max_exceeded_returns_422_and_mixed_413() {
 
     app.get("/api/v1/posts/1")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 }
@@ -431,12 +436,14 @@ async fn http_bulk_create_rolls_back_on_item_failure() {
     let res = app
         .post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"title": "A"}, {"views": 1}]))
         .await;
     res.assert_status(422);
     assert_eq!(res.json()["success"], false);
     app.get("/api/v1/posts/1")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 
@@ -444,6 +451,7 @@ async fn http_bulk_create_rolls_back_on_item_failure() {
     let res = app
         .post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"title": "A"}, {"id": 7, "title": "B"}]))
         .await;
     res.assert_status(422);
@@ -453,6 +461,7 @@ async fn http_bulk_create_rolls_back_on_item_failure() {
     );
     app.get("/api/v1/posts/1")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 }
@@ -465,6 +474,7 @@ async fn http_bulk_create_update_delete_happy_paths() {
     let created = app
         .post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .header("X-Actor-Id", "spoofed")
         .json(json!([
             {"title": "A", "secret_note": "s"},
@@ -483,6 +493,7 @@ async fn http_bulk_create_update_delete_happy_paths() {
     let wrapped = app
         .post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!({"data": [{"title": "C"}]}))
         .await;
     wrapped.assert_ok();
@@ -492,6 +503,7 @@ async fn http_bulk_create_update_delete_happy_paths() {
     let updated = app
         .post("/api/v1/posts/bulk/update")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([
             {"id": 1, "title": "A2"},
             {"id": 2, "views": 9}
@@ -509,6 +521,7 @@ async fn http_bulk_create_update_delete_happy_paths() {
     let deleted = app
         .post("/api/v1/posts/bulk/delete")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!({"ids": [1, 99, 1]}))
         .await;
     deleted.assert_ok();
@@ -519,6 +532,7 @@ async fn http_bulk_create_update_delete_happy_paths() {
     let deleted = app
         .post("/api/v1/posts/bulk/delete")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"id": 2}, 3]))
         .await;
     deleted.assert_ok();
@@ -527,6 +541,7 @@ async fn http_bulk_create_update_delete_happy_paths() {
     for id in [1, 2, 3] {
         app.get(format!("/api/v1/posts/{id}"))
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "tester")
             .await
             .assert_status(404);
     }
@@ -539,6 +554,7 @@ async fn http_bulk_upsert_happy_path_and_match_on_rules() {
     let missing = app
         .post("/api/v1/posts/bulk/upsert")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"code": "A", "title": "A"}]))
         .await;
     missing.assert_status(422);
@@ -550,6 +566,7 @@ async fn http_bulk_upsert_happy_path_and_match_on_rules() {
     let lacking = app
         .post("/api/v1/posts/bulk/upsert?match_on=code")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"code": "A", "title": "A"}, {"title": "B"}]))
         .await;
     lacking.assert_status(422);
@@ -561,6 +578,7 @@ async fn http_bulk_upsert_happy_path_and_match_on_rules() {
     let first = app
         .post("/api/v1/posts/bulk/upsert?match_on=code")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([
             {"code": "A", "title": "A"},
             {"code": "B", "title": "B"}
@@ -572,6 +590,7 @@ async fn http_bulk_upsert_happy_path_and_match_on_rules() {
     let second = app
         .post("/api/v1/posts/bulk/upsert?match_on=code")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!({"data": [
             {"code": "A", "title": "A updated"},
             {"code": "C", "title": "C"}
@@ -583,15 +602,18 @@ async fn http_bulk_upsert_happy_path_and_match_on_rules() {
     let a = app
         .get("/api/v1/posts/1")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await;
     a.assert_ok();
     assert_eq!(a.json()["data"]["title"], "A updated");
     app.get("/api/v1/posts/3")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_ok();
     app.get("/api/v1/posts/4")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 
@@ -599,6 +621,7 @@ async fn http_bulk_upsert_happy_path_and_match_on_rules() {
     let encoded = app
         .post("/api/v1/posts/bulk/upsert?match_on=code%2Ctitle")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"code": "A", "title": "A updated", "views": 5}]))
         .await;
     encoded.assert_ok();
@@ -606,10 +629,12 @@ async fn http_bulk_upsert_happy_path_and_match_on_rules() {
     let a = app
         .get("/api/v1/posts/1")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await;
     assert_eq!(a.json()["data"]["views"], 5);
     app.get("/api/v1/posts/4")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 }
@@ -619,6 +644,7 @@ async fn http_bulk_mixed_happy_path() {
     let app = test_app(true, 1000);
     app.post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"title": "A"}, {"title": "B"}]))
         .await
         .assert_ok();
@@ -627,6 +653,7 @@ async fn http_bulk_mixed_happy_path() {
     let res = app
         .post("/api/v1/posts/bulk")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([
             {"title": "C", "operation": "create"},
             {"id": 1, "title": "A2", "operation": "update"},
@@ -646,6 +673,7 @@ async fn http_bulk_mixed_happy_path() {
 
     app.get("/api/v1/posts/2")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 
@@ -653,18 +681,21 @@ async fn http_bulk_mixed_happy_path() {
     let res = app
         .post("/api/v1/posts/bulk")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!({"items": [{"id": 1, "title": "A3"}, {"id": 3}]}))
         .await;
     res.assert_ok();
     assert_eq!(res.json()["data"][0]["title"], "A3");
     app.get("/api/v1/posts/3")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .await
         .assert_status(404);
 
     let empty = app
         .post("/api/v1/posts/bulk")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([]))
         .await;
     empty.assert_status(422);
@@ -680,12 +711,14 @@ async fn http_bulk_cannot_reach_another_tenants_rows() {
     let app = test_app(true, 1000);
     app.post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"code": "A", "title": "t1 A"}, {"code": "B", "title": "t1 B"}]))
         .await
         .assert_ok();
     let own = app
         .post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-2")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"code": "Z", "title": "t2 Z"}]))
         .await;
     own.assert_ok();
@@ -695,6 +728,7 @@ async fn http_bulk_cannot_reach_another_tenants_rows() {
     let res = app
         .post("/api/v1/posts/bulk/update")
         .header("X-Tenant-ID", "t-2")
+        .header("X-Test-Principal", "tester")
         .json(json!([
             {"id": 3, "title": "t2 changed"},
             {"id": 1, "title": "hijacked"}
@@ -711,6 +745,7 @@ async fn http_bulk_cannot_reach_another_tenants_rows() {
     let res = app
         .post("/api/v1/posts/bulk/delete")
         .header("X-Tenant-ID", "t-2")
+        .header("X-Test-Principal", "tester")
         .json(json!([1, 2]))
         .await;
     res.assert_ok();
@@ -721,6 +756,7 @@ async fn http_bulk_cannot_reach_another_tenants_rows() {
     let res = app
         .post("/api/v1/posts/bulk")
         .header("X-Tenant-ID", "t-2")
+        .header("X-Test-Principal", "tester")
         .json(json!([
             {"id": 1, "operation": "delete"},
             {"id": 2, "title": "hijacked", "operation": "update"}
@@ -733,6 +769,7 @@ async fn http_bulk_cannot_reach_another_tenants_rows() {
     let res = app
         .post("/api/v1/posts/bulk/upsert?match_on=code")
         .header("X-Tenant-ID", "t-2")
+        .header("X-Test-Principal", "tester")
         .json(json!([{"code": "A", "title": "t2 A", "tenant_id": "t-1"}]))
         .await;
     res.assert_ok();
@@ -781,24 +818,22 @@ async fn http_bulk_userstamps_come_from_principal_never_x_actor_id() {
     assert_eq!(row["created_by"], "user-7");
     assert_eq!(row["updated_by"], "user-8");
 
-    // Unauthenticated: the spoofed header never becomes a stamp.
-    app.post("/api/v1/posts/bulk/create")
-        .header("X-Tenant-ID", "t-1")
-        .header("X-Actor-Id", "spoofed")
-        .json(json!([{"title": "B"}]))
-        .await
-        .assert_ok();
-    app.post("/api/v1/posts/bulk/upsert?match_on=title")
-        .header("X-Tenant-ID", "t-1")
-        .header("X-Actor-Id", "spoofed")
-        .json(json!([{"title": "C"}]))
-        .await
-        .assert_ok();
-    for id in [2, 3] {
-        let row = stored_row(&app, "t-1", id).await.unwrap();
-        assert!(row.get("created_by").is_none(), "{row}");
-        assert!(row.get("updated_by").is_none(), "{row}");
+    // Unauthenticated: a spoofed header is no principal, so the write is refused (401,
+    // SPAPI-31) and nothing is stamped.
+    for path in [
+        "/api/v1/posts/bulk/create",
+        "/api/v1/posts/bulk/upsert?match_on=title",
+    ] {
+        let res = app
+            .post(path)
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Actor-Id", "spoofed")
+            .json(json!([{"title": "B"}]))
+            .await;
+        res.assert_status(401);
+        assert_eq!(res.json()["error_code"], 10002);
     }
+    assert!(stored_row(&app, "t-1", 2).await.is_none());
 }
 
 #[laravel::test]
@@ -806,6 +841,7 @@ async fn http_bulk_update_stale_expected_version_aborts_with_409() {
     let app = test_app(true, 1000);
     app.post("/api/v1/posts/bulk/create")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([
             {"title": "A", "secret_note": "s1"},
             {"title": "B", "secret_note": "s2"}
@@ -816,6 +852,7 @@ async fn http_bulk_update_stale_expected_version_aborts_with_409() {
     let res = app
         .post("/api/v1/posts/bulk/update")
         .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "tester")
         .json(json!([
             {"id": 1, "title": "A2", "expected_version": 1},
             {"id": 2, "title": "B2", "expected_version": 5}
@@ -855,7 +892,12 @@ async fn http_bulk_denying_write_authorizer_returns_403_and_writes_nothing() {
             json!([{"title": "A"}]),
         ),
     ] {
-        let res = app.post(path).header("X-Tenant-ID", "t-1").json(body).await;
+        let res = app
+            .post(path)
+            .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "tester")
+            .json(body)
+            .await;
         res.assert_status(403);
         let json = res.json();
         assert_eq!(json["success"], false, "{path}");
@@ -873,6 +915,7 @@ async fn http_bulk_upsert_empty_payload_is_refused() {
         let res = app
             .post("/api/v1/posts/bulk/upsert?match_on=code")
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "tester")
             .json(body.clone())
             .await;
         res.assert_status(422);
@@ -1264,6 +1307,7 @@ mod rpc {
         let res = app
             .get(format!("/api/v1/posts/{id}"))
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .await;
         res.assert_ok();
         assert_eq!(res.json()["data"]["title"], "draft");
@@ -1271,12 +1315,14 @@ mod rpc {
         let res = app
             .patch(format!("/api/v1/posts/{id}"))
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .json(json!({"views": 3}))
             .await;
         res.assert_ok();
         assert_eq!(res.json()["data"]["views"], 3);
         app.get("/api/v1/posts")
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .await
             .assert_ok();
 
@@ -1304,6 +1350,7 @@ mod rpc {
         let res = app
             .post("/api/v1/posts/upsert")
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .json(json!({"id": id, "title": "upserted"}))
             .await;
         assert!(res.status().as_u16() < 300, "upsert: {}", res.json());
@@ -1315,6 +1362,7 @@ mod rpc {
         let res = app
             .post("/api/v1/posts/bulk/create")
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .json(json!([{"title": "B1"}, {"title": "B2"}]))
             .await;
         res.assert_ok();
@@ -1322,23 +1370,27 @@ mod rpc {
         let res = app
             .post("/api/v1/posts/bulk")
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .json(json!([{"title": "B3"}]))
             .await;
         res.assert_ok();
 
         app.delete(format!("/api/v1/posts/{id}"))
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .await
             .assert_ok();
         let res = app
             .post(format!("/api/v1/posts/{id}/restore"))
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .await;
         res.assert_ok();
         assert_eq!(res.json()["data"]["id"], id);
         let res = app
             .delete(format!("/api/v1/posts/{id}/force"))
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .await;
         res.assert_ok();
         assert!(stored_row(&app, "t-1", id).await.is_none());
@@ -1354,6 +1406,7 @@ mod rpc {
         let res = app
             .delete("/api/v1/posts")
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .await;
         assert_envelope_error(&res, 405, 10000);
     }
@@ -1374,6 +1427,7 @@ mod rpc {
         // Bulk still routes.
         app.post("/api/v1/posts/bulk/create")
             .header("X-Tenant-ID", "t-1")
+            .header("X-Test-Principal", "u-1")
             .json(json!([{"title": "B1"}]))
             .await
             .assert_ok();

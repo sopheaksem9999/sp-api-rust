@@ -135,8 +135,11 @@ async fn provider_registers_tables_and_enforces_reserved_route_precedence() {
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
             providers.add(SpApiRustServiceProvider::new(|reg| {
-                reg.register_table(TableSchema::new("mcp_logs"))
-                    .register_model::<MockPostModel>(|schema| schema.searchable(["title"]));
+                // Public reads: anonymous list calls below prove route precedence.
+                reg.register_table(TableSchema::new("mcp_logs").auth_read(false))
+                    .register_model::<MockPostModel>(|schema| {
+                        schema.searchable(["title"]).auth_read(false)
+                    });
             }));
         })
         .with_middleware(|middleware, _| {

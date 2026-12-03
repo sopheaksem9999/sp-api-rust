@@ -602,8 +602,13 @@ async fn http_record_handlers_end_to_end() {
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
             providers.add(SpApiRustServiceProvider::new(|reg| {
+                // Public table (auth flags off): these calls are anonymous on purpose, so
+                // X-Actor-Id can be shown never to become a userstamp. Authentication and
+                // permissions are covered by tests/permissions_and_rls.rs.
                 reg.register_table(
                     posts_schema()
+                        .auth_read(false)
+                        .auth_write(false)
                         .hidden(["secret_note"])
                         .column(ColumnDef::new("secret_note", ColumnType::String)),
                 );
@@ -1479,7 +1484,9 @@ async fn malformed_or_untyped_json_bodies_render_in_the_envelope() {
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
             providers.add(SpApiRustServiceProvider::new(|reg| {
-                reg.register_table(posts_schema());
+                // Public table: the body is under test, not authentication (anonymous
+                // writes to an auth table answer 401 before the body is read).
+                reg.register_table(posts_schema().auth_read(false).auth_write(false));
             }));
         })
         .with_middleware(|middleware, _| {

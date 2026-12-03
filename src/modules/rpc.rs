@@ -12,16 +12,18 @@
 //! first (as it does in PHP hosts that set `middleware_map.function = ['auth:sanctum']`):
 //!
 //! 1. a caller without an authenticated principal gets `401` / `10002` "Authentication
-//!    required" unless the call names a public function of an existing table (or a public
-//!    global function), so unknown tables, tenant-scoped tables and unknown functions all
-//!    look the same to it;
+//!    required" unless the call names a public function without `pms_name` of an existing
+//!    table (or such a global function), so unknown tables, tenant-scoped tables and
+//!    unknown functions all look the same to it;
 //! 2. table scopes resolve the table (`404`) and its tenant context (`422` / `10001` when
 //!    tenancy is on and the tenant header is missing);
 //! 3. the function is looked up by exact name, then by `{param}` pattern in registration
 //!    order (`404` / `10009` "Function 'x' not found[ for table 't']");
-//! 4. the request method must be one the function allows (`405` / `10000`, with an `Allow`
+//! 4. a function with `pms_name` needs one of those permissions (`403` / `10008`, see
+//!    [`crate::auth`]); such a function always needs authentication, even when public;
+//! 5. the request method must be one the function allows (`405` / `10000`, with an `Allow`
 //!    header);
-//! 5. the handler's `Ok(value)` is wrapped in the standard envelope as `data`; an `Err` is
+//! 6. the handler's `Ok(value)` is wrapped in the standard envelope as `data`; an `Err` is
 //!    rendered as its own envelope.
 //!
 //! The tenant comes **only** from the tenant header and the caller **only** from the
@@ -31,7 +33,7 @@
 //! record function against another tenant's row (it answers `404`). The handler gets the
 //! row with hidden columns stripped as [`RpcContext::record`].
 //!
-//! Deferred: per-function permissions (`pmsName`, SPAPI-31), result caching and cache
+//! Deferred: result caching and cache
 //! invalidation (`disableCache` / `cacheTTL` / `clearCacheTables`, SPAPI-32), and
 //! per-function middleware.
 
@@ -53,6 +55,7 @@ use laravel::routing::Params;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::auth::{Action, forbidden};
 use crate::config::SpRecordConfig;
 use crate::crud::sanitize;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
@@ -220,6 +223,7 @@ pub struct RpcFunction {
     handler: RpcHandler,
     methods: Vec<Method>,
     public: bool,
+    pms_name: Vec<String>,
     description: Option<String>,
 }
 
@@ -233,6 +237,7 @@ impl RpcFunction {
             handler: Arc::new(move |ctx| Box::pin(handler(ctx))),
             methods: DEFAULT_METHODS.to_vec(),
             public: false,
+            pms_name: Vec::new(),
             description: None,
         }
     }
@@ -247,6 +252,31 @@ impl RpcFunction {
     pub fn public(mut self, public: bool) -> Self {
         self.public = public;
         self
+    }
+
+    /// Permissions any one of which the caller must hold (PHP `pmsName`); `403` / `10008`
+    /// otherwise. A function with permissions always requires authentication, even when
+    /// [`Self::public`].
+    pub fn pms_name<I, S>(mut self, permissions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.pms_name = permissions
+            .into_iter()
+            .map(Into::into)
+            .filter(|p: &String| !p.trim().is_empty())
+            .collect();
+        self
+    }
+
+    pub fn permissions(&self) -> &[String] {
+        &self.pms_name
+    }
+
+    /// Whether an unauthenticated caller may run it: public and without permissions.
+    fn open_to_guests(&self) -> bool {
+        self.public && self.pms_name.is_empty()
     }
 
     pub fn description(mut self, description: impl Into<String>) -> Self {
@@ -295,6 +325,7 @@ impl fmt::Debug for RpcFunction {
         f.debug_struct("RpcFunction")
             .field("methods", &self.methods)
             .field("public", &self.public)
+            .field("pms_name", &self.pms_name)
             .field("description", &self.description)
             .finish_non_exhaustive()
     }
@@ -582,7 +613,11 @@ async fn dispatch(
     //    tables and registered functions apart. So unless the call names a public function
     //    of an existing table (or a public global function), it gets the same 401.
     let user = principal.map(|p| AuthUser { id: p.id });
-    if user.is_none() && !resolved.as_ref().is_some_and(|r| r.function.public) {
+    if user.is_none()
+        && !resolved
+            .as_ref()
+            .is_some_and(|r| r.function.open_to_guests())
+    {
         return Err(unauthenticated(request_id));
     }
 
@@ -611,7 +646,32 @@ async fn dispatch(
     }
     let resolved = resolved.ok_or_else(|| function_not_found(requested, table, &request_id))?;
 
-    // 3. Method.
+    // 3. Permissions (PHP `executeCustomFunction`: `pmsName`, any one grants), through the
+    //    same grant sources as tables (super admin, custom authorizer, permission service,
+    //    the table's policy).
+    if !resolved.function.pms_name.is_empty() {
+        let principal = user
+            .as_ref()
+            .map(|u| AuthenticatedPrincipal { id: u.id.clone() })
+            .ok_or_else(|| unauthenticated(request_id.clone()))?;
+        let access = service.access();
+        let granted = access.is_super_admin(&principal)
+            || access
+                .principal_has_any(
+                    &principal,
+                    &resolved.function.pms_name,
+                    table.unwrap_or(""),
+                    Action::Execute,
+                    tenant.as_deref(),
+                )
+                .await
+                .map_err(|e| e.with_request_id(request_id.clone()))?;
+        if !granted {
+            return Err(forbidden().with_request_id(request_id));
+        }
+    }
+
+    // 4. Method.
     let method = request.method().clone();
     if !resolved.function.allows(&method) {
         return Err(SpApiError::new(
@@ -818,6 +878,7 @@ pub async fn bare_root(
                 request.headers(),
                 request.uri(),
                 request_id,
+                principal.as_ref().map(|Extension(p)| p),
                 config,
             )
             .await
@@ -890,7 +951,7 @@ pub async fn bare_table(
     let params = Params((table, segment));
     match request.method().clone() {
         Method::GET | Method::HEAD => {
-            records::show(params, service, meta, headers, req_id, config).await
+            records::show(params, service, meta, headers, req_id, principal, config).await
         }
         Method::PUT => {
             let body = json_body(request).await;

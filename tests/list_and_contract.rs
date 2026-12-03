@@ -1198,6 +1198,30 @@ mod http_list {
             .column(ColumnDef::new("label", ColumnType::String).nullable(true))
     }
 
+    /// Header that makes a request anonymous; every other request is authenticated.
+    const ANONYMOUS: &str = "x-test-anonymous";
+
+    /// Stands in for an auth layer: every request is the principal `lister` unless it sends
+    /// [`ANONYMOUS`]. These tests exercise listing, not authentication (SPAPI-31 covers it
+    /// in tests/permissions_and_rls.rs).
+    struct AuthenticateUnlessAnonymous;
+
+    impl laravel::http::Middleware for AuthenticateUnlessAnonymous {
+        async fn handle(
+            &self,
+            mut request: laravel::http::Request,
+            next: laravel::http::Next,
+        ) -> laravel::Result<laravel::http::Response> {
+            use sp_api_rust::http::handlers::records::AuthenticatedPrincipal;
+            if request.header(ANONYMOUS).is_none() {
+                request.extensions_mut().insert(AuthenticatedPrincipal {
+                    id: "lister".to_owned(),
+                });
+            }
+            Ok(next.run(request).await)
+        }
+    }
+
     /// App with tenancy required (`enable_tenant_id`), seeded through the service.
     fn app_with(rpc_prefix: &str) -> Application {
         use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
@@ -1218,6 +1242,7 @@ mod http_list {
             })
             .with_middleware(|middleware, _| {
                 middleware.append(RequestIdMiddleware);
+                middleware.append(AuthenticateUnlessAnonymous);
                 middleware.append(PackageEnvelopeErrorMiddleware);
             })
             .with_routing(move |routing, config| {
@@ -1726,7 +1751,21 @@ mod http_list {
         let show = app.get("/api/v1/customers/3").header(REQ, "req-list").await;
         assert_error(&show, 422, 10001, "Tenant ID is required");
 
-        // No authenticated principal: list behaves like show (read auth is SPAPI-31).
+        // No authenticated principal: list and show are 401 / 10002 (`auth_read`, SPAPI-31),
+        // checked before the tenant context as in PHP.
+        let res = app
+            .get("/api/v1/customers")
+            .header("X-Tenant-ID", "t-1")
+            .header(ANONYMOUS, "1")
+            .header(REQ, "req-list")
+            .await;
+        assert_error(&res, 401, 10002, "Unauthenticated");
+        let res = app
+            .get("/api/v1/customers/3")
+            .header(ANONYMOUS, "1")
+            .header(REQ, "req-list")
+            .await;
+        assert_error(&res, 401, 10002, "Unauthenticated");
         list(&app, "t-1", &[]).await.assert_ok();
 
         let res = app.get("/api/v1/rpc").header("X-Tenant-ID", "t-1").await;

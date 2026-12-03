@@ -47,6 +47,20 @@ pub struct RelationDef {
     pub owner_key: String,
     /// For `MorphHasMany`: `(type column, type value)` set on created children.
     pub morph_type: Option<(String, String)>,
+    /// For `BelongsToMany`: the pivot table joining the two sides (PHP
+    /// `RecordMetaBelongsToManyType::$table` / `foreignPivotKey` / `relatedPivotKey`).
+    pub pivot: Option<PivotDef>,
+}
+
+/// Pivot table of a `BelongsToMany` [`RelationDef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PivotDef {
+    pub table: String,
+    /// Pivot column holding the parent's key.
+    pub foreign_pivot_key: String,
+    /// Pivot column holding the related row's key.
+    pub related_pivot_key: String,
+    pub with_timestamps: bool,
 }
 
 impl RelationDef {
@@ -64,7 +78,25 @@ impl RelationDef {
             foreign_key: foreign_key.into(),
             owner_key: owner_key.into(),
             morph_type: None,
+            pivot: None,
         }
+    }
+
+    /// Sets the pivot table of a `BelongsToMany` relation.
+    pub fn pivot(
+        mut self,
+        table: impl Into<String>,
+        foreign_pivot_key: impl Into<String>,
+        related_pivot_key: impl Into<String>,
+        with_timestamps: bool,
+    ) -> Self {
+        self.pivot = Some(PivotDef {
+            table: table.into(),
+            foreign_pivot_key: foreign_pivot_key.into(),
+            related_pivot_key: related_pivot_key.into(),
+            with_timestamps,
+        });
+        self
     }
 
     /// Sets the polymorphic type column and value for morph relations.
@@ -132,8 +164,24 @@ pub struct TableSchema {
     pub relations: BTreeMap<String, RelationDef>,
     pub soft_deletes: bool,
     pub userstamps: bool,
+    /// `true`: reads require an authenticated caller (`401` / `10002` otherwise).
+    /// `false` makes reads public (PHP `isAuthRead`).
     pub auth_read: bool,
+    /// `true`: writes require an authenticated caller (PHP `isAuthWrite`).
     pub auth_write: bool,
+    /// Permission resources (PHP `pmsName`): action `read` on `invoice` needs
+    /// `view:invoice`. Empty: an authenticated caller needs no permission.
+    pub pms_name: Vec<String>,
+    /// Per-action permission overrides (PHP `RecordTableType::$permissions`), e.g.
+    /// `read => ["reports.view"]`. Wins over [`Self::pms_name`] for that action.
+    pub permissions: BTreeMap<String, Vec<String>>,
+    /// Endpoint switches (PHP `canRead` / `canCreate` / ...). A disabled endpoint answers
+    /// `404` "Resource not available" before any authorization.
+    pub can_read: bool,
+    pub can_create: bool,
+    pub can_update: bool,
+    pub can_delete: bool,
+    pub can_upsert: bool,
 }
 
 impl TableSchema {
@@ -154,6 +202,13 @@ impl TableSchema {
             userstamps: false,
             auth_read: true,
             auth_write: true,
+            pms_name: Vec::new(),
+            permissions: BTreeMap::new(),
+            can_read: true,
+            can_create: true,
+            can_update: true,
+            can_delete: true,
+            can_upsert: true,
         }
     }
 
@@ -240,6 +295,61 @@ impl TableSchema {
 
     pub fn auth_write(mut self, required: bool) -> Self {
         self.auth_write = required;
+        self
+    }
+
+    /// Sets the single permission resource (PHP `pmsName: 'invoice'`).
+    pub fn pms_name(mut self, resource: impl Into<String>) -> Self {
+        self.pms_name = vec![resource.into()];
+        self
+    }
+
+    /// Sets several permission resources (PHP `pmsName: ['a', 'b']`): any one grants.
+    pub fn pms_names<I, S>(mut self, resources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.pms_name = resources.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Overrides the permissions of `action` (`read`, `create`, `update`, `delete`,
+    /// `restore`, `force_delete`); holding any one of them grants the action.
+    pub fn permission<I, S>(mut self, action: impl Into<String>, permissions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.permissions.insert(
+            action.into(),
+            permissions.into_iter().map(Into::into).collect(),
+        );
+        self
+    }
+
+    pub fn can_read(mut self, enabled: bool) -> Self {
+        self.can_read = enabled;
+        self
+    }
+
+    pub fn can_create(mut self, enabled: bool) -> Self {
+        self.can_create = enabled;
+        self
+    }
+
+    pub fn can_update(mut self, enabled: bool) -> Self {
+        self.can_update = enabled;
+        self
+    }
+
+    pub fn can_delete(mut self, enabled: bool) -> Self {
+        self.can_delete = enabled;
+        self
+    }
+
+    pub fn can_upsert(mut self, enabled: bool) -> Self {
+        self.can_upsert = enabled;
         self
     }
 

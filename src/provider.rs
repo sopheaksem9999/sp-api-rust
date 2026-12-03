@@ -3,6 +3,7 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
+use crate::auth::AccessControl;
 use crate::config::SpRecordConfig;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::MetaRegistry;
@@ -14,6 +15,7 @@ pub struct SpApiRegistry {
     tables: Vec<String>,
     table_registry: TableRegistry,
     rpc: RpcRegistry,
+    access: AccessControl,
 }
 
 impl SpApiRegistry {
@@ -72,6 +74,47 @@ impl SpApiRegistry {
     pub fn rpc_registry(&self) -> &RpcRegistry {
         &self.rpc
     }
+
+    /// Sets the authorization pipeline (permission service, custom authorizer, policies,
+    /// super admin) the CRUD, bulk and RPC routes run. Default: authentication only for
+    /// tables without `pms_name`, forbidden for tables with one.
+    pub fn access_control(&mut self, access: AccessControl) -> &mut Self {
+        self.access = access;
+        self
+    }
+
+    pub fn access(&self) -> &AccessControl {
+        &self.access
+    }
+}
+
+/// With the `permissions` feature and `SpPermissionsConfig::enabled`, the built-in
+/// `sp_permissions` / `sp_roles` tables join the registry (PHP merges
+/// `config('sp-permissions.tables')` into `record.tables`). A host table of the same name wins.
+#[cfg(feature = "permissions")]
+fn with_builtin_tables(mut tables: TableRegistry, config: &Config) -> TableRegistry {
+    use crate::auth::builtin;
+    use crate::config::SpPermissionsConfig;
+    use crate::schema::IdType;
+
+    if !config.section::<SpPermissionsConfig>().enabled {
+        return tables;
+    }
+    let record = config.section::<SpRecordConfig>();
+    let id_type = if record.id_type.eq_ignore_ascii_case("uuid") {
+        IdType::Uuid
+    } else {
+        IdType::Integer
+    };
+    let tenant = record
+        .enable_tenant_id
+        .then_some(record.tenant_column.as_str());
+    for table in builtin::permission_tables(id_type, tenant) {
+        if tables.get(&table.name).is_err() {
+            tables.register_table(table);
+        }
+    }
+    tables
 }
 
 #[derive(Default)]
@@ -106,14 +149,17 @@ impl ServiceProvider for SpApiRustServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
+        let tables = self.registry.table_registry().clone();
+        #[cfg(feature = "permissions")]
+        let tables = with_builtin_tables(tables, app.config());
         app.instance(self.registry.clone());
-        app.instance(self.registry.table_registry().clone());
+        app.instance(tables.clone());
         app.instance(self.meta_registry.clone());
         app.instance(self.registry.rpc_registry().clone());
-        app.instance(RecordService::new(
-            InMemoryRecordStore::new(),
-            self.registry.table_registry().clone(),
-        ));
+        app.instance(
+            RecordService::new(InMemoryRecordStore::new(), tables)
+                .with_access_control(self.registry.access().clone()),
+        );
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

@@ -9,6 +9,7 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
+use crate::auth::AccessControl;
 use crate::config::SpRecordConfig;
 use crate::crud::nested::{NestedChildOp, NestedWriteAuthorizer, NestedWritePlan, WriteAuthorizer};
 use crate::crud::sanitize::{sanitize_record, sanitize_row};
@@ -903,6 +904,7 @@ pub struct RecordService<S: RecordStore = InMemoryRecordStore> {
     validator: Arc<dyn RecordValidator>,
     triggers: TriggerRegistry,
     authorizer: Option<WriteAuthorizer>,
+    access: AccessControl,
     event_sink: Option<EventSink>,
 }
 
@@ -914,6 +916,7 @@ impl<S: RecordStore> RecordService<S> {
             validator: Arc::new(DefaultValidator),
             triggers: TriggerRegistry::default(),
             authorizer: None,
+            access: AccessControl::new(),
             event_sink: None,
         }
     }
@@ -926,6 +929,17 @@ impl<S: RecordStore> RecordService<S> {
     pub fn with_authorizer(mut self, authorizer: WriteAuthorizer) -> Self {
         self.authorizer = Some(authorizer);
         self
+    }
+
+    /// The authorization pipeline the HTTP handlers run before calling this service
+    /// (`401` / `403`). Calls made directly on the service are trusted and skip it.
+    pub fn with_access_control(mut self, access: AccessControl) -> Self {
+        self.access = access;
+        self
+    }
+
+    pub fn access(&self) -> &AccessControl {
+        &self.access
     }
 
     pub fn with_event_sink(mut self, sink: EventSink) -> Self {
@@ -1975,9 +1989,9 @@ impl<S: RecordStore> RecordService<S> {
         schema: &TableSchema,
         opts: &WriteOptions,
     ) -> Result<(), SpApiError> {
-        // `auth_write = true` means writes require an authenticated caller (401 / 10002
-        // when unauthenticated); it is not a deny switch. 401 enforcement is deferred to
-        // SPAPI-31 (permissions). 403 comes only from the host's WriteAuthorizer callback.
+        // The host's WriteAuthorizer callback (403). Authentication (`auth_write`, 401) and
+        // permissions (403) are enforced by the HTTP handlers through `crate::auth`
+        // before they call the service; direct service calls are trusted.
         let allowed = self
             .authorizer
             .as_ref()

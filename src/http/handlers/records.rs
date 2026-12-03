@@ -8,6 +8,7 @@ use laravel::http::HeaderMap;
 use laravel::routing::Params;
 use serde_json::{Value, json};
 
+use crate::auth::{Action, resource_not_available};
 use crate::config::SpRecordConfig;
 use crate::crud::sanitize;
 use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
@@ -32,15 +33,72 @@ pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a s
         .filter(|s| !s.is_empty())
 }
 
-/// Authenticated principal placed in request extensions by an auth layer.
-/// Client-supplied headers (e.g. `X-Actor-Id`) are never trusted for userstamps.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthenticatedPrincipal {
-    pub id: String,
+/// Re-exported from [`crate::auth`], where the pipeline that consumes it lives.
+pub use crate::auth::AuthenticatedPrincipal;
+
+pub(crate) fn principal_from_ext(
+    ext: Option<Extension<AuthenticatedPrincipal>>,
+) -> Option<AuthenticatedPrincipal> {
+    ext.map(|Extension(p)| p)
 }
 
-pub(crate) fn actor_from_ext(ext: Option<Extension<AuthenticatedPrincipal>>) -> Option<String> {
-    ext.map(|Extension(p)| p.id)
+pub(crate) fn actor_of(principal: Option<&AuthenticatedPrincipal>) -> Option<String> {
+    principal.map(|p| p.id.clone())
+}
+
+/// Endpoint switch then the authorization pipeline, in PHP's order: a disabled endpoint
+/// (`can_create = false`, ...) is `404` "Resource not available" for everyone, then each
+/// of `actions` must pass [`crate::auth::AccessControl::authorize_action`] (`401` / `403`).
+/// Runs after the table is resolved and before the tenant context is checked.
+pub(crate) async fn authorize(
+    service: &RecordService<InMemoryRecordStore>,
+    schema: &TableSchema,
+    enabled: bool,
+    actions: &[Action],
+    principal: Option<&AuthenticatedPrincipal>,
+    opts: &WriteOptions,
+    request_id: &str,
+) -> Result<(), SpApiError> {
+    if !enabled {
+        return Err(resource_not_available().with_request_id(request_id.to_owned()));
+    }
+    for action in actions {
+        service
+            .access()
+            .authorize_action(schema, *action, principal, opts.tenant_id.as_deref())
+            .await
+            .map_err(|e| e.with_request_id(request_id.to_owned()))?;
+    }
+    Ok(())
+}
+
+/// Authorizes the nested relation writes of `payload` (one row, or an array of rows).
+pub(crate) async fn authorize_nested(
+    service: &RecordService<InMemoryRecordStore>,
+    schema: &TableSchema,
+    payload: &Value,
+    principal: Option<&AuthenticatedPrincipal>,
+    opts: &WriteOptions,
+    request_id: &str,
+) -> Result<(), SpApiError> {
+    let rows: &[Value] = match payload {
+        Value::Array(rows) => rows,
+        other => std::slice::from_ref(other),
+    };
+    for row in rows {
+        service
+            .access()
+            .authorize_nested(
+                schema,
+                row,
+                service.registry(),
+                principal,
+                opts.tenant_id.as_deref(),
+            )
+            .await
+            .map_err(|e| e.with_request_id(request_id.to_owned()))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_options_from_headers(
@@ -118,9 +176,26 @@ pub(crate) async fn index(
     headers: &HeaderMap,
     uri: &Uri,
     request_id: String,
+    principal: Option<&AuthenticatedPrincipal>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     guard_reserved(table, config, &request_id)?;
+    let schema = service
+        .registry()
+        .get(table)
+        .map_err(|e| e.with_request_id(request_id.clone()))?
+        .clone();
+    let opts = write_options_from_headers(headers, config, None);
+    authorize(
+        service,
+        &schema,
+        schema.can_read,
+        &[Action::Read],
+        principal,
+        &opts,
+        &request_id,
+    )
+    .await?;
     let Query(params) = Query::<Vec<(String, String)>>::try_from_uri(uri).map_err(|_| {
         SpApiError::new(
             422,
@@ -133,7 +208,6 @@ pub(crate) async fn index(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let opts = write_options_from_headers(headers, config, None);
 
     let page = service
         .list(table, &params, &opts, &ListOptions::from_config(config))
@@ -168,6 +242,7 @@ pub async fn show(
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     config: &SpRecordConfig,
 ) -> Result<ApiResponse<Value>, SpApiError> {
     let request_id = request_id_from_ext(req_id);
@@ -178,7 +253,18 @@ pub async fn show(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
+    let principal = principal_from_ext(principal);
     let opts = write_options_from_headers(&headers, config, None);
+    authorize(
+        &service,
+        &schema,
+        schema.can_read,
+        &[Action::Read],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
 
     let record = service
         .show(&table, &id, &opts, false)
@@ -210,8 +296,28 @@ pub async fn create(
         .get(&table)
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    authorize(
+        &service,
+        &schema,
+        schema.can_create,
+        &[Action::Create],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let payload = json_payload(body, &request_id)?;
+    authorize_nested(
+        &service,
+        &schema,
+        &payload,
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
 
     let created = service
         .create(&table, payload, &opts)
@@ -244,8 +350,28 @@ pub async fn update(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    authorize(
+        &service,
+        &schema,
+        schema.can_update,
+        &[Action::Update],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let payload = json_payload(body, &request_id)?;
+    authorize_nested(
+        &service,
+        &schema,
+        &payload,
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -279,8 +405,28 @@ pub async fn patch(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    authorize(
+        &service,
+        &schema,
+        schema.can_update,
+        &[Action::Update],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let payload = json_payload(body, &request_id)?;
+    authorize_nested(
+        &service,
+        &schema,
+        &payload,
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -313,7 +459,18 @@ pub async fn delete(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    authorize(
+        &service,
+        &schema,
+        schema.can_delete,
+        &[Action::Delete],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let if_match = header_str(&headers, "if-match");
 
     let deleted = service
@@ -346,7 +503,18 @@ pub async fn restore(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    authorize(
+        &service,
+        &schema,
+        schema.can_update,
+        &[Action::Restore],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
 
     let restored = service
         .restore(&table, &id, &opts)
@@ -378,7 +546,18 @@ pub async fn force_delete(
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
     let id = parse_path_id(&raw_id, &schema);
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    authorize(
+        &service,
+        &schema,
+        schema.can_delete,
+        &[Action::ForceDelete],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
 
     let deleted = service
         .force_delete(&table, &id, &opts)
@@ -410,7 +589,18 @@ pub async fn upsert(
         .get(&table)
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    authorize(
+        &service,
+        &schema,
+        schema.can_upsert,
+        &[Action::Create, Action::Update],
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let payload = json_payload(body, &request_id)?;
 
     let (records_payload, conflict_keys) = match payload {
@@ -434,6 +624,15 @@ pub async fn upsert(
         }
         other => (other, Vec::new()),
     };
+    authorize_nested(
+        &service,
+        &schema,
+        &records_payload,
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
 
     let result = service
         .upsert(&table, records_payload, &conflict_keys, &opts)

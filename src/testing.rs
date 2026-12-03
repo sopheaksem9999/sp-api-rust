@@ -38,7 +38,8 @@ pub const CONTRACT_SEED: [(&str, i64); 6] = [
 /// TEST/EXAMPLE ONLY: accepts any Bearer token as a signed-in user. Never mount in production.
 ///
 /// Treats any non-empty `Authorization: Bearer <token>` as the principal [`CONTRACT_PRINCIPAL`].
-/// Requests without one pass through unauthenticated (CRUD allows that; RPC answers `401`).
+/// Requests without one pass through unauthenticated: `customers` keeps the default
+/// `auth_read` / `auth_write`, so they answer `401` / `10002` (as non-public RPC does).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InsecureAnyBearer;
 

@@ -30,6 +30,7 @@ use laravel::http::HeaderMap;
 use laravel::routing::Params;
 use serde_json::{Map, Value, json};
 
+use crate::auth::Action;
 use crate::config::SpRecordConfig;
 use crate::crud::sanitize;
 use crate::crud::service::{
@@ -39,8 +40,8 @@ use crate::crud::validation::WriteOptions;
 use crate::envelope::{ApiResponse, MetaRegistry};
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::http::handlers::records::{
-    AuthenticatedPrincipal, JsonBody, actor_from_ext, guard_reserved, json_payload,
-    request_id_from_ext, write_options_from_headers,
+    AuthenticatedPrincipal, JsonBody, actor_of, authorize, authorize_nested, guard_reserved,
+    json_payload, principal_from_ext, request_id_from_ext, write_options_from_headers,
 };
 use crate::http::middleware::RequestId;
 use crate::schema::TableSchema;
@@ -522,6 +523,19 @@ pub enum BulkAction {
     Upsert,
 }
 
+/// The rows of a bulk body for nested-write authorization: a bare array, the array under a
+/// `data` / `items` envelope key, or a single object.
+fn bulk_rows(payload: &Value) -> &Value {
+    if let Value::Object(obj) = payload {
+        for key in BULK_ENVELOPE_KEYS {
+            if let Some(rows) = obj.get(*key).filter(|v| v.is_array()) {
+                return rows;
+            }
+        }
+    }
+    payload
+}
+
 /// Query string of a bulk request (only `match_on` is read, by `bulk/upsert`).
 type BulkQuery = Result<Query<HashMap<String, String>>, QueryRejection>;
 
@@ -553,8 +567,41 @@ pub async fn handle(
         .get(&table)
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
-    let opts = write_options_from_headers(&headers, config, actor_from_ext(principal));
+    let principal = principal_from_ext(principal);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
+    // PHP `HasBulkOperations`: the endpoint switches, then `authorizeAction` per action.
+    let (enabled, actions): (bool, &[Action]) = match action {
+        BulkAction::Mixed => (
+            schema.can_create && schema.can_update && schema.can_delete,
+            &[Action::Create, Action::Update, Action::Delete],
+        ),
+        BulkAction::Create => (schema.can_create, &[Action::Create]),
+        BulkAction::Update => (schema.can_update, &[Action::Update]),
+        BulkAction::Delete => (schema.can_delete, &[Action::Delete]),
+        BulkAction::Upsert => (schema.can_upsert, &[Action::Create, Action::Update]),
+    };
+    authorize(
+        &service,
+        &schema,
+        enabled,
+        actions,
+        principal.as_ref(),
+        &opts,
+        &request_id,
+    )
+    .await?;
     let payload = json_payload(body, &request_id)?;
+    if action != BulkAction::Delete {
+        authorize_nested(
+            &service,
+            &schema,
+            bulk_rows(&payload),
+            principal.as_ref(),
+            &opts,
+            &request_id,
+        )
+        .await?;
+    }
     let bulk_max = usize::try_from(config.bulk_max).unwrap_or(usize::MAX);
     let bulk = BulkService::new(&service, bulk_max);
 

@@ -8,7 +8,7 @@ use crate::config::SpRecordConfig;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::{ApiResponse, MetaRegistry};
 use crate::error::SpApiError;
-use crate::http::handlers::records::{self, request_id_from_ext};
+use crate::http::handlers::records::{self, AuthenticatedPrincipal, request_id_from_ext};
 use crate::http::middleware::RequestId;
 use crate::http::package_error::fallback_not_found;
 use crate::modules::rpc;
@@ -119,6 +119,7 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
                             request.headers(),
                             request.uri(),
                             request_id_from_ext(req_id),
+                            request.extension::<AuthenticatedPrincipal>(),
                             &cfg,
                         )
                         .await
@@ -208,9 +209,11 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
             let cfg = shared_cfg.clone();
             route.get(
                 "/{table}/{id}",
-                move |params, service, meta, headers, req_id| {
+                move |params, service, meta, headers, req_id, principal| {
                     let cfg = cfg.clone();
-                    async move { records::show(params, service, meta, headers, req_id, &cfg).await }
+                    async move {
+                        records::show(params, service, meta, headers, req_id, principal, &cfg).await
+                    }
                 },
             );
             let cfg = shared_cfg.clone();
