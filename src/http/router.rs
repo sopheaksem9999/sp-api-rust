@@ -7,7 +7,6 @@ use serde_json::json;
 use crate::config::SpRecordConfig;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::{ApiResponse, MetaRegistry};
-use crate::error::SpApiError;
 use crate::http::handlers::records::{self, AuthenticatedPrincipal, request_id_from_ext};
 use crate::http::middleware::{RequestId, RequestIdMiddleware};
 use crate::http::package_error::fallback_not_found;
@@ -39,8 +38,13 @@ fn request_id_from_request(request: &Request) -> String {
 pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
     let api_prefix = normalize_prefix(&config.api_prefix);
     let rpc_prefix = config.rpc_prefix.trim_matches('/').to_owned();
+    #[cfg_attr(not(feature = "openapi"), allow(unused_variables))]
     let docs_private = config.docs_private;
     let shared_cfg = config.clone();
+
+    // PHP's web routes (`/api-docs`, outside `api_prefix`).
+    #[cfg(feature = "openapi")]
+    crate::modules::openapi::http::register_web_routes(router, docs_private);
 
     // RequestIdMiddleware is idempotent: the package installs it so the request id, client
     // address and user agent are always known to the audit trail, host-installed or not.
@@ -49,18 +53,8 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
         .middleware(RequestIdMiddleware)
         .group(move |route| {
             // 1. Literal reserved groups first (before `{table}` wildcard routes).
-            route.get(
-                "/docs/openapi",
-                move |meta: Inject<MetaRegistry>, request: Request| async move {
-                    openapi_placeholder(docs_private, &meta, &request)
-                },
-            );
-            route.get(
-                "/docs/openapi.json",
-                move |meta: Inject<MetaRegistry>, request: Request| async move {
-                    openapi_placeholder(docs_private, &meta, &request)
-                },
-            );
+            #[cfg(feature = "openapi")]
+            crate::modules::openapi::http::register_docs_routes(route, docs_private);
 
             route.post(
                 "/mcp/schema",
@@ -329,17 +323,4 @@ fn register_bulk_routes(route: &mut Router, config: &SpRecordConfig) {
             },
         );
     }
-}
-
-#[allow(clippy::result_large_err)]
-fn openapi_placeholder(
-    docs_private: bool,
-    meta: &MetaRegistry,
-    request: &Request,
-) -> Result<ApiResponse<serde_json::Value>, SpApiError> {
-    let request_id = request_id_from_request(request);
-    if docs_private {
-        return Err(SpApiError::from_package_status(404, request_id).expect("404 is mapped"));
-    }
-    Ok(ApiResponse::ok(json!({ "openapi": "3.1.0" }), request_id).with_meta_registry(meta))
 }

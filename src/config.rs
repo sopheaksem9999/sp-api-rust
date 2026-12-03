@@ -37,6 +37,51 @@ pub struct SpRecordConfig {
     pub docs_private: bool,
 }
 
+/// `/api-docs` and the exporters (PHP `record.api_docs.*` plus `sp-laravel-api.openapi.*`).
+/// See [`crate::modules::openapi`]. `is_private` is [`SpRecordConfig::docs_private`].
+#[derive(Debug, Clone, Section)]
+pub struct SpApiDocsConfig {
+    /// PHP `api_docs.login_api`: where the docs login form signs in. A relative path is resolved
+    /// against `APP_URL`; an absolute URL is an operator choice and its host is allowed.
+    #[env("SP_LARAVEL_API_DOCS_LOGIN_API", default = "/v1/auth/login")]
+    pub login_api: String,
+    /// PHP `api_docs.access_token_key`: the token key in the login response payload.
+    #[env("SP_LARAVEL_API_DOCS_ACCESS_TOKEN_KEY", default = "access_token")]
+    pub access_token_key: String,
+    /// PHP `api_docs.email`: when set, the only account the docs login accepts.
+    #[env("SP_LARAVEL_API_DOCS_EMAIL")]
+    pub email: Option<String>,
+    /// Development only (like `webhooks.allow_private_ips`): lets the docs login reach
+    /// loopback/private addresses, which is what `APP_URL=http://localhost` resolves to.
+    #[env("SP_LARAVEL_API_DOCS_ALLOW_PRIVATE_IPS", default = false)]
+    pub allow_private_ips: bool,
+    /// Seconds the docs login waits for the login endpoint.
+    #[env("SP_LARAVEL_API_DOCS_LOGIN_TIMEOUT", default = 10)]
+    pub login_timeout_seconds: u64,
+    /// Login attempts one client may make per minute (Rust-only; PHP relies on the host).
+    #[env("SP_LARAVEL_API_DOCS_LOGIN_RATE_LIMIT", default = 10)]
+    pub login_rate_limit_per_minute: u32,
+    /// Overrides `servers[0].url` of the document (default `APP_URL`).
+    #[env("SP_LARAVEL_API_DOCS_SERVER_URL")]
+    pub server_url: Option<String>,
+    /// PHP `sp-laravel-api.openapi.output`: default file of `sp-api-rust:export-openapi`.
+    #[env("SP_LARAVEL_API_OPENAPI_OUTPUT", default = "openapi-schema.json")]
+    pub export_output: String,
+    /// The Scalar bundle the `/api-docs` page loads (pinned, with its SRI hash below).
+    #[env(
+        "SP_LARAVEL_API_DOCS_SCALAR_URL",
+        default = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.86.1/dist/browser/standalone.js"
+    )]
+    pub scalar_url: String,
+    /// `integrity` of [`Self::scalar_url`]; empty omits the attribute (only for a bundle you
+    /// serve yourself).
+    #[env(
+        "SP_LARAVEL_API_DOCS_SCALAR_INTEGRITY",
+        default = "sha384-v1p/+OBXCeOjkLrNN8uhg7ZOlv9i0cnHZzvLyo2n6tk/P+xsqdL3Lqj89PT3V1Ly"
+    )]
+    pub scalar_integrity: String,
+}
+
 /// PostgreSQL tenant context and row-level security (PHP `record.pgsql_tenant_context.mode`
 /// and `record.tenant_column_type`).
 #[derive(Debug, Clone, Section)]

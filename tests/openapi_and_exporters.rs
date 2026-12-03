@@ -1,0 +1,2268 @@
+//! SPAPI-35: OpenAPI 3.1, `llms.txt`, the Scalar `/api-docs` page and the Bruno/Postman
+//! exporters.
+
+#![allow(clippy::too_many_lines)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use laravel::config::Config;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+use sp_api_rust::http::middleware::RequestIdMiddleware;
+use sp_api_rust::http::router::register_api_routes;
+use sp_api_rust::modules::rpc::RpcFunction;
+use sp_api_rust::schema::{ColumnDef, ColumnType, IdType, RelationDef, RelationKind, TableSchema};
+use sp_api_rust::testing::InsecureAnyBearer;
+use sp_api_rust::{SpApiRegistry, SpApiRustServiceProvider, SpRecordConfig};
+
+#[cfg(feature = "openapi")]
+use sp_api_rust::modules::openapi::{
+    OPENAPI_CONTENT_TYPE, OpenApiContributions, OpenApiDocumentBuilder, OpenApiDocumentContributor,
+    OpenApiError, OpenApiSettings, schema_name,
+};
+
+const CONTENT_TYPE: &str = "application/vnd.oai.openapi+json; charset=utf-8";
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+fn products() -> TableSchema {
+    TableSchema::new("products")
+        .pms_name("product")
+        .version_column("version")
+        .soft_deletes(true)
+        .hidden(["cost_secret"])
+        .searchable(["name"])
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("name", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("price", ColumnType::Decimal).nullable(true))
+        .column(ColumnDef::new("active", ColumnType::Boolean).nullable(true))
+        .column(ColumnDef::new("meta", ColumnType::Json).nullable(true))
+        .column(ColumnDef::new("version", ColumnType::Integer).nullable(true))
+        .column(ColumnDef::new("cost_secret", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("deleted_at", ColumnType::DateTime).nullable(true))
+        .column(ColumnDef::new("created_at", ColumnType::DateTime).nullable(true))
+        .column(ColumnDef::new("updated_at", ColumnType::DateTime).nullable(true))
+        .relation(RelationDef::new(
+            "reviews",
+            RelationKind::HasMany,
+            "reviews",
+            "product_id",
+            "id",
+        ))
+}
+
+fn reviews() -> TableSchema {
+    TableSchema::new("reviews")
+        .id_type(IdType::Uuid)
+        .auth_read(false)
+        .can_delete(false)
+        .column(ColumnDef::new("id", ColumnType::Uuid).nullable(false))
+        .column(ColumnDef::new("body", ColumnType::Text).nullable(false))
+        .column(ColumnDef::new("product_id", ColumnType::Integer).nullable(true))
+}
+
+fn build_app(
+    configure: impl FnOnce(&mut SpApiRegistry) + 'static,
+    config: impl FnOnce(&mut Config) + 'static,
+) -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::new(configure));
+        })
+        .with_config(move |cfg, _| {
+            cfg.app.url = "https://api.example.com".to_owned();
+            cfg.app.name = "Shop".to_owned();
+            config(cfg);
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(RequestIdMiddleware);
+            middleware.append(InsecureAnyBearer);
+            middleware.append(PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| register_api_routes(route, &cfg));
+        })
+        .create()
+}
+
+fn default_app() -> Application {
+    build_app(
+        |reg| {
+            reg.register_table(products());
+            reg.register_table(reviews());
+        },
+        |_| {},
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Structural OpenAPI validator
+// ---------------------------------------------------------------------------
+
+fn deref<'a>(doc: &'a Value, value: &'a Value) -> &'a Value {
+    match value.get("$ref").and_then(Value::as_str) {
+        Some(reference) => doc
+            .pointer(reference.strip_prefix('#').expect("local ref"))
+            .unwrap_or_else(|| panic!("dangling $ref {reference}")),
+        None => value,
+    }
+}
+
+fn collect_refs(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if key == "$ref"
+                    && let Some(reference) = nested.as_str()
+                {
+                    out.push(reference.to_owned());
+                }
+                collect_refs(nested, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| collect_refs(i, out)),
+        _ => {}
+    }
+}
+
+fn placeholders(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// OpenAPI 3.1 structure the package guarantees: required fields, every `$ref` resolves,
+/// unique non-empty operationIds, path templates fully parameterised, unique parameters,
+/// declared tags and security schemes, valid schema `type`s.
+fn assert_valid_openapi(doc: &Value) {
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert!(doc["info"]["title"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(
+        doc["info"]["version"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
+    assert!(doc["paths"].is_object() && doc["components"].is_object());
+
+    let mut refs = Vec::new();
+    collect_refs(doc, &mut refs);
+    for reference in &refs {
+        let pointer = reference
+            .strip_prefix('#')
+            .unwrap_or_else(|| panic!("non-local ref {reference}"));
+        assert!(doc.pointer(pointer).is_some(), "dangling $ref {reference}");
+    }
+
+    let tags: BTreeSet<&str> = doc["tags"]
+        .as_array()
+        .map(|t| t.iter().filter_map(|t| t["name"].as_str()).collect())
+        .unwrap_or_default();
+    let schemes: BTreeSet<&str> = doc["components"]["securitySchemes"]
+        .as_object()
+        .map(|s| s.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut operation_ids = BTreeSet::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        assert!(path.starts_with('/'), "{path}");
+        let path_params: Vec<&Value> = item
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(|p| p.iter().map(|p| deref(doc, p)).collect())
+            .unwrap_or_default();
+        for (method, op) in item.as_object().unwrap() {
+            if method == "parameters" {
+                continue;
+            }
+            assert!(
+                [
+                    "get", "put", "post", "delete", "options", "head", "patch", "trace"
+                ]
+                .contains(&method.as_str()),
+                "{path} {method}"
+            );
+            let id = op["operationId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{method} {path} has no operationId"));
+            assert!(
+                !id.is_empty() && operation_ids.insert(id.to_owned()),
+                "duplicate operationId {id}"
+            );
+            assert!(
+                op["summary"].as_str().is_some_and(|s| !s.is_empty()),
+                "{method} {path} summary"
+            );
+            assert!(
+                op["responses"].as_object().is_some_and(|r| !r.is_empty()),
+                "{method} {path} responses"
+            );
+            for code in op["responses"].as_object().unwrap().keys() {
+                assert!(
+                    code.len() == 3 && code.parse::<u16>().is_ok(),
+                    "{path} status {code}"
+                );
+            }
+            for tag in op["tags"].as_array().into_iter().flatten() {
+                assert!(
+                    tags.contains(tag.as_str().unwrap()),
+                    "undeclared tag {tag} on {method} {path}"
+                );
+            }
+            let mut all: Vec<&Value> = path_params.clone();
+            all.extend(
+                op.get("parameters")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|p| deref(doc, p)),
+            );
+            let mut seen = BTreeSet::new();
+            for parameter in &all {
+                let key = (
+                    parameter["name"].as_str().unwrap().to_owned(),
+                    parameter["in"].as_str().unwrap().to_owned(),
+                );
+                assert!(
+                    seen.insert(key.clone()),
+                    "duplicate parameter {key:?} on {method} {path}"
+                );
+                if parameter["in"] == "path" {
+                    assert_eq!(parameter["required"], true, "{path}");
+                }
+            }
+            for name in placeholders(path) {
+                assert!(
+                    all.iter()
+                        .any(|p| p["in"] == "path" && p["name"] == name.as_str()),
+                    "{method} {path} lacks path parameter {name}"
+                );
+            }
+            for requirement in op["security"].as_array().into_iter().flatten() {
+                for scheme in requirement.as_object().unwrap().keys() {
+                    assert!(schemes.contains(scheme.as_str()), "unknown scheme {scheme}");
+                }
+            }
+        }
+    }
+    assert_schema_types(&doc["components"]["schemas"]);
+}
+
+fn assert_schema_types(value: &Value) {
+    const TYPES: [&str; 7] = [
+        "string", "number", "integer", "boolean", "array", "object", "null",
+    ];
+    match value {
+        Value::Object(map) => {
+            if let Some(t) = map.get("type") {
+                let ok = |t: &Value| t.as_str().is_some_and(|t| TYPES.contains(&t));
+                assert!(
+                    ok(t)
+                        || t.as_array()
+                            .is_some_and(|a| !a.is_empty() && a.iter().all(ok)),
+                    "bad type {t}"
+                );
+            }
+            map.values().for_each(assert_schema_types);
+        }
+        Value::Array(items) => items.iter().for_each(assert_schema_types),
+        _ => {}
+    }
+}
+
+async fn fetch_spec(app: &Application) -> Value {
+    let response = app.get("/api/v1/docs/openapi.json").await;
+    response.assert_ok();
+    response.json()
+}
+
+fn keys(value: &Value) -> Vec<String> {
+    value
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// /docs/openapi.json
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn openapi_json_has_the_vendor_content_type_and_a_valid_structure() {
+    let app = default_app();
+    for path in ["/api/v1/docs/openapi", "/api/v1/docs/openapi.json"] {
+        let response = app.get(path).await;
+        response.assert_ok();
+        response.assert_header("content-type", CONTENT_TYPE);
+        response.assert_header("x-content-type-options", "nosniff");
+        assert_valid_openapi(&response.json());
+    }
+    assert_eq!(OPENAPI_CONTENT_TYPE, CONTENT_TYPE);
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn openapi_json_describes_the_live_routes_and_behaviour() {
+    let app = default_app();
+    let doc = fetch_spec(&app).await;
+    assert_valid_openapi(&doc);
+
+    // Routes: every table, only its enabled endpoints.
+    let paths = keys(&doc["paths"]);
+    for expected in [
+        "/api/v1/products",
+        "/api/v1/products/{id}",
+        "/api/v1/products/upsert",
+        "/api/v1/products/{id}/restore",
+        "/api/v1/products/{id}/force",
+        "/api/v1/reviews",
+    ] {
+        assert!(
+            paths.contains(&expected.to_owned()),
+            "missing {expected} in {paths:?}"
+        );
+    }
+    assert!(
+        doc["paths"]["/api/v1/reviews/{id}"]["delete"].is_null(),
+        "can_delete(false)"
+    );
+    assert!(doc["paths"]["/api/v1/reviews/{id}"]["get"].is_object());
+    // Soft delete routes only exist on soft-deleting tables.
+    assert!(doc["paths"].get("/api/v1/reviews/{id}/restore").is_none());
+
+    // typegen contract: {Name}Read / {Name}Write, `required` = non-nullable columns.
+    let schemas = &doc["components"]["schemas"];
+    let read = &schemas["ProductsRead"];
+    assert_eq!(read["properties"]["name"]["type"], "string");
+    assert_eq!(
+        read["properties"]["price"]["type"],
+        json!(["number", "null"])
+    );
+    assert_eq!(read["properties"]["price"]["format"], "decimal");
+    assert_eq!(read["required"], json!(["name"]));
+    assert!(
+        read["properties"].get("created_at").is_none()
+            && read["properties"].get("updated_at").is_none()
+    );
+    assert!(
+        schemas["Products"]["properties"]
+            .get("created_at")
+            .is_some(),
+        "full schema keeps timestamps"
+    );
+    let write = &schemas["ProductsWrite"];
+    assert!(
+        write["properties"].get("id").is_none(),
+        "integer ids are server-managed"
+    );
+    assert!(
+        write["properties"].get("version").is_none(),
+        "version column is server-managed"
+    );
+    assert_eq!(
+        schemas["ReviewsWrite"]["properties"]["id"]["format"],
+        "uuid"
+    );
+    assert_eq!(
+        doc["paths"]["/api/v1/reviews/{id}"]["parameters"][0]["schema"]["format"],
+        "uuid"
+    );
+
+    // Never: hidden columns, deleted_at.
+    assert!(
+        !doc.to_string().contains("cost_secret"),
+        "hidden column leaked"
+    );
+    for name in ["Products", "ProductsRead", "ProductsWrite"] {
+        assert!(
+            schemas[name]["properties"].get("deleted_at").is_none(),
+            "{name}"
+        );
+    }
+
+    // Auth: auth_read=false is public, the rest needs a bearer token and documents 401/403.
+    let list_reviews = &doc["paths"]["/api/v1/reviews"]["get"];
+    assert_eq!(list_reviews["security"], json!([]));
+    assert!(list_reviews["responses"].get("401").is_none());
+    assert_eq!(
+        doc["paths"]["/api/v1/reviews"]["post"]["security"],
+        json!([{"bearerAuth": []}])
+    );
+    let list_products = &doc["paths"]["/api/v1/products"]["get"];
+    assert_eq!(list_products["security"], json!([{"bearerAuth": []}]));
+    assert_eq!(
+        list_products["responses"]["401"]["$ref"],
+        "#/components/responses/Unauthorized"
+    );
+    assert_eq!(
+        list_products["responses"]["403"]["$ref"],
+        "#/components/responses/Forbidden"
+    );
+    assert_eq!(
+        list_products["x-sp-auth"]["permissions"],
+        json!(["view:product"])
+    );
+    assert_eq!(list_products["x-sp-auth"]["public"], false);
+
+    // List: cursor pagination, headers, meta.
+    let headers = &list_products["responses"]["200"]["headers"];
+    for header in ["X-Total-Count", "X-Cursor", "X-Request-ID"] {
+        assert!(headers.get(header).is_some(), "{header}");
+        let reference = headers[header]["$ref"].as_str().unwrap();
+        assert!(doc.pointer(reference.trim_start_matches('#')).is_some());
+    }
+    let list_params: Vec<Value> = list_products["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| deref(&doc, p).clone())
+        .collect();
+    let names: Vec<&str> = list_params
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "cursor",
+        "direction",
+        "cursor_column",
+        "per_page",
+        "total",
+        "sortby",
+        "order",
+        "search",
+        "select",
+        "name",
+        "price",
+    ] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    assert!(
+        !names.contains(&"page"),
+        "cursor-only: no offset pagination"
+    );
+    assert!(!names.contains(&"cost_secret"));
+    let meta = &doc["components"]["schemas"]["ListMeta"]["properties"];
+    for field in [
+        "cursor",
+        "next_cursor",
+        "prev_cursor",
+        "last_cursor",
+        "first_cursor",
+        "direction",
+        "cursor_column",
+        "total",
+        "request_id",
+    ] {
+        assert!(meta.get(field).is_some(), "{field}");
+    }
+    let sort = list_params.iter().find(|p| p["name"] == "sortby").unwrap();
+    assert!(!sort["schema"]["enum"].to_string().contains("cost_secret"));
+    assert!(
+        sort["schema"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("price"))
+    );
+    assert_eq!(doc["x-sp-pagination"]["mode"], "cursor");
+
+    // Optimistic concurrency only where there is a version column.
+    let put = &doc["paths"]["/api/v1/products/{id}"]["put"];
+    assert!(put["parameters"].to_string().contains("IfMatch"));
+    assert!(put["responses"].get("409").is_some());
+    assert!(doc["paths"]["/api/v1/reviews/{id}"]["put"]["parameters"].is_null());
+
+    // Envelope and error codes.
+    let error = &doc["components"]["schemas"]["ErrorEnvelope"]["properties"]["error_code"]["enum"];
+    for code in [0, 10002, 10004, 10008, 10009, 10010, 10016] {
+        assert!(error.as_array().unwrap().contains(&json!(code)), "{code}");
+    }
+    let ok = &doc["paths"]["/api/v1/products/{id}"]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"];
+    assert_eq!(
+        ok["required"],
+        json!(["success", "error_code", "message", "data", "meta"])
+    );
+
+    // Bulk (default features include `bulk`).
+    #[cfg(feature = "bulk")]
+    {
+        assert!(doc["paths"]["/api/v1/products/bulk"]["post"].is_object());
+        assert!(
+            doc["paths"]["/api/v1/products/bulk"]["post"]["responses"]
+                .get("413")
+                .is_some()
+        );
+        assert!(
+            doc["paths"]["/api/v1/products/bulk/upsert"]["post"]["parameters"]
+                .to_string()
+                .contains("MatchOn")
+        );
+        assert!(
+            doc["paths"]["/api/v1/reviews/bulk/delete"].is_null(),
+            "can_delete(false)"
+        );
+    }
+
+    // No secrets or environment values: only the public server URL.
+    assert_eq!(doc["servers"][0]["url"], "https://api.example.com");
+    let text = doc.to_string();
+    assert!(!text.contains("/Users/") && !text.contains(env!("CARGO_MANIFEST_DIR")));
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn tenant_header_is_documented_only_for_tenant_scoped_tables_when_tenancy_is_on() {
+    let app = build_app(
+        |reg| {
+            reg.register_table(
+                products()
+                    .tenant("tenant_id")
+                    .column(ColumnDef::new("tenant_id", ColumnType::String)),
+            );
+            reg.register_table(reviews());
+        },
+        |cfg| cfg.section_mut::<SpRecordConfig>().enable_tenant_id = true,
+    );
+    let doc = fetch_spec(&app).await;
+    assert_valid_openapi(&doc);
+    assert_eq!(
+        doc["components"]["parameters"]["TenantHeader"]["name"],
+        "X-Tenant-ID"
+    );
+    assert!(
+        doc["paths"]["/api/v1/products"]["parameters"]
+            .to_string()
+            .contains("TenantHeader")
+    );
+    assert!(doc["paths"]["/api/v1/reviews"]["parameters"].is_null());
+    assert!(
+        doc["components"]["schemas"]["ProductsWrite"]["properties"]
+            .get("tenant_id")
+            .is_none(),
+        "tenant column is server-set"
+    );
+    assert_eq!(
+        doc["x-sp-tenant"],
+        json!({"enabled": true, "header": "X-Tenant-ID"})
+    );
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn a_new_table_appears_and_a_table_named_like_a_reserved_route_does_not() {
+    let one = build_app(
+        |reg| {
+            reg.register_table(products());
+        },
+        |_| {},
+    );
+    let two = build_app(
+        |reg| {
+            reg.register_table(products());
+            reg.register_table(reviews());
+            reg.register_table(
+                TableSchema::new("docs").column(ColumnDef::new("id", ColumnType::Integer)),
+            );
+            reg.register_table(
+                TableSchema::new("rpc").column(ColumnDef::new("id", ColumnType::Integer)),
+            );
+        },
+        |_| {},
+    );
+    let (a, b) = (fetch_spec(&one).await, fetch_spec(&two).await);
+    assert!(a["paths"].get("/api/v1/reviews").is_none());
+    assert!(b["paths"].get("/api/v1/reviews").is_some());
+    assert!(b["components"]["schemas"].get("ReviewsRead").is_some());
+    // `docs` and `rpc` are routes, not tables: their paths would answer 404.
+    assert!(b["paths"].get("/api/v1/docs").is_none() && b["paths"].get("/api/v1/rpc").is_none());
+    assert!(b["components"]["schemas"].get("Docs").is_none());
+    assert_valid_openapi(&b);
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn the_document_is_deterministic_whatever_the_registration_order() {
+    let a = build_app(
+        |reg| {
+            reg.register_table(products());
+            reg.register_table(reviews());
+        },
+        |_| {},
+    );
+    let b = build_app(
+        |reg| {
+            reg.register_table(reviews());
+            reg.register_table(products());
+        },
+        |_| {},
+    );
+    let first = a.get("/api/v1/docs/openapi.json").await.text();
+    assert_eq!(first, a.get("/api/v1/docs/openapi.json").await.text());
+    assert_eq!(first, b.get("/api/v1/docs/openapi.json").await.text());
+}
+
+#[cfg(feature = "openapi")]
+#[test]
+fn schema_names_follow_php_and_the_typegen() {
+    assert_eq!(schema_name("customers"), "Customers");
+    assert_eq!(schema_name("sp_roles"), "Sp_roles");
+    assert_eq!(schema_name("foo-bar"), "Foo_bar");
+    assert_eq!(schema_name("Foo Bar"), "Foo_Bar");
+    assert_eq!(schema_name("a/../b"), "A_.._b");
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn functions_are_documented_with_their_methods_auth_and_paths() {
+    let app = build_app(
+        |reg| {
+            reg.register_table(products());
+            reg.register_global_fn(
+                "ping",
+                RpcFunction::new(|_| async { Ok(json!("pong")) })
+                    .public(true)
+                    .description("Liveness probe")
+                    .methods([laravel::axum::http::Method::GET]),
+            );
+            reg.register_global_fn(
+                "reports/{year}",
+                RpcFunction::new(|_| async { Ok(json!({})) }).pms_name(["view:report"]),
+            );
+            reg.register_table_fn(
+                "products",
+                "stats",
+                RpcFunction::new(|_| async { Ok(json!({})) }),
+            );
+        },
+        |_| {},
+    );
+    let doc = fetch_spec(&app).await;
+    assert_valid_openapi(&doc);
+    let ping = &doc["paths"]["/api/v1/rpc/ping"];
+    assert_eq!(
+        keys(ping),
+        vec!["get".to_owned()],
+        "only the allowed method"
+    );
+    assert_eq!(ping["get"]["security"], json!([]));
+    assert_eq!(ping["get"]["summary"], "Liveness probe");
+    let report = &doc["paths"]["/api/v1/rpc/reports/{year}"]["post"];
+    assert_eq!(report["x-sp-auth"]["permissions"], json!(["view:report"]));
+    assert!(report["responses"].get("403").is_some());
+    assert!(doc["paths"]["/api/v1/products/rpc/stats"]["get"].is_object());
+    assert!(doc["paths"]["/api/v1/products/{id}/rpc/stats"]["get"].is_object());
+    assert!(doc["tags"].to_string().contains("RPC - Reports"));
+}
+
+// ---------------------------------------------------------------------------
+// Built-in modules reflect their enabled state
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "openapi", feature = "webhooks"))]
+#[laravel::test]
+async fn webhook_tables_appear_only_when_enabled_and_never_expose_the_secret() {
+    use sp_api_rust::SpWebhooksConfig;
+    let off = fetch_spec(&build_app(
+        |reg| {
+            reg.register_table(products());
+        },
+        |_| {},
+    ))
+    .await;
+    assert!(
+        !keys(&off["paths"]).iter().any(|p| p.contains("sp_webhook")),
+        "module disabled"
+    );
+
+    let on = build_app(
+        |reg| {
+            reg.register_table(products());
+        },
+        |cfg| cfg.section_mut::<SpWebhooksConfig>().enabled = true,
+    );
+    let doc = fetch_spec(&on).await;
+    assert_valid_openapi(&doc);
+    assert!(doc["paths"].get("/api/v1/sp_webhook_endpoints").is_some());
+    for name in [
+        "Sp_webhook_endpoints",
+        "Sp_webhook_endpointsRead",
+        "Sp_webhook_endpointsWrite",
+    ] {
+        let props = &doc["components"]["schemas"][name]["properties"];
+        assert!(props.is_object(), "{name}");
+        assert!(
+            props.get("secret").is_none(),
+            "{name} exposes the webhook secret"
+        );
+        assert!(props.get("url").is_some());
+    }
+    // Deliveries are read only.
+    assert!(
+        doc["paths"]["/api/v1/sp_webhook_deliveries"]
+            .get("post")
+            .is_none()
+    );
+}
+
+#[cfg(all(feature = "openapi", feature = "audit"))]
+#[laravel::test]
+async fn the_audit_table_is_documented_only_when_the_module_is_enabled() {
+    use sp_api_rust::SpAuditConfig;
+    let off = build_app(
+        |reg| {
+            reg.register_table(products());
+        },
+        |cfg| cfg.section_mut::<SpAuditConfig>().enabled = false,
+    );
+    assert!(
+        !keys(&fetch_spec(&off).await["paths"])
+            .iter()
+            .any(|p| p.contains("sp_audit_logs"))
+    );
+    let on = build_app(
+        |reg| {
+            reg.register_table(products());
+        },
+        |_| {},
+    );
+    let doc = fetch_spec(&on).await;
+    assert!(doc["paths"].get("/api/v1/sp_audit_logs").is_some());
+    assert_valid_openapi(&doc);
+}
+
+// ---------------------------------------------------------------------------
+// is_private, llms.txt, contributions, failure handling
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn private_docs_answer_404_on_every_docs_route() {
+    let app = build_app(
+        |reg| {
+            reg.register_table(products());
+        },
+        |cfg| cfg.section_mut::<SpRecordConfig>().docs_private = true,
+    );
+    for path in [
+        "/api/v1/docs/openapi",
+        "/api/v1/docs/openapi.json",
+        "/api/v1/docs/llms.txt",
+        "/api/v1/docs/llms.mdx",
+    ] {
+        let response = app
+            .get(path)
+            .header("Authorization", "Bearer anything")
+            .await;
+        response.assert_status(404);
+        let body = response.json();
+        assert_eq!(body["success"], false);
+        assert_eq!(body["error_code"], 10009, "{path}");
+        assert!(!body.to_string().contains("products"));
+    }
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn llms_txt_is_a_short_agent_contract_without_the_api_shape() {
+    let app = default_app();
+    for path in ["/api/v1/docs/llms.txt", "/api/v1/docs/llms.mdx"] {
+        let response = app.get(path).await;
+        response.assert_ok();
+        response.assert_header("content-type", "text/markdown; charset=utf-8");
+        response.assert_header("x-content-type-options", "nosniff");
+        let text = response.text();
+        assert!(text.contains("https://api.example.com/api/v1/docs/openapi.json"));
+        assert!(text.contains("application/vnd.oai.openapi+json"));
+        assert!(text.contains("- Configured tables: "));
+        assert!(text.contains("Pagination is cursor based"));
+        for leaked in ["products", "reviews", "cost_secret", "name"] {
+            assert!(!text.contains(&format!("`{leaked}`")), "{leaked}");
+        }
+        assert!(!text.contains("cost_secret"));
+    }
+}
+
+#[cfg(feature = "openapi")]
+struct AddsPing;
+
+#[cfg(feature = "openapi")]
+impl OpenApiDocumentContributor for AddsPing {
+    fn contribute(&self, builder: &mut OpenApiDocumentBuilder) -> Result<(), OpenApiError> {
+        builder.add_path(
+            "/health/{kind}",
+            json!({
+                "parameters": [{"name": "kind", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "get": {"summary": "Health", "operationId": "health", "responses": {"200": {"description": "ok"}}},
+            }),
+        )
+    }
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn contributions_are_merged_and_validated() {
+    let app = build_app(
+        |reg| {
+            reg.register_table(products());
+            let mut contributions = OpenApiContributions::default();
+            contributions
+                .components
+                .entry("schemas".into())
+                .or_default()
+                .insert("Money".into(), json!({"type": "string"}));
+            contributions.tags.push(json!({"name": "Custom"}));
+            contributions
+                .extensions
+                .insert("x-owner".into(), json!("platform"));
+            reg.openapi_contributions(contributions);
+            reg.openapi_contributor(AddsPing);
+        },
+        |_| {},
+    );
+    let doc = fetch_spec(&app).await;
+    assert_valid_openapi(&doc);
+    assert_eq!(doc["components"]["schemas"]["Money"]["type"], "string");
+    assert_eq!(doc["x-owner"], "platform");
+    assert!(doc["paths"]["/health/{kind}"]["get"].is_object());
+
+    // Conflicts and invalid contributions are rejected without leaking details.
+    let bad = build_app(
+        |reg| {
+            reg.register_table(products());
+            let mut contributions = OpenApiContributions::default();
+            contributions
+                .extensions
+                .insert("x-sp-secret".into(), json!(1));
+            reg.openapi_contributions(contributions);
+        },
+        |_| {},
+    );
+    let response = bad.get("/api/v1/docs/openapi.json").await;
+    response.assert_status(500);
+    assert_eq!(
+        response.json()["message"],
+        "Failed to generate OpenAPI specification"
+    );
+    assert!(!response.text().contains("x-sp-secret"));
+}
+
+#[cfg(feature = "openapi")]
+#[test]
+fn the_builder_validates_like_php() {
+    let doc = json!({"openapi": "3.1.0", "paths": {"/a": {"get": {"summary": "A", "operationId": "a", "responses": {"200": {"description": "ok"}}}}}, "components": {"schemas": {}}, "tags": [{"name": "T"}]});
+    let mut builder = OpenApiDocumentBuilder::new(doc);
+    let op = |id: &str| json!({"get": {"summary": "S", "operationId": id, "responses": {"200": {"description": "ok"}}}});
+    assert!(builder.add_path("a", op("x")).is_err(), "must begin with /");
+    assert!(builder.add_path("/a", op("x")).is_err(), "path conflict");
+    assert!(
+        builder.add_path("/b", op("a")).is_err(),
+        "operationId conflict"
+    );
+    assert!(
+        builder.add_path("/c/{id}", op("c")).is_err(),
+        "missing path parameter"
+    );
+    assert!(
+        builder
+            .add_path(
+                "/d",
+                json!({"get": {"operationId": "d", "responses": {"200": {}}}})
+            )
+            .is_err(),
+        "summary required"
+    );
+    assert!(builder.add_path("/e", op("e")).is_ok());
+    assert!(
+        builder
+            .add_component("schemas", "bad name", json!({}))
+            .is_err()
+    );
+    assert!(builder.add_component("nope", "X", json!({})).is_err());
+    assert!(builder.add_tag(json!({"name": "T"})).is_err());
+    assert!(builder.add_tag(json!({})).is_err());
+    assert!(builder.add_extension("owner", json!(1)).is_err());
+    assert!(builder.add_extension("x-sp-a", json!(1)).is_err());
+    assert!(builder.add_extension("x-ok", json!(1)).is_ok());
+    assert!(builder.add_extension("x-ok", json!(2)).is_err());
+}
+
+#[cfg(feature = "openapi")]
+#[test]
+fn settings_default_to_the_config_defaults() {
+    let settings = OpenApiSettings::default();
+    assert_eq!(settings.api_prefix, "api/v1");
+    assert_eq!(settings.per_page_max, 10_000);
+}
+
+// ---------------------------------------------------------------------------
+// Scalar /api-docs
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "openapi")]
+mod scalar {
+    use super::*;
+    use sp_api_rust::modules::openapi::docs_ui::{
+        DocsService, DocsSettings, escape_html, json_for_html,
+    };
+
+    #[test]
+    fn json_in_html_cannot_close_the_script_element() {
+        let hostile = json!({
+            "a": "</script><script>alert(1)</script>",
+            "b": "<!-- x -->",
+            "c": "line\u{2028}sep\u{2029}",
+            "d": "a&b",
+        });
+        let out = json_for_html(&hostile);
+        for forbidden in ["</", "<!--", "<script", ">", "&", "\u{2028}", "\u{2029}"] {
+            assert!(!out.contains(forbidden), "{forbidden:?} in {out}");
+        }
+        let round: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(round, hostile, "escaping must not change the data");
+        assert_eq!(
+            escape_html("<a href=\"x\">'&"),
+            "&lt;a href=&quot;x&quot;&gt;&#39;&amp;"
+        );
+    }
+
+    #[test]
+    fn the_page_escapes_every_dynamic_value_and_carries_a_matching_csp() {
+        let settings = DocsSettings {
+            app_name: "<img src=x onerror=alert(1)>".to_owned(),
+            access_token_key: "</script><script>alert(2)</script>".to_owned(),
+            ..DocsSettings::default()
+        };
+        let page = DocsService::new(settings).render_page("abc123nonce");
+        assert!(!page.html.contains("<img src=x"), "title is escaped");
+        assert!(
+            !page.html.contains("</script><script>alert(2)"),
+            "settings JSON is escaped"
+        );
+        assert!(page.html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        // Exactly the scripts we ship: the pinned Scalar bundle, the JSON block and our code.
+        assert_eq!(page.html.matches("<script").count(), 3);
+        assert!(
+            page.html
+                .contains("<script type=\"application/json\" id=\"docs-settings\">")
+        );
+        assert!(page.html.contains("nonce=\"abc123nonce\""));
+        assert!(
+            page.csp
+                .contains("script-src 'nonce-abc123nonce' https://cdn.jsdelivr.net")
+        );
+        assert!(
+            page.csp.contains("default-src 'none'") && page.csp.contains("frame-ancestors 'none'")
+        );
+        assert!(page.csp.contains("connect-src 'self'") && page.csp.contains("base-uri 'none'"));
+        assert!(
+            !page.csp.contains("unsafe-eval") && !page.csp.contains("script-src 'unsafe-inline'")
+        );
+        assert!(!page.html.contains("{{"), "every placeholder is filled");
+        // The settings block parses back to the hostile value as data.
+        let start =
+            page.html.find("id=\"docs-settings\">").unwrap() + "id=\"docs-settings\">".len();
+        let end = page.html[start..].find("</script>").unwrap() + start;
+        let data: Value = serde_json::from_str(&page.html[start..end]).unwrap();
+        assert_eq!(data["accessTokenKey"], "</script><script>alert(2)</script>");
+        assert_eq!(data["specUrl"], "/api-docs/openapi.json");
+    }
+
+    #[test]
+    fn the_only_third_party_script_is_pinned_with_an_integrity_hash() {
+        let page = DocsService::new(DocsSettings::default()).render_page("n");
+        let external: Vec<&str> = page
+            .html
+            .match_indices("src=\"")
+            .map(|(i, _)| &page.html[i + 5..])
+            .map(|s| &s[..s.find('"').unwrap()])
+            .collect();
+        assert_eq!(external.len(), 1, "{external:?}");
+        assert!(
+            external[0].starts_with("https://cdn.jsdelivr.net/npm/@scalar/api-reference@1."),
+            "version pinned"
+        );
+        assert!(page.html.contains("integrity=\"sha384-"));
+        assert!(page.html.contains("crossorigin=\"anonymous\""));
+        assert!(page.html.contains("telemetry: false"), "no telemetry");
+        assert!(
+            !page.html.contains("innerHTML"),
+            "dynamic text only through textContent"
+        );
+    }
+
+    #[laravel::test]
+    async fn api_docs_is_served_with_safe_headers_and_the_nonce_in_both_places() {
+        let app = build_app(
+            |reg| {
+                reg.register_table(products());
+            },
+            |cfg| {
+                cfg.section_mut::<sp_api_rust::SpApiDocsConfig>()
+                    .access_token_key = "</script><script>alert(3)</script>".to_owned()
+            },
+        );
+        let first = app.get("/api-docs").await;
+        first.assert_ok();
+        first.assert_header("content-type", "text/html; charset=utf-8");
+        first.assert_header("x-content-type-options", "nosniff");
+        first.assert_header("x-frame-options", "DENY");
+        first.assert_header("cache-control", "no-store");
+        first.assert_header("referrer-policy", "no-referrer");
+        let csp = first.header("content-security-policy").unwrap().to_owned();
+        let html = first.text();
+        let nonce = csp
+            .split("'nonce-")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert!(nonce.len() >= 32);
+        assert!(html.contains(&format!("nonce=\"{nonce}\"")));
+        assert!(!html.contains("</script><script>alert(3)"));
+        // A fresh nonce per response.
+        let second = app.get("/api-docs").await;
+        assert_ne!(second.header("content-security-policy").unwrap(), csp);
+        // The page never embeds the document.
+        assert!(!html.contains("products"));
+    }
+
+    #[laravel::test]
+    async fn private_api_docs_spec_needs_an_authenticated_caller() {
+        let app = build_app(
+            |reg| {
+                reg.register_table(products());
+            },
+            |cfg| cfg.section_mut::<SpRecordConfig>().docs_private = true,
+        );
+        // The shell is public (it holds no API shape); the spec is not.
+        app.get("/api-docs").await.assert_ok();
+        let denied = app.get("/api-docs/openapi.json").await;
+        denied.assert_status(401);
+        assert_eq!(denied.json()["error_code"], 10002);
+        assert!(!denied.text().contains("products"));
+        let ok = app
+            .get("/api-docs/openapi.json")
+            .header("Authorization", "Bearer t")
+            .await;
+        ok.assert_ok();
+        ok.assert_header("content-type", CONTENT_TYPE);
+        ok.assert_header("cache-control", "no-store");
+        assert_valid_openapi(&ok.json());
+    }
+
+    #[laravel::test]
+    async fn public_api_docs_spec_is_served_to_anyone() {
+        let app = default_app();
+        let ok = app.get("/api-docs/openapi.json").await;
+        ok.assert_ok();
+        assert_valid_openapi(&ok.json());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /api-docs/auth/login: SSRF guard
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "openapi")]
+mod login {
+    use super::*;
+    use sp_api_rust::modules::openapi::docs_ui::{
+        DocsService, DocsSettings, FakeLoginSender, LoginSendError,
+    };
+    use sp_api_rust::security::StaticResolver;
+
+    fn service(settings: DocsSettings) -> (DocsService, FakeLoginSender, StaticResolver) {
+        let sender = FakeLoginSender::new();
+        let resolver = StaticResolver::new();
+        resolver.set("api.example.com", &["93.184.216.34"]);
+        resolver.set("rebind.example.com", &["10.0.0.5"]);
+        resolver.set("evil.example.org", &["93.184.216.35"]);
+        let svc = DocsService::new(settings)
+            .with_sender(Arc::new(sender.clone()))
+            .with_resolver(Arc::new(resolver.clone()));
+        (svc, sender, resolver)
+    }
+
+    fn settings() -> DocsSettings {
+        DocsSettings {
+            app_url: "https://api.example.com".to_owned(),
+            ..DocsSettings::default()
+        }
+    }
+
+    fn creds(endpoint: Option<&str>) -> Value {
+        let mut body = json!({"username": "ann@example.com", "password": "hunter2"});
+        if let Some(endpoint) = endpoint {
+            body["endpoint"] = json!(endpoint);
+        }
+        body
+    }
+
+    #[laravel::test]
+    async fn a_client_endpoint_on_another_host_is_refused_without_a_request() {
+        let (svc, sender, _) = service(settings());
+        for endpoint in [
+            "https://evil.example.org/login",
+            "http://evil.example.org/login",
+            "http://127.0.0.1/login",
+            "http://[::1]/login",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost/login",
+            "http://10.0.0.1/login",
+            "https://api.example.com:8443/login",
+            "http://api.example.com/login",
+            "https://api.example.com.evil.example.org/login",
+            "https://user:pw@api.example.com/login",
+            "ftp://api.example.com/login",
+            "file:///etc/passwd",
+        ] {
+            let failure = svc
+                .login(&creds(Some(endpoint)), endpoint)
+                .await
+                .expect_err(endpoint);
+            assert_eq!(failure.status, 422, "{endpoint}");
+            assert!(
+                !failure.message.contains("example"),
+                "message must not echo the URL"
+            );
+        }
+        assert!(
+            sender.requests().is_empty(),
+            "nothing may be sent to a refused endpoint"
+        );
+    }
+
+    #[laravel::test]
+    async fn a_allowed_host_that_resolves_to_a_private_address_is_refused() {
+        let (svc, sender, _) = service(DocsSettings {
+            app_url: "https://rebind.example.com".to_owned(),
+            ..DocsSettings::default()
+        });
+        let failure = svc.login(&creds(None), "c").await.unwrap_err();
+        assert_eq!(failure.status, 422);
+        assert!(sender.requests().is_empty());
+    }
+
+    #[laravel::test]
+    async fn the_configured_login_is_called_once_pinned_and_the_token_is_returned() {
+        let (svc, sender, _) = service(settings());
+        sender.push_response(
+            200,
+            r#"{"data": {"nested": [{"access_token": "tok-123"}]}, "token_type": "Basic"}"#,
+        );
+        let token = svc.login(&creds(None), "c").await.unwrap();
+        assert_eq!(
+            token,
+            json!({"access_token": "tok-123", "token_type": "Bearer"})
+        );
+        let sent = sender.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].target.url.as_str(),
+            "https://api.example.com/v1/auth/login"
+        );
+        assert_eq!(
+            sent[0]
+                .target
+                .addrs
+                .iter()
+                .map(|a| a.ip().to_string())
+                .collect::<Vec<_>>(),
+            vec!["93.184.216.34"]
+        );
+        assert!(sent[0].timeout.as_secs() <= 10 && sent[0].max_response_bytes <= 64 * 1024);
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["username"], "ann@example.com");
+        assert_eq!(body["password"], "hunter2");
+    }
+
+    #[laravel::test]
+    async fn an_endpoint_on_the_app_origin_is_accepted_and_relative_ones_stay_on_it() {
+        let (svc, sender, _) = service(settings());
+        sender.push_response(200, r#"{"access_token": "a"}"#);
+        svc.login(&creds(Some("https://api.example.com/custom/login")), "c")
+            .await
+            .unwrap();
+        sender.push_response(200, r#"{"access_token": "b"}"#);
+        svc.login(&creds(Some("/other/login?x=1")), "c")
+            .await
+            .unwrap();
+        // `//evil` and backslash tricks can only ever become a path on the app host.
+        sender.push_response(200, r#"{"access_token": "c"}"#);
+        svc.login(&creds(Some("//evil.example.org/login")), "c")
+            .await
+            .unwrap();
+        let failure = svc
+            .login(&creds(Some("\\\\evil.example.org")), "c")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.status, 422);
+        let urls: Vec<String> = sender
+            .requests()
+            .iter()
+            .map(|r| r.target.url.to_string())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://api.example.com/custom/login",
+                "https://api.example.com/other/login?x=1",
+                "https://api.example.com/evil.example.org/login",
+            ]
+        );
+        assert!(
+            sender
+                .requests()
+                .iter()
+                .all(|r| r.target.url.host_str() == Some("api.example.com"))
+        );
+    }
+
+    #[laravel::test]
+    async fn an_absolute_login_api_is_an_operator_choice_but_still_guarded() {
+        let (svc, sender, _) = service(DocsSettings {
+            login_api: "https://evil.example.org/auth".to_owned(),
+            ..settings()
+        });
+        sender.push_response(200, r#"{"access_token": "z"}"#);
+        svc.login(&creds(None), "c").await.unwrap();
+        assert_eq!(
+            sender.requests()[0].target.url.host_str(),
+            Some("evil.example.org")
+        );
+        // ...yet a loopback login URL is refused unless private addresses are allowed.
+        let (svc, sender, _) = service(DocsSettings {
+            login_api: "http://127.0.0.1:8000/login".to_owned(),
+            ..settings()
+        });
+        assert_eq!(svc.login(&creds(None), "c").await.unwrap_err().status, 422);
+        assert!(sender.requests().is_empty());
+        let (svc, sender, _) = service(DocsSettings {
+            login_api: "http://127.0.0.1:8000/login".to_owned(),
+            allow_private_ips: true,
+            ..settings()
+        });
+        sender.push_response(200, r#"{"access_token": "dev"}"#);
+        svc.login(&creds(None), "c").await.unwrap();
+    }
+
+    #[laravel::test]
+    async fn upstream_bodies_and_credentials_are_never_reflected() {
+        let (svc, sender, _) = service(settings());
+        sender.push_response(
+            401,
+            r#"{"message": "<script>alert(1)</script> internal-detail hunter2"}"#,
+        );
+        let failure = svc.login(&creds(None), "c").await.unwrap_err();
+        assert_eq!((failure.status, failure.message), (401, "Login failed"));
+        sender.push_response(200, r#"{"message": "no token here"}"#);
+        assert_eq!(svc.login(&creds(None), "c").await.unwrap_err().status, 401);
+        sender.push_response(500, "stack trace /srv/app");
+        assert_eq!(svc.login(&creds(None), "c").await.unwrap_err().status, 502);
+        sender.push_response(200, "not json at all");
+        assert_eq!(svc.login(&creds(None), "c").await.unwrap_err().status, 401);
+        for error in [
+            LoginSendError::Timeout,
+            LoginSendError::Connect,
+            LoginSendError::Other,
+        ] {
+            sender.push_error(error);
+            let failure = svc.login(&creds(None), "c").await.unwrap_err();
+            assert_eq!(
+                (failure.status, failure.message),
+                (502, "Login endpoint unavailable")
+            );
+        }
+        // An oversized or control-character token is not a token.
+        sender.push_response(
+            200,
+            &format!(r#"{{"access_token": "{}"}}"#, "x".repeat(9000)),
+        );
+        assert_eq!(svc.login(&creds(None), "c").await.unwrap_err().status, 401);
+        sender.push_response(200, r#"{"access_token": "a\nb"}"#);
+        assert_eq!(svc.login(&creds(None), "c").await.unwrap_err().status, 401);
+    }
+
+    #[laravel::test]
+    async fn the_fixed_docs_account_and_payload_limits_are_enforced() {
+        let (svc, sender, _) = service(DocsSettings {
+            email: Some("docs@example.com".to_owned()),
+            ..settings()
+        });
+        let failure = svc.login(&creds(None), "c").await.unwrap_err();
+        assert_eq!(failure.status, 401);
+        assert!(sender.requests().is_empty());
+        sender.push_response(200, r#"{"access_token": "t"}"#);
+        svc.login(
+            &json!({"username": "DOCS@example.com", "password": "p"}),
+            "c",
+        )
+        .await
+        .unwrap();
+        let body: Value = serde_json::from_slice(&sender.requests()[0].body).unwrap();
+        assert_eq!(
+            body["email"], "docs@example.com",
+            "the configured account is what is sent"
+        );
+        let (svc, _, _) = service(settings());
+        let huge = json!({"username": "a".repeat(5000), "password": "p"});
+        assert_eq!(svc.login(&huge, "c").await.unwrap_err().status, 422);
+        let (svc, _, _) = service(DocsSettings {
+            login_api: String::new(),
+            ..settings()
+        });
+        assert_eq!(
+            svc.login(&creds(None), "c").await.unwrap_err().message,
+            "Login endpoint is required"
+        );
+    }
+
+    #[laravel::test]
+    async fn logins_are_rate_limited_per_client() {
+        let (svc, sender, _) = service(DocsSettings {
+            login_rate_limit_per_minute: 2,
+            ..settings()
+        });
+        for _ in 0..2 {
+            sender.push_response(401, "{}");
+            assert_eq!(
+                svc.login(&creds(None), "1.1.1.1").await.unwrap_err().status,
+                401
+            );
+        }
+        let limited = svc.login(&creds(None), "1.1.1.1").await.unwrap_err();
+        assert_eq!(limited.status, 429);
+        assert!(limited.retry_after_seconds.is_some());
+        assert_eq!(
+            sender.requests().len(),
+            2,
+            "the limited attempt is not forwarded"
+        );
+        sender.push_response(401, "{}");
+        assert_eq!(
+            svc.login(&creds(None), "2.2.2.2").await.unwrap_err().status,
+            401,
+            "per client"
+        );
+    }
+
+    #[laravel::test]
+    async fn the_http_route_refuses_external_hosts_and_accepts_the_allowed_one() {
+        let sender = FakeLoginSender::new();
+        let resolver = StaticResolver::new();
+        resolver.set("api.example.com", &["93.184.216.34"]);
+        let (s, r) = (sender.clone(), resolver.clone());
+        let app = build_app(
+            move |reg| {
+                reg.register_table(products());
+                reg.docs_login_sender(s);
+                reg.docs_login_resolver(r);
+            },
+            |_| {},
+        );
+        let external = app
+            .post("/api-docs/auth/login")
+            .json(
+                json!({"username": "a", "password": "b", "endpoint": "https://evil.example.org/x"}),
+            )
+            .await;
+        external.assert_status(422);
+        external.assert_header("cache-control", "no-store");
+        assert_eq!(
+            external.json()["message"],
+            "Custom login endpoint is not allowed"
+        );
+        assert!(sender.requests().is_empty());
+
+        sender.push_response(200, r#"{"access_token": "tok"}"#);
+        let ok = app
+            .post("/api-docs/auth/login")
+            .json(json!({"username": "a", "password": "b"}))
+            .await;
+        ok.assert_ok();
+        ok.assert_header("cache-control", "no-store");
+        assert_eq!(
+            ok.json(),
+            json!({"access_token": "tok", "token_type": "Bearer"})
+        );
+        assert!(!ok.text().contains("\"b\""), "credentials are not echoed");
+
+        // Not JSON: no forwarding either.
+        app.post("/api-docs/auth/login")
+            .body("username=a")
+            .await
+            .assert_status(422);
+        assert_eq!(sender.requests().len(), 1);
+        app.post("/api-docs/auth/logout").await.assert_ok();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature flags
+// ---------------------------------------------------------------------------
+
+#[cfg(not(feature = "openapi"))]
+#[laravel::test]
+async fn without_the_openapi_feature_the_docs_routes_are_absent() {
+    let app = default_app();
+    for path in [
+        "/api/v1/docs/openapi",
+        "/api/v1/docs/openapi.json",
+        "/api/v1/docs/llms.txt",
+        "/api/v1/docs/llms.mdx",
+        "/api-docs",
+        "/api-docs/openapi.json",
+    ] {
+        let response = app.get(path).await;
+        response.assert_status(404);
+    }
+    app.post("/api-docs/auth/login")
+        .json(json!({}))
+        .await
+        .assert_status(404);
+}
+
+// ---------------------------------------------------------------------------
+// Exporters
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "exporters")]
+mod exporters {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use sp_api_rust::modules::openapi::OpenApiService;
+
+    use super::*;
+    use sp_api_rust::modules::exporters::fs::{
+        confined_path, load_existing_directory, sanitize_file_name, write_files,
+    };
+    use sp_api_rust::modules::exporters::{
+        ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportResult, ExportSettings,
+        PostmanEmitter,
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("sp-api-rust-export-{}", laravel::str::uuid()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn join(&self, tail: &str) -> PathBuf {
+            self.0.join(tail)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct AddsLogin;
+
+    impl OpenApiDocumentContributor for AddsLogin {
+        fn contribute(&self, builder: &mut OpenApiDocumentBuilder) -> Result<(), OpenApiError> {
+            builder.add_path(
+                "/v1/auth/login",
+                json!({"post": {
+                    "tags": ["Auth"], "summary": "Login", "operationId": "login", "security": [],
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"email": {"type": "string"}}}}}},
+                    "responses": {"200": {"description": "ok"}},
+                }}),
+            )?;
+            builder.add_tag(json!({"name": "Auth"}))
+        }
+    }
+
+    fn service_with(tables: Vec<TableSchema>, server_url: &str) -> OpenApiService {
+        let mut registry = sp_api_rust::schema::TableRegistry::default();
+        for table in tables {
+            registry.register_table(table);
+        }
+        let mut rpc = SpApiRegistry::default();
+        rpc.register_global_fn(
+            "ping",
+            RpcFunction::new(|_| async { Ok(json!(1)) }).public(true),
+        );
+        let settings = OpenApiSettings {
+            app_name: "Shop".to_owned(),
+            server_url: server_url.to_owned(),
+            ..OpenApiSettings::default()
+        };
+        OpenApiService::new(
+            registry,
+            rpc.rpc_registry().clone(),
+            Default::default(),
+            settings,
+        )
+        .with_contributor(Arc::new(AddsLogin))
+    }
+
+    fn service() -> OpenApiService {
+        service_with(vec![products(), reviews()], "https://api.example.com")
+    }
+
+    fn export_settings(svc: &OpenApiService) -> ExportSettings {
+        ExportSettings::new(
+            &svc.settings().app_name,
+            &svc.settings().server_url,
+            &svc.settings().api_prefix,
+            "/v1/auth/login",
+            "access_token",
+        )
+    }
+
+    fn bruno(
+        svc: &OpenApiService,
+        existing: Option<&BTreeMap<String, String>>,
+        regen: Option<&[String]>,
+        force: bool,
+    ) -> (ExportResult, BTreeMap<String, String>) {
+        let spec = svc.generate().unwrap();
+        let result = ApiClientExportService::new(export_settings(svc)).build(
+            &spec,
+            existing,
+            regen,
+            &BrunoEmitter,
+        );
+        let files = BrunoEmitter.render(&result, existing, force);
+        (result, files)
+    }
+
+    fn postman(
+        svc: &OpenApiService,
+        existing: Option<&Value>,
+        regen: Option<&[String]>,
+        force: bool,
+    ) -> (ExportResult, Value) {
+        let spec = svc.generate().unwrap();
+        let result = ApiClientExportService::new(export_settings(svc)).build(
+            &spec,
+            existing,
+            regen,
+            &PostmanEmitter,
+        );
+        let out = PostmanEmitter.render(&result, existing, force);
+        (result, out)
+    }
+
+    fn walk(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn bruno_first_run_adds_everything_in_a_stable_layout() {
+        let svc = service();
+        let (result, files) = bruno(&svc, None, None, false);
+        assert!(result.regenerated.is_empty() && result.skipped.is_empty());
+        assert!(result.added.contains(&"List Products".to_owned()));
+        assert!(!result.added.is_empty());
+        for path in [
+            "bruno.json",
+            "collection.bru",
+            "environments/Local.bru",
+            "Products/List Products.bru",
+            "Products/Get Products.bru",
+            "Reviews/Create Reviews.bru",
+            "Auth/Login.bru",
+            "RPC/Ping.bru",
+        ] {
+            assert!(
+                files.contains_key(path),
+                "{path} in {:?}",
+                files.keys().collect::<Vec<_>>()
+            );
+        }
+        // Folder order: tables, then Auth, RPC last.
+        let order: Vec<&str> = result.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(order.last(), Some(&"RPC"));
+        let list = &files["Products/List Products.bru"];
+        assert!(list.starts_with("meta {\n  name: List Products\n  type: http\n  seq: 1\n}\n"));
+        assert!(list.contains(
+            "get {\n  url: {{baseUrl}}{{apiPrefix}}/products\n  body: none\n  auth: none\n}"
+        ));
+        assert!(list.contains("Authorization: Bearer {{authToken}}"));
+        assert!(list.contains("~select: "));
+        assert!(!list.contains("~cost_secret"));
+        let get = &files["Products/Get Products.bru"];
+        assert!(
+            get.contains("url: {{baseUrl}}{{apiPrefix}}/products/:id")
+                && get.contains("params:path {\n  id: 1\n}")
+        );
+        // Login stores the token and sends none; a public request sends no Authorization.
+        let login = &files["Auth/Login.bru"];
+        assert!(
+            login.contains("script:post-response")
+                && login.contains("bru.setVar(\"authToken\", token)")
+        );
+        assert!(!login.contains("Authorization: Bearer"));
+        assert!(!files["RPC/Ping.bru"].contains("Authorization: Bearer"));
+        assert!(files["Products/Create Products.bru"].contains("body:json {"));
+    }
+
+    #[test]
+    fn bruno_output_is_deterministic() {
+        let svc = service();
+        let first = bruno(&svc, None, None, false).1;
+        assert_eq!(first, bruno(&svc, None, None, false).1);
+        let reversed = service_with(vec![reviews(), products()], "https://api.example.com");
+        assert_eq!(first, bruno(&reversed, None, None, false).1);
+    }
+
+    #[test]
+    fn bruno_buckets_added_regenerated_and_skipped_and_never_touch_skipped_files() {
+        let svc = service();
+        let (_, files) = bruno(&svc, None, None, false);
+        let mut disk = files.clone();
+        // A hand edit in Products and one in Reviews.
+        let edited = format!("{}\n// hand edited\n", disk["Products/List Products.bru"]);
+        disk.insert("Products/List Products.bru".to_owned(), edited.clone());
+        disk.insert(
+            "Reviews/List Reviews.bru".to_owned(),
+            "meta {\n  name: List Reviews\n}\nmy own\n".to_owned(),
+        );
+        disk.remove("Reviews/Create Reviews.bru");
+
+        // Second run, no --regen: existing requests are skipped (absent from the output), the
+        // deleted one is added back.
+        let (result, out) = bruno(&svc, Some(&disk), None, false);
+        assert_eq!(result.added, vec!["Create Reviews".to_owned()]);
+        assert!(result.regenerated.is_empty());
+        assert!(
+            result.skipped.contains(&"List Products".to_owned())
+                && result.skipped.contains(&"List Reviews".to_owned())
+        );
+        assert_eq!(
+            out.keys().cloned().collect::<Vec<_>>(),
+            vec!["Reviews/Create Reviews.bru".to_owned()],
+            "only the added file is written"
+        );
+
+        // --regen reviews: Reviews requests regenerate, Products stay skipped.
+        let (result, out) = bruno(&svc, Some(&disk), Some(&["reviews".to_owned()]), false);
+        assert!(result.regenerated.contains(&"List Reviews".to_owned()));
+        assert!(result.skipped.contains(&"List Products".to_owned()));
+        assert!(
+            out.contains_key("Reviews/List Reviews.bru")
+                && !out.contains_key("Products/List Products.bru")
+        );
+        assert!(
+            out["Reviews/List Reviews.bru"].contains("url: {{baseUrl}}{{apiPrefix}}/reviews"),
+            "overwritten by the generated one"
+        );
+
+        // --force: everything is regenerated, support files included.
+        let spec = svc.generate().unwrap();
+        let result = ApiClientExportService::new(export_settings(&svc)).build(
+            &spec,
+            Some(&disk),
+            Some(&["all".to_owned()]),
+            &BrunoEmitter,
+        );
+        let out = BrunoEmitter.render(&result, Some(&disk), true);
+        assert!(result.skipped.is_empty());
+        assert!(out.contains_key("bruno.json") && out.contains_key("Products/List Products.bru"));
+        assert_eq!(
+            &out["Products/List Products.bru"],
+            &files["Products/List Products.bru"]
+        );
+    }
+
+    #[test]
+    fn a_hand_renamed_request_at_a_generated_path_is_skipped_not_overwritten() {
+        let svc = service();
+        let (_, files) = bruno(&svc, None, None, false);
+        let mut disk = files;
+        disk.insert(
+            "Products/List Products.bru".to_owned(),
+            "meta {\n  name: My renamed list\n}\n".to_owned(),
+        );
+        let (result, out) = bruno(&svc, Some(&disk), None, false);
+        assert!(
+            result.skipped.contains(&"List Products".to_owned()),
+            "{:?}",
+            result.added
+        );
+        assert!(!out.contains_key("Products/List Products.bru"));
+    }
+
+    #[test]
+    fn an_existing_environment_only_gains_the_missing_secret_slot() {
+        let svc = service();
+        let (_, files) = bruno(&svc, None, None, false);
+        let mut disk = files;
+        disk.insert(
+            "environments/Local.bru".to_owned(),
+            "vars {\n  baseUrl: http://mine\n  extra: 1\n}\n\nvars:secret [\n  other\n]\n"
+                .to_owned(),
+        );
+        let (_, out) = bruno(&svc, Some(&disk), None, false);
+        let env = &out["environments/Local.bru"];
+        assert!(
+            env.contains("baseUrl: http://mine")
+                && env.contains("extra: 1")
+                && env.contains("other")
+                && env.contains("authToken")
+        );
+        disk.insert("environments/Local.bru".to_owned(), env.clone());
+        assert!(
+            !bruno(&svc, Some(&disk), None, false)
+                .1
+                .contains_key("environments/Local.bru"),
+            "idempotent: {}",
+            disk["environments/Local.bru"]
+        );
+    }
+
+    #[test]
+    fn no_secrets_reach_a_bruno_environment_or_a_postman_variable() {
+        let svc = service_with(vec![products()], "https://admin:s3cr3t@api.example.com/");
+        let (_, files) = bruno(&svc, None, None, false);
+        let (_, collection) = postman(&svc, None, None, false);
+        let everything = format!(
+            "{}{}",
+            files.values().cloned().collect::<String>(),
+            collection
+        );
+        assert!(
+            !everything.contains("s3cr3t") && !everything.contains("admin:"),
+            "server URL user info stripped"
+        );
+        let env = &files["environments/Local.bru"];
+        assert!(env.contains("baseUrl: https://api.example.com\n"));
+        assert!(
+            env.contains("vars:secret [\n  authToken\n]"),
+            "a secret slot, never a value"
+        );
+        assert!(!everything.contains("Bearer ey"));
+        let variables = collection["variable"].as_array().unwrap();
+        let token = variables.iter().find(|v| v["key"] == "authToken").unwrap();
+        assert_eq!(token["value"], "");
+    }
+
+    fn odd_tables() -> Vec<TableSchema> {
+        [
+            "..",
+            ".hidden",
+            "a\\b",
+            "c:",
+            "nl\nname",
+            "x*?\"<>|y",
+            "-",
+            "con",
+            "a b",
+        ]
+        .into_iter()
+        .map(|name| TableSchema::new(name).column(ColumnDef::new("id", ColumnType::Integer)))
+        .collect()
+    }
+
+    #[test]
+    fn hostile_table_and_request_names_cannot_leave_the_output_directory() {
+        let tmp = TempDir::new();
+        let out = tmp.join("out");
+        let mut tables = odd_tables();
+        tables.push(products());
+        let mut rpc = SpApiRegistry::default();
+        for name in ["../../evil", "/abs/evil", "a/b", "..", "x\\y"] {
+            rpc.register_global_fn(name, RpcFunction::new(|_| async { Ok(json!(1)) }));
+        }
+        let mut registry = sp_api_rust::schema::TableRegistry::default();
+        tables.into_iter().for_each(|t| {
+            registry.register_table(t);
+        });
+        let svc = OpenApiService::new(
+            registry,
+            rpc.rpc_registry().clone(),
+            Default::default(),
+            OpenApiSettings::default(),
+        );
+        let (_, files) = bruno(&svc, None, None, false);
+        assert!(files.len() > 10);
+        for relative in files.keys() {
+            assert!(
+                confined_path(&out, relative).is_ok(),
+                "{relative:?} escapes"
+            );
+        }
+        let written = write_files(&out, &files).unwrap();
+        assert_eq!(written.len(), files.len());
+        // Nothing but the output directory was created next to it.
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+        for path in walk(&out) {
+            assert!(
+                !path.split('/').any(|c| c == ".." || c.starts_with('.')),
+                "{path}"
+            );
+        }
+        // Only `bruno.json`, `collection.bru`, `environments/Local.bru` and request files.
+        assert!(
+            walk(&out)
+                .iter()
+                .all(|p| p.ends_with(".bru") || p == "bruno.json")
+        );
+        let on_disk = load_existing_directory(&out);
+        assert_eq!(on_disk.len(), files.len());
+        // Nothing was written under the filesystem root or the parent by an absolute name.
+        assert!(!Path::new("/abs").exists());
+    }
+
+    #[test]
+    fn confined_paths_reject_traversal_and_odd_components() {
+        let root = Path::new("/tmp/root");
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            ".hidden/x.bru",
+            "a\\b.bru",
+            "C:/x",
+            "a/b/",
+            "x\0y",
+        ] {
+            assert!(confined_path(root, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            confined_path(root, "Products/List Products.bru").unwrap(),
+            root.join("Products").join("List Products.bru")
+        );
+        assert_eq!(sanitize_file_name("../x"), "_.._x");
+        assert_eq!(sanitize_file_name(".."), "_._");
+        assert_eq!(sanitize_file_name(""), "_");
+        assert_eq!(sanitize_file_name("a/b\\c:d"), "a_b_c_d");
+        assert_eq!(sanitize_file_name("name."), "name_");
+        assert!(sanitize_file_name(&"x".repeat(500)).chars().count() <= 120);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_never_follow_symlinks_out_of_the_output_directory() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new();
+        let out = tmp.join("out");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        // A folder that is a symlink to elsewhere.
+        symlink(&outside, out.join("Products")).unwrap();
+        let svc = service();
+        let (_, files) = bruno(&svc, None, None, false);
+        let error = write_files(&out, &files).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "nothing written through the link"
+        );
+
+        // A file that is a symlink to a victim file.
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, "precious").unwrap();
+        let out2 = tmp.join("out2");
+        fs::create_dir_all(&out2).unwrap();
+        symlink(&victim, out2.join("bruno.json")).unwrap();
+        let mut one = BTreeMap::new();
+        one.insert("bruno.json".to_owned(), "{}".to_owned());
+        assert!(write_files(&out2, &one).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        // The output directory itself being a symlink is refused too.
+        let link = tmp.join("link");
+        symlink(&outside, &link).unwrap();
+        assert!(write_files(&link, &one).is_err());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn writes_are_atomic_and_leave_no_temporary_files() {
+        let tmp = TempDir::new();
+        let out = tmp.join("out");
+        let svc = service();
+        let (_, files) = bruno(&svc, None, None, false);
+        write_files(&out, &files).unwrap();
+        assert!(walk(&out).iter().all(|p| !p.contains(".tmp")));
+        // Rewriting replaces the content in place.
+        let mut changed = BTreeMap::new();
+        changed.insert("collection.bru".to_owned(), "new".to_owned());
+        write_files(&out, &changed).unwrap();
+        assert_eq!(
+            fs::read_to_string(out.join("collection.bru")).unwrap(),
+            "new"
+        );
+        assert!(walk(&out).iter().all(|p| !p.contains(".tmp")));
+        // A directory where a file belongs is an error, not a deletion.
+        fs::create_dir_all(out.join("blocked.bru")).unwrap();
+        let mut blocked = BTreeMap::new();
+        blocked.insert("blocked.bru".to_owned(), "x".to_owned());
+        assert!(write_files(&out, &blocked).is_err());
+    }
+
+    #[test]
+    fn postman_v21_collection_shape_and_determinism() {
+        let svc = service();
+        let (result, collection) = postman(&svc, None, None, false);
+        assert_eq!(
+            collection["info"]["schema"],
+            "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+        );
+        assert_eq!(collection["info"]["name"], "Shop API");
+        let keys: Vec<&str> = collection["variable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["baseUrl", "apiPrefix", "authToken"]);
+        let folders: Vec<&str> = collection["item"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(folders.last(), Some(&"RPC"));
+        let products_folder = collection["item"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "Products")
+            .unwrap();
+        let list = products_folder["item"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "List Products")
+            .unwrap();
+        assert_eq!(list["request"]["method"], "GET");
+        assert_eq!(
+            list["request"]["url"]["raw"],
+            "{{baseUrl}}{{apiPrefix}}/products"
+        );
+        assert_eq!(list["request"]["url"]["path"], json!(["products"]));
+        assert_eq!(
+            list["request"]["header"][1],
+            json!({"key": "Authorization", "value": "Bearer {{authToken}}"})
+        );
+        assert!(
+            list["request"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Tip: append ?select=")
+        );
+        let create = products_folder["item"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "Create Products")
+            .unwrap();
+        assert_eq!(create["request"]["body"]["mode"], "raw");
+        assert!(!result.added.is_empty());
+        let login = collection["item"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|f| f["item"].as_array().unwrap().iter())
+            .find(|i| i["name"] == "Login")
+            .unwrap();
+        assert_eq!(login["event"][0]["listen"], "test");
+        assert!(
+            login["request"]["header"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["key"] != "Authorization")
+        );
+        assert_eq!(collection, postman(&svc, None, None, false).1);
+        assert_eq!(
+            serde_json::to_string(&collection).unwrap(),
+            serde_json::to_string(
+                &postman(
+                    &service_with(vec![reviews(), products()], "https://api.example.com"),
+                    None,
+                    None,
+                    false
+                )
+                .1
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn postman_merge_keeps_hand_edits_unless_regenerated() {
+        let svc = service();
+        let (_, mut disk) = postman(&svc, None, None, false);
+        disk["info"]["description"] = json!("mine");
+        disk["variable"][2]["value"] = json!("my-own-token");
+        disk["item"][0]["item"][0]["request"]["description"] = json!("HAND EDITED");
+        let hand_edited_folder = disk["item"][0]["name"].as_str().unwrap().to_owned();
+        let hand_edited_request = disk["item"][0]["item"][0]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        disk["item"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "Mine", "item": []}));
+
+        let (result, out) = postman(&svc, Some(&disk), None, false);
+        assert!(result.added.is_empty() && result.regenerated.is_empty());
+        assert!(!result.skipped.is_empty());
+        assert_eq!(out, disk, "nothing to add: the collection is untouched");
+
+        let key = hand_edited_folder.to_lowercase();
+        let (result, out) = postman(&svc, Some(&disk), Some(&[key]), false);
+        assert!(result.regenerated.contains(&hand_edited_request));
+        assert_ne!(
+            out["item"][0]["item"][0]["request"]["description"],
+            "HAND EDITED"
+        );
+        assert_eq!(
+            out["info"]["description"], "mine",
+            "unknown top-level keys survive"
+        );
+        assert_eq!(out["variable"][2]["value"], "my-own-token");
+        assert!(
+            out["item"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "Mine")
+        );
+        let (_, forced) = postman(&svc, Some(&disk), None, true);
+        assert_eq!(
+            forced["variable"][2]["value"], "",
+            "force resets variables to the placeholders"
+        );
+    }
+
+    #[test]
+    fn duplicate_request_names_in_a_folder_get_distinct_files() {
+        let mut rpc = SpApiRegistry::default();
+        rpc.register_global_fn(
+            "a/x",
+            RpcFunction::new(|_| async { Ok(json!(1)) }).description("Same"),
+        );
+        rpc.register_global_fn(
+            "b/x",
+            RpcFunction::new(|_| async { Ok(json!(1)) }).description("Same"),
+        );
+        let svc = OpenApiService::new(
+            Default::default(),
+            rpc.rpc_registry().clone(),
+            Default::default(),
+            OpenApiSettings::default(),
+        );
+        let (result, files) = bruno(&svc, None, None, false);
+        let rpc_files: Vec<&String> = files.keys().filter(|k| k.starts_with("RPC")).collect();
+        assert_eq!(rpc_files.len(), result.added.len());
+        assert_eq!(rpc_files.len(), 10, "{rpc_files:?}");
+    }
+
+    #[cfg(unix)]
+    #[laravel::test]
+    async fn the_commands_are_wired_and_follow_the_php_options() {
+        let tmp = TempDir::new();
+        let app = build_app(
+            |reg| {
+                reg.register_table(products());
+                reg.register_table(reviews());
+            },
+            |_| {},
+        );
+        let spec_path = tmp.join("nested/openapi.json");
+        app.command(&format!(
+            "sp-api-rust:export-openapi --output {} --pretty",
+            spec_path.display()
+        ))
+        .await
+        .assert_successful()
+        .assert_output_contains("Output");
+        let exported: Value =
+            serde_json::from_str(&fs::read_to_string(&spec_path).unwrap()).unwrap();
+        assert_valid_openapi(&exported);
+        assert_eq!(
+            exported,
+            fetch_spec(&app).await,
+            "the export is the served document"
+        );
+        // YAML switches the extension; a bad format fails.
+        app.command(&format!(
+            "sp-api-rust:export-openapi --output {} --format yaml",
+            tmp.join("o.json").display()
+        ))
+        .await
+        .assert_successful();
+        let yaml = fs::read_to_string(tmp.join("o.yaml")).unwrap();
+        assert!(yaml.starts_with("\"openapi\": \"3.1.0\"") && yaml.contains("\"paths\":"));
+        app.command(&format!(
+            "sp-api-rust:export-openapi --output {} --format toml",
+            tmp.join("o.toml").display()
+        ))
+        .await
+        .assert_failed();
+        assert!(!tmp.join("o.toml").exists());
+
+        // Bruno.
+        let bruno_dir = tmp.join("api-client/bruno");
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {} --dry-run",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_successful()
+        .assert_output_contains("+ Added");
+        assert!(!bruno_dir.exists(), "--dry-run writes nothing");
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {}",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_successful();
+        assert!(
+            bruno_dir.join("Products/List Products.bru").is_file()
+                && bruno_dir.join("environments/Local.bru").is_file()
+        );
+        let edited = bruno_dir.join("Products/List Products.bru");
+        fs::write(&edited, "meta {\n  name: List Products\n}\nHAND\n").unwrap();
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {}",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_successful()
+        .assert_output_contains("- Skipped");
+        assert_eq!(
+            fs::read_to_string(&edited).unwrap(),
+            "meta {\n  name: List Products\n}\nHAND\n",
+            "skipped files are untouched"
+        );
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {} --regen products",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_successful();
+        assert!(
+            fs::read_to_string(&edited)
+                .unwrap()
+                .contains("url: {{baseUrl}}{{apiPrefix}}/products")
+        );
+        fs::write(&edited, "HAND2").unwrap();
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {} --regen reviews",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_successful();
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "HAND2");
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {} --force",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_successful();
+        assert!(fs::read_to_string(&edited).unwrap().contains("meta {"));
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {} --regen nope",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_exit_code(2);
+        app.command(&format!(
+            "sp-api-rust:export-bruno --output {} --regen all --force",
+            bruno_dir.display()
+        ))
+        .await
+        .assert_exit_code(2);
+
+        // Postman.
+        let postman_file = tmp.join("api-client/postman/collection.json");
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {}",
+            postman_file.display()
+        ))
+        .await
+        .assert_successful();
+        let collection: Value =
+            serde_json::from_str(&fs::read_to_string(&postman_file).unwrap()).unwrap();
+        assert!(
+            collection["info"]["schema"]
+                .as_str()
+                .unwrap()
+                .contains("v2.1.0")
+        );
+        let mut edited_collection = collection.clone();
+        edited_collection["item"][0]["item"][0]["request"]["description"] = json!("HAND");
+        fs::write(
+            &postman_file,
+            serde_json::to_string(&edited_collection).unwrap(),
+        )
+        .unwrap();
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {}",
+            postman_file.display()
+        ))
+        .await
+        .assert_successful();
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&postman_file).unwrap()).unwrap();
+        assert_eq!(
+            after["item"][0]["item"][0]["request"]["description"],
+            "HAND"
+        );
+        fs::write(&postman_file, "not json").unwrap();
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {}",
+            postman_file.display()
+        ))
+        .await
+        .assert_failed();
+        assert_eq!(
+            fs::read_to_string(&postman_file).unwrap(),
+            "not json",
+            "an unreadable collection is never overwritten"
+        );
+        // A directory where the file belongs is refused.
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {}",
+            tmp.join("api-client").display()
+        ))
+        .await
+        .assert_failed();
+        // And no `.tmp` leftovers anywhere.
+        assert!(walk(&tmp.0).iter().all(|p| !p.contains(".tmp")));
+    }
+}

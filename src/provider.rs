@@ -27,7 +27,44 @@ pub struct SpApiRegistry {
     webhook_sender: Option<WebhookSenderHandle>,
     #[cfg(feature = "webhooks")]
     webhook_resolver: Option<WebhookResolverHandle>,
+    #[cfg(feature = "openapi")]
+    openapi_contributions: crate::modules::openapi::OpenApiContributions,
+    #[cfg(feature = "openapi")]
+    openapi_contributors: Vec<OpenApiContributorHandle>,
+    #[cfg(feature = "openapi")]
+    docs_login_sender: Option<DocsLoginSenderHandle>,
+    #[cfg(feature = "openapi")]
+    docs_login_resolver: Option<DocsLoginResolverHandle>,
 }
+
+#[cfg(feature = "openapi")]
+#[derive(Clone)]
+struct OpenApiContributorHandle(
+    std::sync::Arc<dyn crate::modules::openapi::OpenApiDocumentContributor>,
+);
+#[cfg(feature = "openapi")]
+#[derive(Clone)]
+struct DocsLoginSenderHandle(std::sync::Arc<dyn crate::modules::openapi::docs_ui::DocsLoginSender>);
+#[cfg(feature = "openapi")]
+#[derive(Clone)]
+struct DocsLoginResolverHandle(std::sync::Arc<dyn crate::security::HostResolver>);
+
+#[cfg(feature = "openapi")]
+macro_rules! debug_openapi_handle {
+    ($($ty:ident),*) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(stringify!($ty))
+            }
+        }
+    )*};
+}
+#[cfg(feature = "openapi")]
+debug_openapi_handle!(
+    OpenApiContributorHandle,
+    DocsLoginSenderHandle,
+    DocsLoginResolverHandle
+);
 
 #[cfg(feature = "webhooks")]
 #[derive(Clone)]
@@ -129,6 +166,49 @@ impl SpApiRegistry {
         resolver: impl crate::security::HostResolver + 'static,
     ) -> &mut Self {
         self.webhook_resolver = Some(WebhookResolverHandle(std::sync::Arc::new(resolver)));
+        self
+    }
+
+    /// Static additions to the OpenAPI document (PHP `sp-laravel-api.openapi.contributions`).
+    #[cfg(feature = "openapi")]
+    pub fn openapi_contributions(
+        &mut self,
+        contributions: crate::modules::openapi::OpenApiContributions,
+    ) -> &mut Self {
+        self.openapi_contributions = contributions;
+        self
+    }
+
+    /// Code that adds to the OpenAPI document (PHP `OpenApiDocumentContributorInterface`).
+    #[cfg(feature = "openapi")]
+    pub fn openapi_contributor(
+        &mut self,
+        contributor: impl crate::modules::openapi::OpenApiDocumentContributor + 'static,
+    ) -> &mut Self {
+        self.openapi_contributors
+            .push(OpenApiContributorHandle(std::sync::Arc::new(contributor)));
+        self
+    }
+
+    /// What the `/api-docs/auth/login` helper calls the login endpoint with instead of the
+    /// real HTTP client (tests).
+    #[cfg(feature = "openapi")]
+    pub fn docs_login_sender(
+        &mut self,
+        sender: impl crate::modules::openapi::docs_ui::DocsLoginSender + 'static,
+    ) -> &mut Self {
+        self.docs_login_sender = Some(DocsLoginSenderHandle(std::sync::Arc::new(sender)));
+        self
+    }
+
+    /// The DNS resolver the `/api-docs/auth/login` SSRF guard uses instead of the system one
+    /// (tests).
+    #[cfg(feature = "openapi")]
+    pub fn docs_login_resolver(
+        &mut self,
+        resolver: impl crate::security::HostResolver + 'static,
+    ) -> &mut Self {
+        self.docs_login_resolver = Some(DocsLoginResolverHandle(std::sync::Arc::new(resolver)));
         self
     }
 
@@ -416,6 +496,45 @@ impl ServiceProvider for SpApiRustServiceProvider {
                     .with_webhook_observer(std::sync::Arc::new(trigger))
                     .with_webhook_guard(std::sync::Arc::new(WebhookWriteGuard::new(validator)));
             }
+        }
+        #[cfg(feature = "openapi")]
+        {
+            use crate::modules::openapi::docs_ui::{DocsService, DocsSettings};
+            use crate::modules::openapi::{OpenApiService, OpenApiSettings};
+            let record = app.config().section::<SpRecordConfig>().clone();
+            let docs = app
+                .config()
+                .section::<crate::config::SpApiDocsConfig>()
+                .clone();
+            let app_name = app.config().app.name.clone();
+            let app_url = app.config().app.url.clone();
+            let mut openapi = OpenApiService::new(
+                tables.clone(),
+                rpc.clone(),
+                self.registry.access().clone(),
+                OpenApiSettings::from_config(&record, &docs, &app_name, &app_url),
+            )
+            .with_contributions(self.registry.openapi_contributions.clone());
+            for contributor in &self.registry.openapi_contributors {
+                openapi = openapi.with_contributor(contributor.0.clone());
+            }
+            app.instance(openapi);
+            let mut docs_service = DocsService::new(DocsSettings::from_configs(
+                &record, &docs, &app_name, &app_url,
+            ));
+            if let Some(sender) = &self.registry.docs_login_sender {
+                docs_service = docs_service.with_sender(sender.0.clone());
+            }
+            if let Some(resolver) = &self.registry.docs_login_resolver {
+                docs_service = docs_service.with_resolver(resolver.0.clone());
+            }
+            app.instance(docs_service);
+            app.commands()
+                .add::<crate::modules::openapi::commands::ExportOpenApi>();
+            #[cfg(feature = "exporters")]
+            app.commands()
+                .add::<crate::modules::exporters::commands::ExportBruno>()
+                .add::<crate::modules::exporters::commands::ExportPostman>();
         }
         app.instance(rpc);
         app.instance(records);

@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta property="csp-nonce" content="{{NONCE}}">
+    <title>{{TITLE}}</title>
+    <script src="{{SCRIPT_SRC}}"{{SCRIPT_INTEGRITY}} crossorigin="anonymous" nonce="{{NONCE}}"></script>
+    <style>
+        body { margin: 0; font-family: system-ui, sans-serif; }
+        .auth-shell { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #f4f4f5; }
+        .auth-card { width: 360px; background: #fff; border-radius: 8px; padding: 24px; box-shadow: 0 1px 4px rgba(0, 0, 0, .15); }
+        .auth-title { margin: 0 0 4px; font-size: 20px; }
+        .auth-subtitle { margin: 0 0 16px; color: #52525b; font-size: 14px; }
+        .auth-label { display: block; margin: 12px 0 4px; font-size: 13px; }
+        .auth-input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #d4d4d8; border-radius: 6px; }
+        .auth-button { margin-top: 16px; width: 100%; padding: 9px; border: 0; border-radius: 6px; background: #18181b; color: #fff; cursor: pointer; }
+        .auth-error { display: none; color: #b91c1c; font-size: 13px; }
+        .docs-toolbar { position: fixed; top: 8px; right: 8px; z-index: 1000; display: none; gap: 8px; align-items: center; font-size: 12px; }
+        .docs-logout { border: 0; border-radius: 4px; padding: 6px 10px; background: #ef4444; color: #fff; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <div id="docs-toolbar" class="docs-toolbar">
+        <span id="docs-auth-state"></span>
+        <button id="docs-logout" class="docs-logout" type="button">Logout</button>
+    </div>
+    <div id="auth-shell" class="auth-shell" style="display:none;">
+        <div class="auth-card">
+            <h1 class="auth-title">API Docs Login</h1>
+            <p class="auth-subtitle">Sign in to load private API documentation.</p>
+            <p id="auth-error" class="auth-error"></p>
+            <form id="auth-form">
+                <label class="auth-label" for="auth-username">Username / Email</label>
+                <input id="auth-username" class="auth-input" name="username" type="text" autocomplete="username" required>
+                <label class="auth-label" for="auth-password">Password</label>
+                <input id="auth-password" class="auth-input" name="password" type="password" autocomplete="current-password" required>
+                <button id="auth-submit" class="auth-button" type="submit">Login</button>
+            </form>
+        </div>
+    </div>
+    <div id="docs"></div>
+
+    <script type="application/json" id="docs-settings">{{SETTINGS}}</script>
+    <script nonce="{{NONCE}}">
+        (function () {
+            'use strict';
+            // Every dynamic value comes from the JSON block above (escaped by the server) and
+            // reaches the DOM through textContent, never as markup.
+            var settings = JSON.parse(document.getElementById('docs-settings').textContent);
+            var tokenKey = 'sp_api_docs_access_token';
+            var docsEl = document.getElementById('docs');
+
+            function resolveToken(payload) {
+                if (!payload || typeof payload !== 'object') { return null; }
+                var value = payload[settings.accessTokenKey];
+                return typeof value === 'string' && value !== '' ? value : null;
+            }
+
+            function showToolbar(show) {
+                var toolbar = document.getElementById('docs-toolbar');
+                toolbar.style.display = show ? 'flex' : 'none';
+                if (!show) { return; }
+                document.getElementById('docs-auth-state').textContent = 'Authenticated';
+                document.getElementById('docs-logout').onclick = function () {
+                    fetch(settings.logoutUrl, { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json' } }).catch(function () {});
+                    sessionStorage.removeItem(tokenKey);
+                    window.location.reload();
+                };
+            }
+
+            function fail(message) {
+                var el = document.createElement('div');
+                el.style.cssText = 'padding: 2rem; text-align: center; color: #666;';
+                el.textContent = message;
+                docsEl.textContent = '';
+                docsEl.appendChild(el);
+            }
+
+            function start(spec) {
+                var config = {
+                    spec: spec,
+                    theme: 'default', layout: 'modern', title: 'API Documentation',
+                    hideClientButton: false, showSidebar: true, operationTitleSource: 'summary',
+                    persistAuth: false, telemetry: false, withDefaultFonts: false,
+                    documentDownloadType: 'both', orderRequiredPropertiesFirst: true,
+                };
+                try {
+                    window.Scalar.createApiReference(docsEl, config);
+                } catch (error) {
+                    fail('Error loading API documentation. Please refresh the page.');
+                }
+            }
+
+            function load() {
+                var token = sessionStorage.getItem(tokenKey);
+                if (!settings.isPrivate) {
+                    showToolbar(false);
+                    start({ url: settings.specUrl });
+                    return;
+                }
+                if (!token) { showLogin(); return; }
+                // Private: fetch the document with the token, hand Scalar the parsed content.
+                fetch(settings.specUrl, { headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' } })
+                    .then(function (response) {
+                        if (!response.ok) { throw new Error('unauthorized'); }
+                        return response.json();
+                    })
+                    .then(function (content) { showToolbar(true); start({ content: content }); })
+                    .catch(function () { sessionStorage.removeItem(tokenKey); showLogin(); });
+            }
+
+            function showLogin() {
+                document.getElementById('auth-shell').style.display = 'flex';
+                docsEl.style.display = 'none';
+                showToolbar(false);
+                var form = document.getElementById('auth-form');
+                if (form.dataset.bound) { return; }
+                form.dataset.bound = '1';
+                form.addEventListener('submit', function (event) {
+                    event.preventDefault();
+                    var button = document.getElementById('auth-submit');
+                    var errorEl = document.getElementById('auth-error');
+                    errorEl.style.display = 'none';
+                    button.disabled = true;
+                    fetch(settings.loginUrl, {
+                        method: 'POST', credentials: 'same-origin',
+                        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                        body: JSON.stringify({
+                            username: document.getElementById('auth-username').value.trim(),
+                            password: document.getElementById('auth-password').value,
+                        }),
+                    })
+                        .then(function (response) { return response.json().catch(function () { return {}; }).then(function (payload) { return { ok: response.ok, payload: payload }; }); })
+                        .then(function (result) {
+                            var token = resolveToken(result.payload);
+                            if (!result.ok || !token) { throw new Error((result.payload && result.payload.message) || 'Login failed'); }
+                            sessionStorage.setItem(tokenKey, token);
+                            window.location.reload();
+                        })
+                        .catch(function (error) {
+                            errorEl.textContent = error instanceof Error ? error.message : 'Login failed';
+                            errorEl.style.display = 'block';
+                        })
+                        .then(function () { button.disabled = false; });
+                });
+            }
+
+            document.addEventListener('DOMContentLoaded', load);
+        })();
+    </script>
+</body>
+</html>
