@@ -1379,6 +1379,9 @@ impl<S: RecordStore> RecordService<S> {
                         {
                             return Ok(hit);
                         }
+                        // A waiter that still misses (the leader failed or could not store)
+                        // reads through at once instead of queueing behind other waiters.
+                        let flight = (!flight.waited()).then_some(flight);
                         Some((query_cache, ctx, key, flight))
                     }
                     None => None,
@@ -1489,7 +1492,7 @@ impl<S: RecordStore> RecordService<S> {
         {
             return Ok(hit);
         }
-        let _flight = match &key {
+        let mut flight = match &key {
             Some(key) => Some(query_cache.single_flight(key).await),
             None => None,
         };
@@ -1497,6 +1500,13 @@ impl<S: RecordStore> RecordService<S> {
             && let Some(hit) = query_cache.get_after_flight(ctx, key).await
         {
             return Ok(hit);
+        }
+        // See `list_cached`: a waiter that missed again does not keep the flight.
+        if flight
+            .as_ref()
+            .is_some_and(crate::cache::FlightGuard::waited)
+        {
+            drop(flight.take());
         }
         let record = sanitize_record(
             self.show(table, id, opts, false).await?,

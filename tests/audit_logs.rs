@@ -1361,9 +1361,11 @@ async fn only_time_boxed_queues_are_cancelled_after_the_dispatch_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn backlog_is_bounded_and_drops_are_counted_then_flush_waits_for_the_rest() {
+async fn backlog_waits_for_a_slot_then_drops_and_counts_what_never_gets_one() {
+    // Two slots, 6 s per entry, 200 ms of patience: 5 batches -> 2 run, 3 are dropped.
     let settings = AuditSettings {
         max_pending: 2,
+        enqueue_wait_ms: 200,
         ..AuditSettings::default()
     };
     let (h, done) = slow_harness(false, settings);
@@ -1374,17 +1376,106 @@ async fn backlog_is_bounded_and_drops_are_counted_then_flush_waits_for_the_rest(
             .await
             .unwrap();
     }
+    // Nothing is dropped before the wait is over: all five are accepted.
     let stats = h.listener.stats();
-    assert_eq!((stats.pending, stats.dropped), (2, 3));
+    assert_eq!((stats.pending, stats.dropped), (5, 0));
     h.listener.flush().await;
     assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(h.listener.stats().pending, 0);
+    let stats = h.listener.stats();
+    assert_eq!((stats.pending, stats.dropped), (0, 3));
 }
 
-#[tokio::test]
-async fn oversized_snapshots_are_shortened_then_marked_and_never_drop_the_entry() {
+#[tokio::test(start_paused = true)]
+async fn a_short_burst_waits_for_slots_and_loses_nothing() {
     let settings = AuditSettings {
-        max_payload_bytes: 400,
+        max_pending: 1,
+        enqueue_wait_ms: 200,
+        ..AuditSettings::default()
+    };
+    let h = {
+        // Same wiring as `harness()` but with these settings and a 50 ms queue.
+        let mut registry = TableRegistry::default();
+        registry.register_table(notes());
+        registry.register_table(audit_logs_table(IdType::Integer, Some("tenant_id")));
+        let store = InMemoryRecordStore::new();
+        let queue = InMemoryAuditQueue::new();
+        queue.delay_dispatch(std::time::Duration::from_millis(50));
+        let listener = LogRecordAuditListener::new(
+            registry.clone(),
+            settings.clone(),
+            Arc::new(queue.clone()),
+        );
+        Harness {
+            service: RecordService::new(store.clone(), registry.clone())
+                .with_audit_observer(Arc::new(listener.clone())),
+            audit: AuditLogService::new(store, registry, settings),
+            queue,
+            listener,
+        }
+    };
+    for i in 0..3 {
+        h.service
+            .create("notes", json!({"title": format!("n{i}")}), &opts("u", "t"))
+            .await
+            .unwrap();
+    }
+    h.listener.flush().await;
+    assert_eq!(h.queue.jobs().len(), 3);
+    assert_eq!(h.listener.stats().dropped, 0);
+}
+
+/// An inline queue whose store never answers.
+struct HungQueue;
+
+impl AuditQueue for HungQueue {
+    fn dispatch(&self, _job: AuditLogJob) -> BoxFuture<'_, Result<(), SpApiError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn time_boxed(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_inline_store_frees_its_slot_and_counts_a_failure() {
+    let settings = AuditSettings {
+        max_pending: 1,
+        enqueue_wait_ms: 100_000,
+        task_timeout_secs: 30,
+        ..AuditSettings::default()
+    };
+    let mut registry = TableRegistry::default();
+    registry.register_table(notes());
+    registry.register_table(audit_logs_table(IdType::Integer, Some("tenant_id")));
+    let listener = LogRecordAuditListener::new(registry.clone(), settings, Arc::new(HungQueue));
+    let service = RecordService::new(InMemoryRecordStore::new(), registry)
+        .with_audit_observer(Arc::new(listener.clone()));
+    for i in 0..3 {
+        service
+            .create("notes", json!({"title": format!("n{i}")}), &opts("u", "t"))
+            .await
+            .unwrap();
+    }
+    // Each hung entry is cut after 30 s and releases the single slot to the next one.
+    listener.flush().await;
+    let stats = listener.stats();
+    assert_eq!(stats.pending, 0);
+    assert_eq!(stats.timed_out, 3, "{stats:?}");
+    assert_eq!(stats.failures, 3);
+}
+
+/// Runs the whole listener -> queue -> persist path for a create and an update of `body`.
+async fn oversized_update_rows(
+    cap: usize,
+) -> (
+    Vec<Value>,
+    AuditLogService,
+    RecordService<InMemoryRecordStore>,
+) {
+    let settings = AuditSettings {
+        max_payload_bytes: cap,
+        store_diff_only: false,
         ..AuditSettings::default()
     };
     let mut registry = TableRegistry::default();
@@ -1398,44 +1489,184 @@ async fn oversized_snapshots_are_shortened_then_marked_and_never_drop_the_entry(
     let service =
         RecordService::new(store, registry).with_audit_observer(Arc::new(listener.clone()));
     let o = opts("u1", "t1");
-    // One long value: shortened, entry kept.
     service
-        .create("notes", json!({"title": "t", "body": "x".repeat(2000)}), &o)
+        .create("notes", json!({"title": "t", "body": "a".repeat(300)}), &o)
         .await
         .unwrap();
-    // Many fields that stay big after shortening is not possible with 3 columns, so a huge
-    // title and body together exceed nothing once shortened; check the marker via persist.
     listener.flush().await;
-    let jobs = queue.take_jobs();
-    let body = jobs[0].new_data.as_ref().unwrap()["body"].as_str().unwrap();
-    assert!(
-        body.len() < 300 && body.ends_with("...[truncated]"),
-        "{body}"
-    );
-    assert!(jobs[0].truncated);
-    assert_eq!(listener.stats().truncated_payloads, 1);
-    audit.persist(jobs[0].clone()).await.unwrap();
-    // A snapshot that cannot be shortened enough becomes the marker.
-    let mut job = jobs[0].clone();
-    let mut wide = serde_json::Map::new();
-    for i in 0..60 {
-        wide.insert(format!("f{i}"), json!("0123456789"));
+    for job in queue.take_jobs() {
+        audit.persist(job).await.unwrap();
     }
-    job.new_data = Some(Value::Object(wide));
-    job.truncated = false;
-    audit.persist(job).await.unwrap();
+    service
+        .update(
+            "notes",
+            &json!(1),
+            json!({"body": "b".repeat(400)}),
+            &o,
+            None,
+        )
+        .await
+        .unwrap();
+    listener.flush().await;
+    for job in queue.take_jobs() {
+        audit.persist(job).await.unwrap();
+    }
     let rows = service
-        .list(AUDIT_LOGS_TABLE, &[], &o, &Default::default())
+        .list(
+            AUDIT_LOGS_TABLE,
+            &[("sortby", "id"), ("order", "asc")],
+            &o,
+            &Default::default(),
+        )
         .await
         .unwrap()
         .rows;
+    (rows, audit, service)
+}
+
+async fn assert_truncation_is_honest(cap: usize, expect_marker: bool) {
+    let (rows, audit, _service) = oversized_update_rows(cap).await;
     assert_eq!(rows.len(), 2);
-    let marked = rows
-        .iter()
-        .find(|row| row["new_data"]["_truncated"] == json!(true))
-        .expect("marker row");
-    assert!(marked["new_data"]["_original_bytes"].as_u64().unwrap() > 400);
-    assert_eq!(marked["metadata"]["payload_truncated"], json!(true));
+    let update = &rows[1];
+    assert_eq!(
+        update["new_data"]["_truncated"] == json!(true),
+        expect_marker,
+        "{update}"
+    );
+    assert_eq!(update["metadata"]["payload_truncated"], json!(true));
+    // The real changed field, and only it; no fake fields from the marker.
+    let changes = update["metadata"]["field_changes"].as_object().unwrap();
+    assert_eq!(changes.keys().collect::<Vec<_>>(), ["body"], "{update}");
+    assert!(changes.keys().all(|key| !key.starts_with('_')));
+    let body = &changes["body"];
+    assert!(body["old_value"].as_str().unwrap().starts_with("aaa"));
+    assert!(body["new_value"].as_str().unwrap().starts_with("bbb"));
+    assert!(
+        body["new_value"]
+            .as_str()
+            .unwrap()
+            .ends_with("...[truncated]")
+    );
+    assert_eq!(
+        update["metadata"]["change_summary"]["total_fields_changed"],
+        json!(1)
+    );
+    assert_eq!(update["recap"], json!("Updated Notes: Body"));
+    // Timeline: the update shows up with the real (shortened) values; nothing from a marker.
+    let timeline = audit
+        .field_timeline("notes", "1", "body", 50, Some("t1"))
+        .await
+        .unwrap();
+    assert_eq!(timeline.len(), 2, "{timeline:?}");
+    assert!(
+        timeline[0]["new_value"]
+            .as_str()
+            .unwrap()
+            .starts_with("bbb")
+    );
+    for fake in ["_original_bytes", "_truncated"] {
+        let none = audit
+            .field_timeline("notes", "1", fake, 50, Some("t1"))
+            .await
+            .unwrap();
+        assert!(none.is_empty(), "{fake}: {none:?}");
+    }
+    // The create entry's field_changes are the real columns too.
+    let created = rows[0]["metadata"]["field_changes"].as_object().unwrap();
+    assert!(
+        created.keys().all(|key| !key.starts_with('_')),
+        "{created:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_shortened_update_snapshot_keeps_real_field_changes_recap_and_timeline() {
+    // Fits after long values are shortened.
+    assert_truncation_is_honest(400, false).await;
+}
+
+#[tokio::test]
+async fn a_marker_snapshot_keeps_real_field_changes_recap_and_timeline() {
+    // Too small even after shortening: the snapshots become markers.
+    assert_truncation_is_honest(120, true).await;
+}
+
+#[tokio::test]
+async fn previous_entry_is_the_newest_by_created_at_not_by_id() {
+    use sp_api_rust::crud::service::RecordStore;
+    let mut registry = TableRegistry::default();
+    registry.register_table(notes());
+    let audit_schema = audit_logs_table(IdType::Uuid, Some("tenant_id"));
+    registry.register_table(audit_schema.clone());
+    let store = InMemoryRecordStore::new();
+    let audit = AuditLogService::new(store.clone(), registry.clone(), AuditSettings::default());
+    // Two stored entries for the entity: the newer one has the *smaller* id.
+    for (id, created_at, count) in [
+        (
+            "ffffffff-0000-4000-8000-000000000000",
+            "2026-01-01T00:00:00.000000Z",
+            5,
+        ),
+        (
+            "00000000-0000-4000-8000-000000000000",
+            "2026-01-02T00:00:00.000000Z",
+            7,
+        ),
+    ] {
+        let mut tx = store.begin_tx().await.unwrap();
+        store
+            .insert(
+                &mut tx,
+                &audit_schema,
+                serde_json::from_value(json!({
+                    "id": id,
+                    "entity_type": "notes",
+                    "entity_id": "1",
+                    "event": "updated",
+                    "user_id": "someone",
+                    "tenant_id": "t1",
+                    "created_at": created_at,
+                    "metadata": {"field_changes": {"title": {"change_count": count}}},
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        store.commit(tx).await.unwrap();
+    }
+    let job = AuditLogJob {
+        event: AuditEvent::Updated,
+        entity_name: "notes".into(),
+        entity_type: "notes".into(),
+        entity_id: Some("1".into()),
+        old_data: Some(json!({"id": 1, "title": "a"})),
+        new_data: Some(json!({"id": 1, "title": "b"})),
+        subject: None,
+        recap: None,
+        tenant_id: Some("t1".into()),
+        user_id: Some("u1".into()),
+        ip_address: None,
+        user_agent: None,
+        request_id: None,
+        restored: false,
+    };
+    audit.persist(job).await.unwrap();
+    let rows = RecordService::new(store, registry)
+        .list(
+            AUDIT_LOGS_TABLE,
+            &[
+                ("sortby", "created_at"),
+                ("order", "desc"),
+                ("per_page", "1"),
+            ],
+            &opts("u", "t1"),
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .rows;
+    let latest = &rows[0]["metadata"]["field_changes"]["title"];
+    assert_eq!(latest["change_count"], json!(8), "{latest}");
 }
 
 #[tokio::test]
@@ -1578,7 +1809,6 @@ async fn user_relation_helper_embeds_only_what_the_users_schema_exposes() {
         user_agent: None,
         request_id: None,
         restored: false,
-        truncated: false,
     };
     audit.persist(job).await.unwrap();
     let rows = service

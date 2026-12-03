@@ -1771,34 +1771,166 @@ async fn concurrent_misses_of_one_key_fill_it_once() {
     assert_eq!(hits, 3, "the others re-read it");
 }
 
+async fn key_for(
+    cache: &QueryCacheService,
+    schema: &TableSchema,
+    tenant: &str,
+    authenticated: bool,
+    own: &[&str],
+) -> sp_api_rust::cache::CacheKey {
+    let spec = sp_api_rust::cache::CacheKeySpec {
+        action: CacheAction::List,
+        table: schema,
+        id: None,
+        params: &[],
+        tenant_enabled: true,
+        tenant_id: Some(tenant),
+        authenticated,
+        own_scopes: own.iter().map(|s| (*s).to_owned()).collect(),
+        ignore_page_param: false,
+        dependencies: Vec::new(),
+    };
+    cache
+        .key(&CacheRequestContext::default(), &spec)
+        .await
+        .expect("key")
+}
+
 #[tokio::test]
-async fn single_flight_never_shares_a_result_across_scopes() {
-    let (cached, raw) = yielding_harness();
-    raw.create("customers", json!({"name": "A-Co"}), &seed_opts("A", "u1"))
+async fn flights_are_per_full_key_so_scopes_never_share_one() {
+    let cache = QueryCacheService::new(enabled_config(), MemoryQueryCacheStore::new());
+    let schema = customers();
+    let a = key_for(&cache, &schema, "A", true, &[]).await;
+    let leader = cache.single_flight(&a).await;
+    assert!(!leader.waited());
+    // Different tenant, anonymous, other own-records scope: each is its own leader and must
+    // not wait for A (a coarser flight key would make these `waited`).
+    for other in [
+        key_for(&cache, &schema, "B", true, &[]).await,
+        key_for(&cache, &schema, "A", false, &[]).await,
+        key_for(&cache, &schema, "A", true, &["customers.created_by_id=u9"]).await,
+    ] {
+        assert_ne!(other.storage_key(), a.storage_key());
+        let guard = cache.single_flight(&other).await;
+        assert!(!guard.waited(), "scope shared a flight");
+    }
+    // The same key does wait.
+    let same = tokio::spawn({
+        let cache = cache.clone();
+        let a = a.clone();
+        async move { cache.single_flight(&a).await.waited() }
+    });
+    tokio::task::yield_now().await;
+    drop(leader);
+    assert!(same.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_cancelled_waiter_and_a_dropped_leader_leave_no_flight_behind() {
+    let cache = QueryCacheService::new(enabled_config(), MemoryQueryCacheStore::new());
+    let key = key_for(&cache, &customers(), "A", true, &[]).await;
+    let leader = cache.single_flight(&key).await;
+    let waiter = tokio::spawn({
+        let cache = cache.clone();
+        let key = key.clone();
+        async move { cache.single_flight(&key).await.waited() }
+    });
+    tokio::task::yield_now().await; // the waiter is queued behind the leader
+    drop(leader);
+    waiter.abort(); // cancelled before it is polled again
+    let _ = waiter.await;
+    assert_eq!(cache.flights_in_progress(), 0);
+    // And the ordinary case.
+    drop(cache.single_flight(&key).await);
+    assert_eq!(cache.flights_in_progress(), 0);
+}
+
+/// Entries can be read but never stored (a store that is down for writes).
+#[derive(Clone, Default)]
+struct NoStoreStore {
+    inner: YieldingStore,
+}
+
+impl QueryCacheStore for NoStoreStore {
+    fn get<'a>(&'a self, key: &'a str) -> CacheStoreFuture<'a, Option<String>> {
+        self.inner.get(key)
+    }
+
+    fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> CacheStoreFuture<'a, ()> {
+        if key.contains(":ns:") {
+            return self.inner.put(key, value, ttl);
+        }
+        Box::pin(async { Err(CacheStoreError("down".to_owned())) })
+    }
+
+    fn increment<'a>(&'a self, key: &'a str, ttl: Duration) -> CacheStoreFuture<'a, i64> {
+        self.inner.increment(key, ttl)
+    }
+}
+
+#[tokio::test]
+async fn failed_leader_puts_and_cancelled_leaders_do_not_stall_or_strand_waiters() {
+    let query_cache = QueryCacheService::new(enabled_config(), NoStoreStore::default());
+    let store = InMemoryRecordStore::new();
+    let cached =
+        RecordService::new(store.clone(), registry()).with_query_cache(query_cache.clone());
+    RecordService::new(store, registry())
+        .create("customers", json!({"name": "Acme"}), &seed_opts("A", "u1"))
         .await
         .unwrap();
-    raw.create("customers", json!({"name": "B-Co"}), &seed_opts("B", "u1"))
-        .await
-        .unwrap();
-    let (a, b, anon) = (
-        http(Some("A"), Some("u1")),
-        http(Some("B"), Some("u1")),
-        http(Some("A"), None),
+    let opts = http(Some("A"), Some("u1"));
+    let ctxs: Vec<CacheRequestContext> = (0..4).map(|_| CacheRequestContext::default()).collect();
+    // Put failure: every caller still gets its rows, none is left waiting on a flight.
+    let pages = tokio::join!(
+        go(&cached, &opts, &ctxs[0]),
+        go(&cached, &opts, &ctxs[1]),
+        go(&cached, &opts, &ctxs[2]),
+        go(&cached, &opts, &ctxs[3])
     );
-    let ctxs = [
-        CacheRequestContext::default(),
-        CacheRequestContext::default(),
-        CacheRequestContext::default(),
-    ];
-    let (ra, rb, rn) = tokio::join!(
-        go(&cached, &a, &ctxs[0]),
-        go(&cached, &b, &ctxs[1]),
-        go(&cached, &anon, &ctxs[2])
+    for page in [&pages.0, &pages.1, &pages.2, &pages.3] {
+        assert_eq!(names(&page.rows), ["Acme"]);
+    }
+    assert_eq!(query_cache.flights_in_progress(), 0);
+    // A leader cancelled mid-fill: the waiter still answers.
+    let c1 = CacheRequestContext::default();
+    let c2 = CacheRequestContext::default();
+    let mut leader = Box::pin(go(&cached, &opts, &c1));
+    let waiter = go(&cached, &opts, &c2);
+    // Poll the leader a few times so it holds the flight, then drop it.
+    for _ in 0..3 {
+        let _ = futures_poll_once(&mut leader).await;
+    }
+    drop(leader);
+    assert_eq!(names(&waiter.await.rows), ["Acme"]);
+    assert_eq!(query_cache.flights_in_progress(), 0);
+}
+
+/// Polls `fut` once (yielding to the runtime afterwards).
+async fn futures_poll_once<F: std::future::Future + Unpin>(mut fut: F) -> bool {
+    let ready = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut fut).poll(cx).is_ready())
+    })
+    .await;
+    tokio::task::yield_now().await;
+    ready
+}
+
+#[tokio::test]
+async fn a_waiter_that_still_misses_does_not_hold_the_flight() {
+    let cache = QueryCacheService::new(enabled_config(), MemoryQueryCacheStore::new());
+    let key = key_for(&cache, &customers(), "A", true, &[]).await;
+    let leader = cache.single_flight(&key).await;
+    assert!(!leader.waited());
+    let waiter = tokio::spawn({
+        let cache = cache.clone();
+        let key = key.clone();
+        async move { cache.single_flight(&key).await }
+    });
+    tokio::task::yield_now().await;
+    drop(leader); // failed without storing
+    let guard = waiter.await.unwrap();
+    assert!(
+        guard.waited(),
+        "a waiter is told it waited, so it reads through"
     );
-    assert_eq!(names(&ra.rows), ["A-Co"]);
-    assert_eq!(names(&rb.rows), ["B-Co"]);
-    assert_eq!(names(&rn.rows), ["A-Co"]);
-    // Three different keys: three fills, no hit borrowed from another scope.
-    assert_eq!(ctxs.iter().map(|c| c.stats().puts).sum::<u64>(), 3);
-    assert_eq!(ctxs.iter().map(|c| c.stats().hits).sum::<u64>(), 0);
 }

@@ -533,27 +533,45 @@ pub struct QueryCacheService {
 }
 
 /// Held by the one caller that fills a missing entry (see [`QueryCacheService::single_flight`]).
-/// Dropping it lets the next waiter proceed.
+/// Dropping it lets the next waiter proceed and removes the map entry when it is the last
+/// holder, also when the caller was cancelled while waiting (the guard exists before the
+/// wait starts).
 #[must_use = "the guard serializes the fill; dropping it at once defeats single-flight"]
 pub struct FlightGuard {
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// `None`: the flight table was full, this caller simply reads through.
+    entry: Option<Arc<tokio::sync::Mutex<()>>>,
     flights: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     key: String,
-    entry: Arc<tokio::sync::Mutex<()>>,
+    waited: bool,
+}
+
+impl FlightGuard {
+    /// Whether another caller was filling the key when this one arrived. Such a caller
+    /// should re-read, and if it still misses (the leader failed or could not store) read
+    /// through **without** keeping the guard, so waiters do not queue behind one another.
+    pub fn waited(&self) -> bool {
+        self.waited
+    }
 }
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
         self.guard.take();
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        // The map and this guard hold two references; any more is a waiter that will
-        // still need the entry. Counted under the map lock, where waiters clone it.
-        if Arc::strong_count(&self.entry) == 2 {
+        // The map and this guard hold two references; any more is a holder or waiter that
+        // still needs the entry. Counted under the map lock, where waiters clone it.
+        if Arc::strong_count(&entry) == 2 {
             flights.remove(&self.key);
         }
     }
 }
 
+/// Most distinct keys with a flight at once; past it callers read through unserialized.
+const MAX_FLIGHTS: usize = 4096;
 /// Longest a caller waits for another caller's fill before reading through itself.
 const FLIGHT_WAIT: Duration = Duration::from_secs(5);
 
@@ -747,23 +765,51 @@ impl QueryCacheService {
     pub async fn single_flight(&self, key: &CacheKey) -> FlightGuard {
         let entry = {
             let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-            flights
-                .entry(key.storage_key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
+            if !flights.contains_key(&key.storage_key) && flights.len() >= MAX_FLIGHTS {
+                None
+            } else {
+                Some(
+                    flights
+                        .entry(key.storage_key.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                        .clone(),
+                )
+            }
         };
-        let lock = entry.clone().lock_owned();
-        let guard = if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::time::timeout(FLIGHT_WAIT, lock).await.ok()
-        } else {
-            Some(lock.await)
-        };
-        FlightGuard {
-            guard,
+        // The guard is built before waiting: if this future is cancelled, its Drop still
+        // runs and releases the entry.
+        let mut flight = FlightGuard {
+            guard: None,
+            entry: entry.clone(),
             flights: self.flights.clone(),
             key: key.storage_key.clone(),
-            entry,
+            waited: false,
+        };
+        let Some(entry) = entry else {
+            flight.waited = true;
+            return flight;
+        };
+        match entry.clone().try_lock_owned() {
+            Ok(guard) => flight.guard = Some(guard),
+            Err(_) => {
+                flight.waited = true;
+                let lock = entry.lock_owned();
+                flight.guard = if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::time::timeout(FLIGHT_WAIT, lock).await.ok()
+                } else {
+                    Some(lock.await)
+                };
+            }
         }
+        flight
+    }
+
+    /// Distinct keys with a flight right now (cleanup check, metrics).
+    pub fn flights_in_progress(&self) -> usize {
+        self.flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Reads `key` again after a flight wait: a hit is counted, a miss is not (the first

@@ -124,8 +124,14 @@ pub struct AuditSettings {
     pub stats_max_rows: usize,
     /// Largest serialized snapshot kept per entry; `0` = unlimited.
     pub max_payload_bytes: usize,
-    /// Most audit batches in flight in this process; `0` = unlimited.
+    /// Most audit batches running at once in this process; `0` = unlimited.
     pub max_pending: usize,
+    /// How long a batch waits for a slot before it is dropped (and counted), in ms.
+    pub enqueue_wait_ms: u64,
+    /// Longest one audit entry may take to be written by a queue that is not time boxed
+    /// (an inline store write), in seconds; `0` = no bound. The task is detached, so this
+    /// only frees its slot when a store hangs.
+    pub task_timeout_secs: u64,
     pub entity_labels: BTreeMap<String, String>,
     pub main_field_labels: BTreeMap<String, String>,
 }
@@ -151,6 +157,8 @@ impl AuditSettings {
             stats_max_rows: config.stats_max_rows as usize,
             max_payload_bytes: usize::try_from(config.max_payload_bytes).unwrap_or(usize::MAX),
             max_pending: config.max_pending as usize,
+            enqueue_wait_ms: config.enqueue_wait_ms,
+            task_timeout_secs: config.task_timeout_secs,
             entity_labels: config.entity_labels.clone(),
             main_field_labels: config.main_field_labels.clone(),
         }
@@ -328,9 +336,6 @@ pub struct AuditLogJob {
     /// The entry records a restore: no per-field change is derived from it.
     #[serde(default)]
     pub restored: bool,
-    /// A snapshot was shortened to fit `max_payload_bytes`.
-    #[serde(default)]
-    pub truncated: bool,
 }
 
 #[laravel::queue::job(name = "sp-api-rust.audit-log", tries = 3, timeout = 60.seconds())]
@@ -557,6 +562,26 @@ fn serialized_len(data: &Map<String, Value>) -> usize {
     serde_json::to_string(data).map_or(0, |text| text.len())
 }
 
+/// A long string or large nested value shortened (never invents data: a shortened string
+/// keeps its prefix, a nested value becomes a size note).
+fn shorten_value(value: Value) -> Value {
+    match value {
+        Value::String(text) if text.len() > SHORT_VALUE_BYTES => {
+            let mut end = SHORT_VALUE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            Value::String(format!("{}{TRUNCATION_SUFFIX}", &text[..end]))
+        }
+        value @ (Value::Array(_) | Value::Object(_))
+            if value.to_string().len() > SHORT_VALUE_BYTES =>
+        {
+            Value::String(format!("[truncated: {} bytes]", value.to_string().len()))
+        }
+        other => other,
+    }
+}
+
 /// Keeps `data` within `max` serialized bytes: first every long string / nested value is
 /// shortened, and when that is not enough the snapshot becomes
 /// `{"_truncated": true, "_original_bytes": n}`. Returns whether anything was cut.
@@ -567,24 +592,7 @@ fn cap_snapshot(data: Map<String, Value>, max: usize) -> (Map<String, Value>, bo
     }
     let shrunk: Map<String, Value> = data
         .into_iter()
-        .map(|(key, value)| {
-            let value = match value {
-                Value::String(text) if text.len() > SHORT_VALUE_BYTES => {
-                    let mut end = SHORT_VALUE_BYTES;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    Value::String(format!("{}{TRUNCATION_SUFFIX}", &text[..end]))
-                }
-                value @ (Value::Array(_) | Value::Object(_))
-                    if value.to_string().len() > SHORT_VALUE_BYTES =>
-                {
-                    Value::String(format!("[truncated: {} bytes]", value.to_string().len()))
-                }
-                other => other,
-            };
-            (key, value)
-        })
+        .map(|(key, value)| (key, shorten_value(value)))
         .collect();
     if serialized_len(&shrunk) <= max {
         return (shrunk, true);
@@ -709,7 +717,8 @@ struct ListenerInner {
     failures: AtomicUsize,
     timed_out: Arc<AtomicUsize>,
     dropped: AtomicUsize,
-    truncated: AtomicUsize,
+    /// Concurrency slots (`max_pending`); `None` = unlimited.
+    slots: Option<Arc<tokio::sync::Semaphore>>,
     /// Batches accepted by `observe` that have not finished yet.
     pending: AtomicUsize,
     idle: tokio::sync::Notify,
@@ -726,14 +735,36 @@ pub struct AuditStats {
     pub timed_out: usize,
     /// Events dropped because `max_pending` batches were already in flight.
     pub dropped: usize,
-    /// Entries whose snapshot was shortened to fit `max_payload_bytes`.
-    pub truncated_payloads: usize,
     /// Batches accepted and not finished.
     pub pending: usize,
 }
 
 /// Decrements `pending` when a batch finishes, panics or is dropped unrun.
 struct PendingGuard(Arc<ListenerInner>);
+
+impl ListenerInner {
+    fn new(
+        registry: TableRegistry,
+        settings: AuditSettings,
+        queue: Arc<dyn AuditQueue>,
+        filter: Option<Arc<dyn AuditLogFilter>>,
+    ) -> Self {
+        let slots = (settings.max_pending > 0)
+            .then(|| Arc::new(tokio::sync::Semaphore::new(settings.max_pending)));
+        Self {
+            registry,
+            settings,
+            queue,
+            filter,
+            failures: AtomicUsize::new(0),
+            timed_out: Arc::new(AtomicUsize::new(0)),
+            dropped: AtomicUsize::new(0),
+            slots,
+            pending: AtomicUsize::new(0),
+            idle: tokio::sync::Notify::new(),
+        }
+    }
+}
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
@@ -756,41 +787,23 @@ impl LogRecordAuditListener {
         queue: Arc<dyn AuditQueue>,
     ) -> Self {
         Self {
-            inner: Arc::new(ListenerInner {
-                registry,
-                settings,
-                queue,
-                filter: None,
-                failures: AtomicUsize::new(0),
-                timed_out: Arc::new(AtomicUsize::new(0)),
-                dropped: AtomicUsize::new(0),
-                truncated: AtomicUsize::new(0),
-                pending: AtomicUsize::new(0),
-                idle: tokio::sync::Notify::new(),
-            }),
+            inner: Arc::new(ListenerInner::new(registry, settings, queue, None)),
         }
     }
 
-    /// Installs the admission policy (PHP `audit.filter`). Call before sharing the listener.
+    /// Installs the admission policy (PHP `audit.filter`). Call before sharing the listener:
+    /// the returned listener has fresh counters, so batches the old one accepted are not
+    /// part of its `flush`.
     #[must_use]
     pub fn with_filter(self, filter: Arc<dyn AuditLogFilter>) -> Self {
-        let inner = Arc::try_unwrap(self.inner).unwrap_or_else(|shared| ListenerInner {
-            registry: shared.registry.clone(),
-            settings: shared.settings.clone(),
-            queue: shared.queue.clone(),
-            filter: shared.filter.clone(),
-            failures: AtomicUsize::new(shared.failures.load(Ordering::SeqCst)),
-            timed_out: Arc::new(AtomicUsize::new(0)),
-            dropped: AtomicUsize::new(0),
-            truncated: AtomicUsize::new(0),
-            pending: AtomicUsize::new(0),
-            idle: tokio::sync::Notify::new(),
-        });
+        let old = &self.inner;
         Self {
-            inner: Arc::new(ListenerInner {
-                filter: Some(filter),
-                ..inner
-            }),
+            inner: Arc::new(ListenerInner::new(
+                old.registry.clone(),
+                old.settings.clone(),
+                old.queue.clone(),
+                Some(filter),
+            )),
         }
     }
 
@@ -805,7 +818,6 @@ impl LogRecordAuditListener {
             failures: self.inner.failures.load(Ordering::SeqCst),
             timed_out: self.inner.timed_out.load(Ordering::SeqCst),
             dropped: self.inner.dropped.load(Ordering::SeqCst),
-            truncated_payloads: self.inner.truncated.load(Ordering::SeqCst),
             pending: self.inner.pending.load(Ordering::SeqCst),
         }
     }
@@ -850,22 +862,29 @@ impl LogRecordAuditListener {
             let queue = inner.queue.clone();
             let timeouts = inner.timed_out.clone();
             // `timeout` needs a tokio runtime; without one (the inline fallback of
-            // `spawn_detached`) the entry is dispatched with no timeout.
-            let has_runtime = queue.time_boxed() && tokio::runtime::Handle::try_current().is_ok();
+            // `spawn_detached`) the entry is dispatched with no timeout. A queue backend gets
+            // the short limit; an inline store write the long task bound (a hung store must
+            // free its slot, a slow one must not be cancelled mid-insert).
+            let limit = if queue.time_boxed() {
+                Some(DISPATCH_TIMEOUT)
+            } else {
+                (inner.settings.task_timeout_secs > 0)
+                    .then(|| std::time::Duration::from_secs(inner.settings.task_timeout_secs))
+            }
+            .filter(|_| tokio::runtime::Handle::try_current().is_ok());
             let outcome = CatchUnwind(Box::pin(async move {
-                if has_runtime {
-                    tokio::time::timeout(DISPATCH_TIMEOUT, queue.dispatch(job))
+                match limit {
+                    Some(limit) => tokio::time::timeout(limit, queue.dispatch(job))
                         .await
                         .unwrap_or_else(|_| {
                             timeouts.fetch_add(1, Ordering::SeqCst);
                             Err(SpApiError::new(
                                 500,
                                 HttpErrorCode::InternalServerError,
-                                "audit queue dispatch timed out",
+                                "audit dispatch timed out",
                             ))
-                        })
-                } else {
-                    queue.dispatch(job).await
+                        }),
+                    None => queue.dispatch(job).await,
                 }
             }))
             .await;
@@ -1005,12 +1024,6 @@ impl ListenerInner {
             }
         };
 
-        let (old_data, new_data, truncated) =
-            cap_payloads(old_data, new_data, self.settings.max_payload_bytes);
-        if truncated {
-            self.truncated.fetch_add(1, Ordering::SeqCst);
-        }
-
         let tenant = tenant_id
             .clone()
             .or_else(|| context.tenant_id.clone())
@@ -1059,7 +1072,6 @@ impl ListenerInner {
             user_agent: context.user_agent.clone(),
             request_id: context.request_id.clone(),
             restored,
-            truncated,
         })
     }
 }
@@ -1071,16 +1083,35 @@ impl AuditObserver for LogRecordAuditListener {
 
     fn observe(&self, events: Vec<RecordEvent>, context: AuditContext) -> BoxFuture<'static, ()> {
         let inner = self.inner.clone();
-        let max = inner.settings.max_pending;
         // Accepted synchronously (before the task is spawned) so `flush` sees it.
-        let accepted = inner.pending.fetch_add(1, Ordering::SeqCst);
+        inner.pending.fetch_add(1, Ordering::SeqCst);
         let guard = PendingGuard(inner.clone());
-        if max > 0 && accepted >= max {
-            inner.dropped.fetch_add(events.len(), Ordering::SeqCst);
-            drop(guard);
-            return Box::pin(async {});
-        }
         Box::pin(async move {
+            // Backpressure: wait (bounded) for one of `max_pending` slots; only a batch that
+            // finds none within `enqueue_wait_ms` is dropped, and counted.
+            let _slot = match &inner.slots {
+                None => None,
+                Some(slots) => {
+                    let wait = std::time::Duration::from_millis(inner.settings.enqueue_wait_ms);
+                    let acquired =
+                        if !wait.is_zero() && tokio::runtime::Handle::try_current().is_ok() {
+                            tokio::time::timeout(wait, slots.clone().acquire_owned())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        } else {
+                            slots.clone().try_acquire_owned().ok()
+                        };
+                    match acquired {
+                        Some(slot) => Some(slot),
+                        None => {
+                            inner.dropped.fetch_add(events.len(), Ordering::SeqCst);
+                            drop(guard);
+                            return;
+                        }
+                    }
+                }
+            };
             Self::dispatch_all(inner, events, context).await;
             drop(guard);
         })
@@ -1346,8 +1377,6 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
             return Ok(());
         }
         if job.event == AuditEvent::Updated
-            && !job.truncated
-            && !job.restored
             && !old.is_empty()
             && !new.is_empty()
             && changed_fields(&old, &new).is_empty()
@@ -1368,17 +1397,26 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
         } else {
             self.previous_entry(&job).await
         };
-        let (old, new, capped) = {
-            let (old, new, capped) =
-                cap_payloads(Some(old), Some(new), self.settings.max_payload_bytes);
+        // The diff, field changes, subject and recap are derived from the full (redacted)
+        // snapshots; only what is *stored* is shortened, so truncation can never invent or
+        // hide a changed field.
+        let (stored_old, stored_new, truncated) = {
+            let (old, new, capped) = cap_payloads(
+                Some(old.clone()),
+                Some(new.clone()),
+                self.settings.max_payload_bytes,
+            );
             (old.unwrap_or_default(), new.unwrap_or_default(), capped)
         };
-        let truncated = capped || job.truncated;
         let is_create = job.event == AuditEvent::Created;
         let mut field_changes = Map::new();
         for field in &changed {
-            let old_value = old.get(field).cloned().unwrap_or(Value::Null);
-            let new_value = new.get(field).cloned().unwrap_or(Value::Null);
+            let mut old_value = old.get(field).cloned().unwrap_or(Value::Null);
+            let mut new_value = new.get(field).cloned().unwrap_or(Value::Null);
+            if truncated {
+                old_value = shorten_value(old_value);
+                new_value = shorten_value(new_value);
+            }
             field_changes.insert(
                 field.clone(),
                 json!({
@@ -1460,8 +1498,8 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
         };
         let mut row = Map::new();
         row.insert("title".into(), json!(title));
-        row.insert("old_data".into(), as_json(old));
-        row.insert("new_data".into(), as_json(new));
+        row.insert("old_data".into(), as_json(stored_old));
+        row.insert("new_data".into(), as_json(stored_new));
         row.insert("recap".into(), json!(recap));
         row.insert("subject".into(), json!(subject));
         row.insert("user_id".into(), json!(job.user_id));
@@ -1496,16 +1534,35 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
             ("entity_type".to_owned(), format!("eq.{}", job.entity_type)),
             ("entity_id".to_owned(), format!("eq.{entity_id}")),
         ];
-        let rows = self
-            .scan(
-                job.tenant_id.as_deref(),
-                &filters,
-                Some("id,metadata,created_at,user_id"),
-                1,
+        let tenant = job.tenant_id.as_deref();
+        let opts = WriteOptions {
+            tenant_enabled: tenant.is_some() || self.tenant_column().is_some(),
+            tenant_id: tenant.map(str::to_owned),
+            ..WriteOptions::trusted()
+        };
+        // One row, newest by `created_at` as PHP orders it (ids are not chronological for
+        // UUIDs); the store breaks a tie by primary key.
+        let mut params: Vec<(&str, &str)> = vec![
+            ("sortby", "created_at"),
+            ("order", "desc"),
+            ("per_page", "1"),
+            ("total", "false"),
+            ("select", "id,metadata,created_at,user_id"),
+        ];
+        for (key, value) in &filters {
+            params.push((key.as_str(), value.as_str()));
+        }
+        let page = self
+            .reader
+            .list(
+                &self.settings.table,
+                &params,
+                &opts,
+                &ListOptions::default(),
             )
             .await
             .ok()?;
-        rows.into_iter().next()
+        page.rows.into_iter().next()
     }
 
     /// Every row matching `filters` (newest first), read page by page from the audit table
@@ -1673,14 +1730,35 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
             .await?;
         let mut timeline = Vec::new();
         for row in rows {
-            let old = row
-                .get("old_data")
-                .and_then(|data| data.get(field))
-                .unwrap_or(&Value::Null);
-            let new = row
-                .get("new_data")
-                .and_then(|data| data.get(field))
-                .unwrap_or(&Value::Null);
+            // A row whose snapshots were shortened keeps the real (shortened) values of the
+            // changed fields in `field_changes`: the snapshots may be a marker, or have two
+            // different long values cut to the same prefix.
+            let truncated_row = row.get("metadata").is_some_and(|metadata| {
+                metadata.get("payload_truncated") == Some(&Value::Bool(true))
+            });
+            let truncated_change = row
+                .get("metadata")
+                .and_then(|metadata| metadata.get("field_changes"))
+                .and_then(|changes| changes.get(field))
+                .filter(|_| truncated_row);
+            if truncated_row && truncated_change.is_none() {
+                // Not one of the changed fields (or a marker's own keys): no entry.
+                continue;
+            }
+            let (old, new) = match truncated_change {
+                Some(change) => (
+                    change.get("old_value").unwrap_or(&Value::Null),
+                    change.get("new_value").unwrap_or(&Value::Null),
+                ),
+                None => (
+                    row.get("old_data")
+                        .and_then(|data| data.get(field))
+                        .unwrap_or(&Value::Null),
+                    row.get("new_data")
+                        .and_then(|data| data.get(field))
+                        .unwrap_or(&Value::Null),
+                ),
+            };
             // A restore entry carries the whole row, it is not a change of this field.
             if row
                 .get("metadata")
@@ -1690,7 +1768,8 @@ impl<S: RecordStore + Clone + 'static> AuditLogService<S> {
                 continue;
             }
             let created = row.get("event").and_then(Value::as_str) == Some("created");
-            if values_differ(old, new) || (created && !new.is_null()) {
+            if values_differ(old, new) || truncated_change.is_some() || (created && !new.is_null())
+            {
                 timeline.push(json!({
                     "audit_log_id": row.get("id").cloned().unwrap_or(Value::Null),
                     "event": row.get("event").cloned().unwrap_or(Value::Null),

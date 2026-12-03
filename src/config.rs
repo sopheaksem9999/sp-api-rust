@@ -260,9 +260,19 @@ pub struct SpAuditConfig {
     #[env("SP_AUDIT_MAX_PAYLOAD_BYTES", default = 65_536)]
     pub max_payload_bytes: u64,
     /// Most audit batches queued or running in this process at once (Rust-only backpressure);
-    /// beyond it a batch is dropped and counted (`AuditStats::dropped`). `0` = unlimited.
-    #[env("SP_AUDIT_MAX_PENDING", default = 1000)]
+    /// a batch that finds no free slot within `enqueue_wait_ms` is dropped and counted
+    /// (`AuditStats::dropped`). `0` = unlimited.
+    #[env("SP_AUDIT_MAX_PENDING", default = 10_000)]
     pub max_pending: u32,
+    /// How long a batch waits for a free slot before it is dropped and counted, in
+    /// milliseconds (Rust-only). `0` drops at once.
+    #[env("SP_AUDIT_ENQUEUE_WAIT_MS", default = 200)]
+    pub enqueue_wait_ms: u64,
+    /// Longest one audit entry may take when written inline (`SP_AUDIT_QUEUE_ENABLED=false`),
+    /// in seconds (Rust-only). A hung store then frees its slot and counts a failure
+    /// instead of leaking the task. `0` = no bound.
+    #[env("SP_AUDIT_TASK_TIMEOUT", default = 30)]
+    pub task_timeout_secs: u64,
     /// PHP `audit.entity_labels` (`table => label`).
     pub entity_labels: BTreeMap<String, String>,
     /// PHP `audit.main_field_labels` (`column => label`).
