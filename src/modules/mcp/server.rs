@@ -19,7 +19,7 @@ use crate::crud::service::{RecordService, RecordStore};
 
 use super::catalog::ToolCatalog;
 use super::executor::ToolExecutor;
-use super::settings::{McpRateLimiter, McpSettings};
+use super::settings::{FailureThrottle, McpRateLimiter, McpSettings};
 use super::tool::{McpCaller, ToolError, ToolResult};
 
 /// Largest string id a message may carry.
@@ -32,14 +32,18 @@ pub struct McpRuntime {
     pub settings: McpSettings,
     pub record: SpRecordConfig,
     pub limiter: Arc<McpRateLimiter>,
+    /// Failed schema-token attempts, across every source.
+    pub schema_failures: Arc<FailureThrottle>,
 }
 
 impl McpRuntime {
-    pub fn new(settings: McpSettings, record: SpRecordConfig) -> Self {
+    pub fn new(mut settings: McpSettings, record: SpRecordConfig) -> Self {
+        settings.rpc_prefix = record.rpc_prefix.trim_matches('/').to_owned();
         Self {
             settings,
             record,
             limiter: Arc::new(McpRateLimiter::new()),
+            schema_failures: Arc::new(FailureThrottle::default()),
         }
     }
 }
@@ -152,7 +156,20 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
             }
         }
         let mut responses = Vec::new();
-        for message in messages {
+        let started = std::time::Instant::now();
+        for (n, message) in messages.into_iter().enumerate() {
+            // The first message always runs; later ones are not started once the request
+            // has used its time (a message already running is never cancelled).
+            if n > 0 && started.elapsed() >= settings.request_deadline {
+                if let Some(id) = message_id(&message) {
+                    responses.push(error_response(
+                        &id,
+                        -32000,
+                        "Request deadline exceeded. Send fewer messages per request.",
+                    ));
+                }
+                continue;
+            }
             if let Some(response) = self.handle_message(message, caller).await {
                 responses.push(response);
             }
@@ -203,7 +220,15 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
         if id.is_none() && method == "tools/call" {
             return None;
         }
-        let result = self.route(method, &params, caller).await;
+        // A panic anywhere in routing (catalog, schema tools, resources) is a contained
+        // `-32603`, not a dropped connection.
+        let result = match AssertUnwindSafe(self.route(method, &params, caller))
+            .catch_unwind()
+            .await
+        {
+            Ok(result) => result,
+            Err(_panic) => Err(ToolError::new(-32603, "Internal error")),
+        };
         let id = id?;
         Some(match result {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -306,6 +331,16 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
             .to_wire());
         }
         Ok(wire)
+    }
+}
+
+/// The id of a message that would be answered (a notification has none), for the
+/// messages a deadline skipped.
+fn message_id(message: &Value) -> Option<Value> {
+    match message.get("id") {
+        Some(id @ Value::Number(_)) => Some(id.clone()),
+        Some(id @ Value::String(s)) if s.len() <= MAX_ID_LEN => Some(id.clone()),
+        _ => None,
     }
 }
 

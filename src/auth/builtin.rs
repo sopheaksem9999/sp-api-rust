@@ -33,6 +33,8 @@ fn id_column(id_type: IdType) -> ColumnDef {
 /// `sp_permissions` (PHP `pmsName: 'permission'`).
 pub fn sp_permissions_table(id_type: IdType) -> TableSchema {
     TableSchema::new(SP_PERMISSIONS)
+        // Never an agent tool, even with SP_MCP_MODE=all (secrets, grants, audit).
+        .mcp(false)
         .id_type(id_type)
         .pms_name("permission")
         .auth_read(true)
@@ -63,6 +65,8 @@ pub fn sp_permissions_table(id_type: IdType) -> TableSchema {
 /// (PHP `record.enable_tenant_id`), adding that column and scoping the table by it.
 pub fn sp_roles_table(id_type: IdType, tenant_column: Option<&str>) -> TableSchema {
     let mut table = TableSchema::new(SP_ROLES)
+        // Never an agent tool, even with SP_MCP_MODE=all (secrets, grants, audit).
+        .mcp(false)
         .id_type(id_type)
         .pms_name("role")
         .auth_read(true)

@@ -185,6 +185,8 @@ pub fn audit_logs_table(id_type: IdType, tenant_column: Option<&str>) -> TableSc
         IdType::Uuid => ColumnType::Uuid,
     };
     let mut table = TableSchema::new(AUDIT_LOGS_TABLE)
+        // Never an agent tool, even with SP_MCP_MODE=all (secrets, grants, audit).
+        .mcp(false)
         .id_type(id_type)
         .pms_name("audit_log")
         .disable_cache(true)

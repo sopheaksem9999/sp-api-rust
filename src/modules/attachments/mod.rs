@@ -480,6 +480,8 @@ impl AttachmentRuntime {
 pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
     let base = |name: &str, pms: &[&str]| {
         let mut table = TableSchema::new(name)
+            // Never an agent tool, even with SP_MCP_MODE=all (secrets, grants, audit).
+            .mcp(false)
             .pms_names(pms.iter().copied())
             .disable_cache(true)
             .never_cached()

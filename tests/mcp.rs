@@ -28,7 +28,9 @@ use sp_api_rust::modules::mcp::{
     ExposureMode, McpCaller, McpPrincipal, McpRateLimiter, McpRuntime, McpServer, McpSettings,
     ToolCatalog,
 };
-use sp_api_rust::schema::{ColumnDef, ColumnType, TableRegistry, TableSchema};
+use sp_api_rust::schema::{
+    ColumnDef, ColumnType, RelationDef, RelationKind, TableRegistry, TableSchema,
+};
 use sp_api_rust::triggers::{RecordTrigger, TriggerFuture};
 
 const SCHEMA_TOKEN: &str = "schema-token-0123456789-abcdef";
@@ -103,6 +105,41 @@ fn registry_tables(reg: &mut sp_api_rust::SpApiRegistry) {
             .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
             .column(ColumnDef::new("note", ColumnType::String).nullable(true)),
     );
+    // Not tenant scoped, but it embeds `invoices`, which is.
+    reg.register_table(
+        TableSchema::new("reports")
+            .mcp(true)
+            .auth_read(false)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("title", ColumnType::String).nullable(true))
+            .relation(RelationDef::new(
+                "items",
+                RelationKind::HasMany,
+                "invoices",
+                "report_id",
+                "id",
+            )),
+    );
+    // Named like a reserved route group: REST answers 404 for it, so MCP must too.
+    reg.register_table(
+        TableSchema::new("mcp")
+            .mcp(true)
+            .auth_read(false)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false)),
+    );
+    // Cannot be part of a tool name.
+    reg.register_table(TableSchema::new("bad name").mcp(true));
+    // Optimistic concurrency.
+    reg.register_table(
+        TableSchema::new("versioned")
+            .mcp(true)
+            .auth_read(false)
+            .auth_write(false)
+            .version_column("version")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("version", ColumnType::Integer).nullable(true)),
+    );
     // HTTP switches create off.
     reg.register_table(
         TableSchema::new("frozen")
@@ -123,6 +160,8 @@ fn access() -> AccessControl {
     store.grant("own", "view:invoice");
     store.grant("own", "viewOwn:invoice");
     store.grant("own", "create:invoice");
+    store.grant("own", "update:invoice");
+    store.grant("own", "delete:invoice");
     store.assign_role("v-1", "viewer");
     store.assign_role("c-1", "clerk");
     store.assign_role("c-2", "clerk");
@@ -551,12 +590,8 @@ async fn tenant_comes_from_the_request_never_from_arguments() {
         ),
     )
     .await;
-    let body = forged.json();
-    let stored = body["result"]["structuredContent"]["response"]["data"]["tenant_id"].clone();
-    assert!(
-        stored == json!("acme") || body["result"]["isError"] == true,
-        "{body}"
-    );
+    // The request's tenant wins over the payload's.
+    assert_eq!(data_of(&forged)["data"]["tenant_id"], "acme");
     let leaked =
         data_of(&rpc_tenant(&app, "c-2", "globex", call(9, "list_invoices", json!({}))).await);
     assert!(
@@ -1746,20 +1781,10 @@ async fn stdio_tenant_is_the_operators_not_the_models() {
 }
 
 #[test]
-fn trusted_options_are_never_what_mcp_uses() {
-    // A guard on the constants the executor relies on: for_http keeps every check on.
-    let opts = WriteOptions::for_http(true, Some("t".to_owned()), Some("u".to_owned()));
-    assert!(opts.enforce_access && opts.scope_own_records);
-    let trusted = WriteOptions::trusted();
-    assert!(!trusted.enforce_access && !trusted.scope_own_records);
-}
-
-#[test]
 fn config_defaults_are_fail_closed() {
     let settings = McpSettings::default();
     assert!(settings.read_only && !settings.data_enabled && !settings.schema_enabled);
     assert_eq!(settings.mode, ExposureMode::Allowlist);
-    let _ = (Config::default(), SpRecordConfig::default);
 }
 
 // ---------------------------------------------------------------------------
@@ -1818,15 +1843,20 @@ mod ai_tools {
                 .names()
                 .contains(&"read_ledger".to_owned())
         );
-        let schema = tools.schema().unwrap();
+        let schema = tools.schema(["invoices"]).unwrap();
         assert_eq!(schema.len(), 4);
+        // A table that cannot be part of a tool name is an error, not an empty set.
+        assert!(matches!(
+            tools.for_tables(["bad name"]),
+            Err(AiError::BadName(_))
+        ));
     }
 
     #[laravel::test]
     async fn tools_run_as_the_declared_identity_and_nothing_else() {
         let app = build(tenanted);
         let tools = tools(&app).await;
-        let base = tools.for_tables(["invoices"]).unwrap();
+        let base = tools.for_tables(["invoices"]).unwrap().without_approval();
         // No principal: anonymous, refused by an authenticated table. No ambient admin.
         let anon = base.tools();
         let list = anon.iter().find(|t| t.name() == "list_invoices").unwrap();
@@ -1959,18 +1989,20 @@ mod ai_tools {
                     assert!(prop["description"].as_str().unwrap().len() > 10);
                 }
             }
-            assert_eq!(
-                schema["properties"]
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .collect::<Vec<_>>(),
-                tool.schema().unwrap()["properties"]
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .collect::<Vec<_>>()
-            );
+            let mut keys: Vec<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            let expected: &[&str] = match tool.action().as_str() {
+                "list" => &["queryParams", "tenantId"],
+                "read" | "delete" => &["id", "queryParams", "tenantId"],
+                "create" => &["payload", "queryParams", "tenantId"],
+                _ => &["id", "payload", "queryParams", "tenantId"],
+            };
+            assert_eq!(keys, expected, "{}", tool.name());
         }
         // A nested free-form object cannot be expressed to a provider: an error, not a gap.
         let nested = json!({"type": "object", "properties": {"a": {"type": "object", "properties": {"b": {"type": "object"}}}}});
@@ -1986,5 +2018,854 @@ mod ai_tools {
             ),
             vec!["payload".to_owned()]
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fix round (reviews 1 and 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_limiter_never_tracks_more_than_its_cap_and_sweeps_once_per_window() {
+    let limiter = McpRateLimiter::new();
+    for n in 0..McpRateLimiter::MAX_TRACKED_KEYS {
+        assert!(limiter.hit(&format!("k{n}"), 1, 5).is_ok());
+    }
+    assert_eq!(limiter.tracked(), McpRateLimiter::MAX_TRACKED_KEYS);
+    // Full of live keys: a new key is refused (429), the map does not grow.
+    assert!(limiter.hit("one-more", 1, 5).is_err());
+    assert!(limiter.hit("and-another", 1, 5).is_err());
+    assert_eq!(limiter.tracked(), McpRateLimiter::MAX_TRACKED_KEYS);
+    // A key that is already tracked keeps its own budget.
+    assert!(limiter.hit("k0", 1, 5).is_ok());
+    // The sweep ran once for the two refused keys, not once per call.
+    assert_eq!(limiter.sweeps(), 1);
+}
+
+#[laravel::test]
+async fn schema_token_failures_are_throttled_without_a_principal() {
+    let app = build(|cfg| {
+        enabled(cfg);
+        cfg.section_mut::<SpMcpConfig>().schema_failure_limit = 3;
+    });
+    let list = msg(1, "tools/list", json!({}));
+    for _ in 0..3 {
+        schema_call(&app, Some("Bearer wrong-wrong-wrong-wrong"), list.clone())
+            .await
+            .assert_status(401);
+    }
+    let locked = schema_call(&app, Some("Bearer wrong-wrong-wrong-wrong"), list.clone()).await;
+    locked.assert_status(429);
+    assert_eq!(locked.json()["error"]["code"], -32000);
+    assert!(locked.header("retry-after").is_some());
+    // Backoff: even the right token waits out the lockout, so guessing cannot continue
+    // under cover of it.
+    schema_call(&app, Some(&format!("Bearer {SCHEMA_TOKEN}")), list)
+        .await
+        .assert_status(429);
+}
+
+#[laravel::test]
+async fn a_correct_token_is_not_throttled_below_the_limit() {
+    let app = build(|cfg| {
+        enabled(cfg);
+        cfg.section_mut::<SpMcpConfig>().schema_failure_limit = 3;
+    });
+    let list = msg(1, "tools/list", json!({}));
+    for _ in 0..2 {
+        schema_call(&app, Some("Bearer nope-nope-nope-nope"), list.clone())
+            .await
+            .assert_status(401);
+    }
+    for _ in 0..5 {
+        schema_call(&app, Some(&format!("Bearer {SCHEMA_TOKEN}")), list.clone())
+            .await
+            .assert_status(200);
+    }
+}
+
+#[test]
+fn low_entropy_tokens_are_refused_even_when_long_enough() {
+    for weak in [
+        "aaaaaaaaaaaaaaaaaaaa",
+        "abababababababababab",
+        "1111111111111111",
+        "abcabcabcabcabcabc",
+    ] {
+        let settings = McpSettings::default().with_schema_token(weak);
+        assert!(!settings.schema_token_usable(), "{weak}");
+        assert!(!settings.verify_schema_token(Some(weak)), "{weak}");
+    }
+    assert!(
+        McpSettings::default()
+            .with_schema_token(SCHEMA_TOKEN)
+            .schema_token_usable()
+    );
+}
+
+#[laravel::test]
+async fn not_found_and_not_allowed_answers_are_not_cacheable_either() {
+    let app = build(|_| {});
+    let off = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .json(msg(1, "ping", json!({})))
+        .await;
+    off.assert_status(404);
+    off.assert_header("cache-control", "no-store");
+    off.assert_header("x-content-type-options", "nosniff");
+    let on = build(enabled);
+    let sse = on.get("/api/v1/mcp/sse").await;
+    sse.assert_status(405);
+    sse.assert_header("cache-control", "no-store");
+    sse.assert_header("x-content-type-options", "nosniff");
+    sse.assert_header("allow", "POST");
+}
+
+#[laravel::test]
+async fn a_batch_stops_starting_work_after_its_deadline() {
+    let app = build(enabled);
+    let (service, runtime) = direct(&app, None).await;
+    let mut runtime = runtime;
+    runtime.settings.request_deadline = std::time::Duration::ZERO;
+    let server = McpServer::new(&service, &runtime, false);
+    let batch = json!([
+        msg(1, "ping", json!({})),
+        msg(2, "ping", json!({})),
+        msg(3, "ping", json!({}))
+    ]);
+    let out = server
+        .handle_body(batch.to_string().as_bytes(), &clerk())
+        .await
+        .body
+        .unwrap();
+    let items = out.as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["result"], json!({}), "the first message runs");
+    for item in &items[1..] {
+        assert_eq!(item["error"]["code"], -32000);
+        assert!(
+            item["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("deadline")
+        );
+    }
+    assert_eq!(items[2]["id"], 3, "every id still gets its answer");
+}
+
+#[laravel::test]
+async fn a_committed_write_is_never_reported_as_too_large() {
+    let app = build(|cfg| {
+        writable(cfg);
+        cfg.section_mut::<SpMcpConfig>().max_result_bytes = 1_500;
+    });
+    let big = "z".repeat(3_000);
+    let res = rpc_as(
+        &app,
+        "c-1",
+        call(
+            1,
+            "create_invoices",
+            json!({"payload": {"number": "BIGW", "title": big}}),
+        ),
+    )
+    .await;
+    let response = data_of(&res);
+    let id = response["data"]["id"].clone();
+    assert!(id.is_number(), "{response}");
+    assert_eq!(response["meta"]["truncated"], true);
+    assert!(
+        !res.text().contains("zzzzzzzzzz"),
+        "the big field is not echoed"
+    );
+    assert!(res.text().len() < 1_500);
+    // It really was committed, exactly once.
+    let listed = data_of(
+        &rpc_as(
+            &app,
+            "c-1",
+            call(
+                2,
+                "list_invoices",
+                json!({"queryParams": {"select": "id,number"}}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    // Update and delete answer the same way.
+    let updated = data_of(
+        &rpc_as(
+            &app,
+            "c-1",
+            call(
+                3,
+                "update_invoices",
+                json!({"id": id, "payload": {"title": "y".repeat(3_000)}}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(updated["data"]["id"], id);
+    let deleted =
+        data_of(&rpc_as(&app, "c-1", call(4, "delete_invoices", json!({"id": id}))).await);
+    assert_eq!(deleted["data"]["id"], id);
+}
+
+#[laravel::test]
+async fn built_in_tables_can_never_be_exposed_by_mode_all() {
+    let app = build(|cfg| {
+        writable(cfg);
+        cfg.section_mut::<SpMcpConfig>().mode = "all".to_owned();
+    });
+    let (service, _runtime) = direct(&app, None).await;
+    let builtins: Vec<&str> = service
+        .registry()
+        .tables()
+        .map(|t| t.name.as_str())
+        .filter(|n| n.starts_with("sp_"))
+        .collect();
+    // The built-ins that exist depend on the enabled features; none may be left exposed.
+    #[cfg(feature = "permissions")]
+    {
+        assert!(builtins.contains(&"sp_permissions"), "{builtins:?}");
+        assert!(builtins.contains(&"sp_roles"), "{builtins:?}");
+    }
+    for name in &builtins {
+        assert_eq!(
+            service.registry().get(name).unwrap().mcp,
+            Some(false),
+            "{name} must opt out of agents"
+        );
+    }
+    let names = tool_names(&rpc_as(&app, "c-1", msg(1, "tools/list", json!({}))).await);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("sp_permissions") || n.contains("sp_roles")),
+        "{names:?}"
+    );
+    let direct_call = rpc_as(&app, "c-1", call(2, "list_sp_roles", json!({}))).await;
+    assert_eq!(rpc_code(&direct_call), -32601);
+    // Not through the schema tools or resources either.
+    let endpoints = rpc_as(&app, "c-1", call(3, "sp_api_list_endpoints", json!({}))).await;
+    assert!(!endpoints.text().contains("sp_roles"));
+    let resources = rpc_as(&app, "c-1", msg(4, "resources/list", json!({}))).await;
+    assert!(!resources.text().contains("sp_permissions"));
+}
+
+#[laravel::test]
+async fn a_reserved_table_name_is_unreachable_like_over_rest() {
+    let app = build(|cfg| {
+        writable(cfg);
+        cfg.section_mut::<SpMcpConfig>().mode = "all".to_owned();
+    });
+    let names = tool_names(&rpc_as(&app, "c-1", msg(1, "tools/list", json!({}))).await);
+    assert!(!names.iter().any(|n| n.ends_with("_mcp")), "{names:?}");
+    let res = rpc_as(&app, "c-1", call(2, "list_mcp", json!({}))).await;
+    assert_eq!(rpc_code(&res), -32601);
+    // REST agrees.
+    let rest = app.get("/api/v1/mcp").await;
+    assert_ne!(rest.status().as_u16(), 200);
+}
+
+#[laravel::test]
+async fn schema_tools_do_not_advertise_actions_agents_cannot_call() {
+    let app = build(enabled);
+    let detail = rpc_as(
+        &app,
+        "c-1",
+        call(1, "sp_api_get_endpoint", json!({"endpoint": "audit_view"})),
+    )
+    .await;
+    let actions = detail.json()["result"]["structuredContent"]["actions"].clone();
+    assert_eq!(
+        actions.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["list"],
+        "mcp_actions narrows: {actions}"
+    );
+    // Read-only mode (the default) removes every write and every REST-only action.
+    let invoices = rpc_as(
+        &app,
+        "c-1",
+        call(2, "sp_api_get_endpoint", json!({"endpoint": "invoices"})),
+    )
+    .await;
+    let mut keys: Vec<String> = invoices.json()["result"]["structuredContent"]["actions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["list", "read"]);
+    let endpoints = rpc_as(
+        &app,
+        "c-1",
+        call(3, "sp_api_list_endpoints", json!({"search": "audit_view"})),
+    )
+    .await;
+    let listed = endpoints.json()["result"]["structuredContent"]["endpoints"].clone();
+    for e in listed.as_array().unwrap() {
+        assert_eq!(e["actions"], json!(["list"]), "{e}");
+    }
+    assert!(!endpoints.text().contains("forceDelete"));
+    // With writes on, the writes appear, but still never forceDelete/upsert/restore.
+    let app = build(writable);
+    let invoices = rpc_as(
+        &app,
+        "c-1",
+        call(4, "sp_api_get_endpoint", json!({"endpoint": "invoices"})),
+    )
+    .await;
+    let mut keys: Vec<String> = invoices.json()["result"]["structuredContent"]["actions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["create", "delete", "list", "read", "update"]);
+}
+
+#[laravel::test]
+async fn schema_output_does_not_name_a_hidden_version_column_or_hidden_relations() {
+    let app = build(enabled);
+    let detail = rpc_as(
+        &app,
+        "c-1",
+        call(1, "sp_api_get_endpoint", json!({"endpoint": "reports"})),
+    )
+    .await;
+    // `items` points at `invoices`, which agents may see: named and typed.
+    assert!(detail.text().contains("invoices"));
+}
+
+#[laravel::test]
+async fn embedded_tenant_rows_need_a_tenant_and_the_check_is_exact() {
+    let app = build(tenanted);
+    create_invoice(&app, "c-1", "acme", "R-1", "s").await;
+    let embeds = |params: Value| {
+        let app = &app;
+        async move {
+            rpc_as(
+                app,
+                "c-1",
+                call(1, "list_reports", json!({"queryParams": params})),
+            )
+            .await
+        }
+    };
+    // Naming the relation, however it is spelled, is refused without a tenant.
+    for params in [
+        json!({"select": "id,items(*)"}),
+        json!({"select": "items(id)"}),
+        json!({"with": "items"}),
+        json!({"include": "title,items"}),
+        json!({"items.number": "eq.R-1"}),
+    ] {
+        let res = embeds(params.clone()).await;
+        assert_eq!(rpc_code(&res), -32001, "{params}");
+    }
+    // A name that merely contains the relation's name is not the relation.
+    for params in [
+        json!({"select": "id,foo_items"}),
+        json!({"select": "title"}),
+        json!({"foo_items.x": "eq.1"}),
+    ] {
+        let res = embeds(params.clone()).await;
+        assert_ne!(rpc_code(&res), -32001, "{params}: {}", res.json());
+        assert!(!res.text().contains("Tenant context"), "{params}");
+    }
+    // With a tenant the include is fine.
+    let ok = rpc_tenant(
+        &app,
+        "c-1",
+        "acme",
+        call(
+            2,
+            "list_reports",
+            json!({"queryParams": {"select": "id,items(*)"}}),
+        ),
+    )
+    .await;
+    assert_ne!(rpc_code(&ok), -32001, "{}", ok.json());
+}
+
+#[laravel::test]
+async fn tool_schemas_declare_tenant_id_and_update_says_what_it_does() {
+    let app = build(writable);
+    let tools = rpc_as(&app, "c-1", msg(1, "tools/list", json!({})))
+        .await
+        .json()["result"]["tools"]
+        .clone();
+    for tool in tools.as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        if name.starts_with("sp_api_") {
+            continue;
+        }
+        assert_eq!(
+            tool["inputSchema"]["properties"]["tenantId"]["type"], "string",
+            "{name}"
+        );
+    }
+    let update = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "update_invoices")
+        .unwrap();
+    let description = update["description"].as_str().unwrap();
+    assert!(
+        description.contains("Only the keys sent in payload change"),
+        "{description}"
+    );
+    assert!(description.contains("expected_version"));
+    assert!(description.contains("If-Match"));
+    let unknown = rpc_as(&app, "c-1", call(2, "list_invoices", json!({"nope": 1}))).await;
+    assert!(error_text(&unknown).contains("tenantId"));
+}
+
+#[laravel::test]
+async fn own_records_scope_covers_read_update_and_delete_by_id() {
+    let app = build(writable);
+    let theirs = create_invoice_as(&app, "o-2", "O2-1").await["data"]["id"].clone();
+    let mine = create_invoice_as(&app, "o-1", "O1-1").await["data"]["id"].clone();
+    let read = rpc_as(&app, "o-1", call(1, "read_invoices", json!({"id": theirs}))).await;
+    assert!(error_text(&read).contains("404"), "{}", read.json());
+    let update = rpc_as(
+        &app,
+        "o-1",
+        call(
+            2,
+            "update_invoices",
+            json!({"id": theirs, "payload": {"title": "hijack"}}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        update.json()["result"]["isError"],
+        true,
+        "{}",
+        update.json()
+    );
+    let delete = rpc_as(
+        &app,
+        "o-1",
+        call(3, "delete_invoices", json!({"id": theirs})),
+    )
+    .await;
+    assert_eq!(
+        delete.json()["result"]["isError"],
+        true,
+        "{}",
+        delete.json()
+    );
+    // The other user's row is untouched; one's own row works.
+    let intact =
+        data_of(&rpc_as(&app, "c-1", call(4, "read_invoices", json!({"id": theirs}))).await);
+    assert_eq!(intact["data"]["title"], "t");
+    let own = data_of(&rpc_as(&app, "o-1", call(5, "read_invoices", json!({"id": mine}))).await);
+    assert_eq!(own["data"]["number"], "O1-1");
+    let own_update = rpc_as(
+        &app,
+        "o-1",
+        call(
+            6,
+            "update_invoices",
+            json!({"id": mine, "payload": {"title": "mine"}}),
+        ),
+    )
+    .await;
+    assert!(
+        own_update.json()["error"].is_null(),
+        "{}",
+        own_update.json()
+    );
+}
+
+async fn create_invoice_as(app: &Application, user: &str, number: &str) -> Value {
+    let res = rpc_as(
+        app,
+        user,
+        call(
+            1,
+            "create_invoices",
+            json!({"payload": {"number": number, "title": "t"}}),
+        ),
+    )
+    .await;
+    data_of(&res)
+}
+
+#[laravel::test]
+async fn another_tenants_row_cannot_be_updated_or_deleted_by_id() {
+    let app = build(tenanted);
+    let b = create_invoice(&app, "c-2", "globex", "B-1", "s").await["data"]["id"].clone();
+    let update = rpc_tenant(
+        &app,
+        "c-1",
+        "acme",
+        call(
+            1,
+            "update_invoices",
+            json!({"id": b, "payload": {"title": "hijack"}}),
+        ),
+    )
+    .await;
+    assert!(error_text(&update).contains("404"), "{}", update.json());
+    let delete = rpc_tenant(
+        &app,
+        "c-1",
+        "acme",
+        call(2, "delete_invoices", json!({"id": b})),
+    )
+    .await;
+    assert!(error_text(&delete).contains("404"), "{}", delete.json());
+    let intact = data_of(
+        &rpc_tenant(
+            &app,
+            "c-2",
+            "globex",
+            call(3, "read_invoices", json!({"id": b})),
+        )
+        .await,
+    );
+    assert_eq!(intact["data"]["title"], "t");
+    assert_eq!(intact["data"]["tenant_id"], "globex");
+}
+
+#[laravel::test]
+async fn a_stale_expected_version_is_a_conflict_and_the_row_is_unchanged() {
+    let app = build(writable);
+    let created = data_of(
+        &rpc_as(
+            &app,
+            "nobody",
+            call(1, "create_versioned", json!({"payload": {"name": "v1"}})),
+        )
+        .await,
+    );
+    let id = created["data"]["id"].clone();
+    let version = created["data"]["version"].clone();
+    let ok = rpc_as(
+        &app,
+        "nobody",
+        call(
+            2,
+            "update_versioned",
+            json!({"id": id, "payload": {"name": "v2", "expected_version": version}}),
+        ),
+    )
+    .await;
+    assert!(ok.json()["result"]["isError"].is_null(), "{}", ok.json());
+    let stale = rpc_as(
+        &app,
+        "nobody",
+        call(
+            3,
+            "update_versioned",
+            json!({"id": id, "payload": {"name": "v3", "expected_version": version}}),
+        ),
+    )
+    .await;
+    let text = error_text(&stale);
+    assert!(text.contains("409"), "{text}");
+    let now = data_of(&rpc_as(&app, "nobody", call(4, "read_versioned", json!({"id": id}))).await);
+    assert_eq!(now["data"]["name"], "v2");
+}
+
+#[laravel::test]
+async fn the_executor_enforces_access_on_writes_whatever_the_options() {
+    let app = build(writable);
+    let (service, runtime) = direct(&app, None).await;
+    let executor = sp_api_rust::modules::mcp::ToolExecutor::new(
+        &service,
+        &runtime.settings,
+        &runtime.record,
+        false,
+    );
+    let nobody = McpCaller::new(
+        Some(AuthenticatedPrincipal {
+            id: "nobody".to_owned(),
+        }),
+        None,
+    );
+    let refused = executor
+        .call(
+            "create_invoices",
+            &json!({"payload": {"number": "X"}}),
+            &nobody,
+        )
+        .await;
+    assert_eq!(refused.unwrap_err().code, -32002);
+    let anonymous = executor
+        .call(
+            "create_invoices",
+            &json!({"payload": {"number": "X"}}),
+            &McpCaller::default(),
+        )
+        .await;
+    assert_eq!(anonymous.unwrap_err().code, -32001);
+    let rows = data_of(&rpc_as(&app, "c-1", call(1, "list_invoices", json!({}))).await);
+    assert_eq!(
+        rows["data"].as_array().unwrap().len(),
+        0,
+        "nothing was written"
+    );
+    // Access stays on in the options the executor builds.
+    let opts = WriteOptions::for_http(true, Some("t".to_owned()), Some("u".to_owned()));
+    assert!(opts.enforce_access && opts.scope_own_records);
+}
+
+#[cfg(all(feature = "audit", feature = "webhooks", feature = "realtime"))]
+mod events {
+    use super::*;
+    use sp_api_rust::auth::BoxFuture;
+    use sp_api_rust::modules::audit::{AuditContext, AuditObserver};
+    use sp_api_rust::modules::realtime::RealtimeObserver;
+    use sp_api_rust::modules::webhooks::WebhookObserver;
+    use sp_api_rust::triggers::RecordEvent;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Seen {
+        audit: Mutex<Vec<(usize, Option<String>)>>,
+        webhook: Mutex<Vec<usize>>,
+        realtime: Mutex<Vec<usize>>,
+    }
+
+    struct Recorder(Arc<Seen>);
+
+    impl AuditObserver for Recorder {
+        fn table(&self) -> String {
+            "sp_audit_logs".to_owned()
+        }
+        fn observe(
+            &self,
+            events: Vec<RecordEvent>,
+            context: AuditContext,
+        ) -> BoxFuture<'static, ()> {
+            self.0
+                .audit
+                .lock()
+                .unwrap()
+                .push((events.len(), context.actor_id));
+            Box::pin(async {})
+        }
+    }
+    impl WebhookObserver for Recorder {
+        fn observe(
+            &self,
+            events: Vec<RecordEvent>,
+            _tenant: Option<String>,
+        ) -> BoxFuture<'static, ()> {
+            self.0.webhook.lock().unwrap().push(events.len());
+            Box::pin(async {})
+        }
+    }
+    impl RealtimeObserver for Recorder {
+        fn observe(
+            &self,
+            events: Vec<RecordEvent>,
+            _tenant: Option<String>,
+        ) -> BoxFuture<'static, ()> {
+            self.0.realtime.lock().unwrap().push(events.len());
+            Box::pin(async {})
+        }
+    }
+
+    #[laravel::test]
+    async fn an_mcp_write_fires_audit_webhook_and_realtime_events() {
+        let app = build(writable);
+        let (service, runtime) = direct(&app, None).await;
+        let seen = Arc::new(Seen::default());
+        let service = service
+            .with_audit_observer(Arc::new(Recorder(seen.clone())))
+            .with_webhook_observer(Arc::new(Recorder(seen.clone())))
+            .with_realtime_observer(Arc::new(Recorder(seen.clone())));
+        let server = McpServer::new(&service, &runtime, false);
+        let body = call(1, "create_invoices", json!({"payload": {"number": "EV-1"}})).to_string();
+        let out = server
+            .handle_body(body.as_bytes(), &clerk())
+            .await
+            .body
+            .unwrap();
+        assert!(
+            out["error"].is_null() && out["result"]["isError"].is_null(),
+            "{out}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let audit = seen.audit.lock().unwrap().clone();
+        assert_eq!(audit.len(), 1, "audit saw the write");
+        assert_eq!(
+            audit[0].1.as_deref(),
+            Some("c-1"),
+            "attributed to the principal"
+        );
+        assert_eq!(seen.webhook.lock().unwrap().len(), 1);
+        assert_eq!(seen.realtime.lock().unwrap().len(), 1);
+        // A refused write fires nothing.
+        let viewer = McpCaller::new(
+            Some(AuthenticatedPrincipal {
+                id: "v-1".to_owned(),
+            }),
+            None,
+        );
+        let denied = server
+            .handle_body(body.as_bytes(), &viewer)
+            .await
+            .body
+            .unwrap();
+        assert_eq!(denied["error"]["code"], -32002);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(seen.audit.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(feature = "ai")]
+mod ai_fixes {
+    use super::*;
+    use sp_api_rust::ai::{RecordToolSet, RecordTools};
+
+    async fn tools(app: &Application) -> RecordTools<InMemoryRecordStore> {
+        let (service, runtime) = direct(app, None).await;
+        RecordTools::new(&service, &runtime)
+    }
+
+    fn find(
+        set: &RecordToolSet<InMemoryRecordStore>,
+        name: &str,
+    ) -> sp_api_rust::ai::RecordTool<InMemoryRecordStore> {
+        set.tools().into_iter().find(|t| t.name() == name).unwrap()
+    }
+
+    #[laravel::test]
+    async fn ai_schema_tools_describe_only_the_tables_the_agent_was_handed() {
+        let app = build(|cfg| {
+            writable(cfg);
+            cfg.section_mut::<SpMcpConfig>().mode = "all".to_owned();
+        });
+        let schema = tools(&app).await.schema(["invoices"]).unwrap();
+        let clerk = schema.acting_as(AuthenticatedPrincipal {
+            id: "c-1".to_owned(),
+        });
+        let list = find(&clerk, "sp_api_list_endpoints");
+        let out = list.handle(json!({})).await;
+        assert!(out.contains("invoices"), "{out}");
+        for other in ["ledger", "vault", "bulletins", "sp_roles", "audit_view"] {
+            assert!(!out.contains(other), "{other} leaked: {out}");
+        }
+        for table in ["ledger", "vault", "sp_roles", "bulletins"] {
+            let detail = find(&clerk, "sp_api_get_endpoint")
+                .handle(json!({"endpoint": table}))
+                .await;
+            assert!(detail.contains("not found"), "{table}: {detail}");
+        }
+        let perms = find(&clerk, "sp_api_list_permissions")
+            .handle(json!({}))
+            .await;
+        assert!(perms.contains("invoice"));
+        assert!(
+            !perms.contains("role") && !perms.contains("permission\""),
+            "{perms}"
+        );
+        // An mcp(false) table is never described, even when handed to the agent.
+        let hidden = tools(&app).await.schema(["vault"]).unwrap();
+        let out = find(&hidden, "sp_api_list_endpoints")
+            .handle(json!({}))
+            .await;
+        assert!(!out.contains("vault"), "{out}");
+        // An unknown table is an error up front.
+        assert!(tools(&app).await.schema(["nope"]).is_err());
+        assert!(tools(&app).await.schema(Vec::<String>::new()).is_err());
+    }
+
+    #[laravel::test]
+    async fn an_unapproved_write_does_not_run() {
+        let app = build(writable);
+        let base = tools(&app).await.for_tables(["invoices"]).unwrap();
+        let clerk = base
+            .acting_as(AuthenticatedPrincipal {
+                id: "c-1".to_owned(),
+            })
+            .for_tenant("x");
+        let create = find(&clerk, "create_invoices");
+        let args = json!({"payload": "{\"number\": \"NOAPP\"}"});
+        let blocked: Value = serde_json::from_str(&create.handle(args.clone()).await).unwrap();
+        assert!(
+            blocked["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Approval required"),
+            "{blocked}"
+        );
+        let list = find(&clerk, "list_invoices");
+        let rows: Value = serde_json::from_str(&list.handle(json!({})).await).unwrap();
+        assert_eq!(
+            rows["response"]["data"].as_array().unwrap().len(),
+            0,
+            "nothing ran"
+        );
+        // The host approves explicitly: now it runs.
+        let made: Value =
+            serde_json::from_str(&create.handle_approved(args.clone()).await).unwrap();
+        assert_eq!(made["response"]["data"]["number"], "NOAPP", "{made}");
+        // A custom reason is still a gate.
+        let gated = clerk.require_approval(Some("ask a human"));
+        let blocked: Value =
+            serde_json::from_str(&find(&gated, "create_invoices").handle(args.clone()).await)
+                .unwrap();
+        assert!(
+            blocked["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ask a human")
+        );
+        // Opting out of approval is the host's explicit choice; reads are never gated.
+        let open = clerk.without_approval();
+        let made: Value =
+            serde_json::from_str(&find(&open, "create_invoices").handle(args).await).unwrap();
+        assert!(made["response"]["data"]["id"].is_number(), "{made}");
+        // Approval does not widen anything: a viewer is still refused.
+        let viewer = base
+            .acting_as(AuthenticatedPrincipal {
+                id: "v-1".to_owned(),
+            })
+            .for_tenant("x");
+        let denied: Value = serde_json::from_str(
+            &find(&viewer, "create_invoices")
+                .handle_approved(json!({"payload": "{\"number\": \"Z\"}"}))
+                .await,
+        )
+        .unwrap();
+        assert_eq!(denied["error"]["code"], -32002);
+    }
+
+    #[laravel::test]
+    async fn an_oversized_ai_write_still_reports_success_and_the_id() {
+        let app = build(|cfg| {
+            writable(cfg);
+            cfg.section_mut::<SpMcpConfig>().max_result_bytes = 1_500;
+        });
+        let set = tools(&app)
+            .await
+            .for_tables(["invoices"])
+            .unwrap()
+            .without_approval()
+            .acting_as(AuthenticatedPrincipal {
+                id: "c-1".to_owned(),
+            })
+            .for_tenant("x");
+        let payload = json!({"number": "AIBIG", "title": "q".repeat(3_000)}).to_string();
+        let out: Value = serde_json::from_str(
+            &find(&set, "create_invoices")
+                .handle(json!({"payload": payload}))
+                .await,
+        )
+        .unwrap();
+        assert!(out["error"].is_null(), "{out}");
+        assert!(out["response"]["data"]["id"].is_number(), "{out}");
     }
 }

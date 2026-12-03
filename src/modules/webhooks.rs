@@ -172,6 +172,8 @@ impl WebhookSettings {
 pub fn webhook_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
     let base = |name: &str| {
         let mut table = TableSchema::new(name)
+            // Never an agent tool, even with SP_MCP_MODE=all (secrets, grants, audit).
+            .mcp(false)
             .id_type(IdType::Uuid)
             .pms_name("webhook")
             .disable_cache(true)

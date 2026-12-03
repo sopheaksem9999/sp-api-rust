@@ -9,6 +9,7 @@
 //! for tool in tools.tools() {
 //!     // tool.name(), tool.description(), tool.schema()?, tool.needs_approval()
 //!     let answer: String = tool.handle(arguments).await;
+//!     // a write answers "approval required" until the host calls tool.handle_approved(..)
 //! }
 //! ```
 //!
@@ -19,7 +20,9 @@
 //! runs anonymously and is refused by every table that needs authentication; there is no
 //! ambient admin. The developer picks tables and actions in code, so read-only mode and the
 //! `mcp` exposure switch (MCP transport settings) do not apply; everything else does.
-//! A tool that changes data asks for approval unless the set opts out.
+//! A tool that changes data needs approval unless the set opts out, and that is enforced:
+//! [`RecordTool::handle`] does not run such a write (it answers that approval is required);
+//! the host runs it with [`RecordTool::handle_approved`] after a person said yes.
 
 mod record_tool;
 mod record_tools;

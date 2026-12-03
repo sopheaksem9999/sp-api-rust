@@ -8,7 +8,9 @@
 //!
 //! Authentication runs before the body is read, let alone parsed. The schema token is read
 //! from the `Authorization: Bearer` header only (never the query string), compared in
-//! constant time, and refuses everyone while unset, empty or shorter than 16 bytes.
+//! constant time, and refuses everyone while unset, empty, shorter than 16 bytes or of
+//! fewer than 8 distinct bytes. Failed attempts are counted across all sources and lock the
+//! endpoint out (429) once the per-minute limit is spent.
 //! Responses are `Cache-Control: no-store`.
 
 use laravel::axum::body::to_bytes;
@@ -33,10 +35,19 @@ fn request_id(id: &Option<Extension<RequestId>>) -> String {
         .unwrap_or_default()
 }
 
+/// No caching and no sniffing on any answer of the MCP surface, errors included.
+fn harden(response: Response) -> Response {
+    response
+        .with_header(header::CACHE_CONTROL, "no-store")
+        .with_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+}
+
 fn not_found(id: &Option<Extension<RequestId>>) -> Response {
-    SpApiError::from_package_status(404, request_id(id))
-        .map(IntoResponse::into_response)
-        .unwrap_or_else(|| Json(Value::Null).with_status(404))
+    harden(
+        SpApiError::from_package_status(404, request_id(id))
+            .map(IntoResponse::into_response)
+            .unwrap_or_else(|| Json(Value::Null).with_status(404)),
+    )
 }
 
 fn rpc_error(status: u16, code: i32, message: &str) -> Response {
@@ -53,9 +64,7 @@ fn reply(outcome: McpOutcome) -> Response {
         Some(body) => Json(body).with_status(status),
         None => Response::new(laravel::axum::body::Body::empty()).with_status(status),
     };
-    response = response
-        .with_header(header::CACHE_CONTROL, "no-store")
-        .with_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    response = harden(response);
     if let Some(retry) = outcome.retry_after {
         response = response.with_header(header::RETRY_AFTER, retry.to_string());
     }
@@ -109,11 +118,27 @@ pub async fn schema(
     if !runtime.settings.schema_enabled {
         return not_found(&req_id);
     }
+    // A lockout after too many failed guesses applies before the token is even looked at.
+    if let Err(retry) = runtime
+        .schema_failures
+        .check(runtime.settings.schema_failure_limit)
+    {
+        return reply(McpOutcome {
+            status: 429,
+            body: Some(error_response(
+                &Value::Null,
+                -32000,
+                "Too many failed attempts. Try again later.",
+            )),
+            retry_after: Some(retry),
+        });
+    }
     // Authentication first: nothing of the body is read for a caller without the token.
     if !runtime
         .settings
         .verify_schema_token(bearer(request.headers()))
     {
+        runtime.schema_failures.record_failure();
         return reply(McpOutcome {
             status: 401,
             body: Some(error_response(&Value::Null, -32001, "Invalid MCP token")),
@@ -173,12 +198,14 @@ pub async fn sse(runtime: Inject<McpRuntime>, req_id: Option<Extension<RequestId
     if !runtime.settings.data_enabled {
         return not_found(&req_id);
     }
-    SpApiError::new(
-        405,
-        crate::error::HttpErrorCode::GeneralError,
-        "Method Not Allowed",
+    harden(
+        SpApiError::new(
+            405,
+            crate::error::HttpErrorCode::GeneralError,
+            "Method Not Allowed",
+        )
+        .with_allow("POST")
+        .with_request_id(request_id(&req_id))
+        .into_response(),
     )
-    .with_allow("POST")
-    .with_request_id(request_id(&req_id))
-    .into_response()
 }

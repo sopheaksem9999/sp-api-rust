@@ -55,16 +55,38 @@ fn read_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<L
     Ok(Some(Line::TooLong))
 }
 
-/// Serves `reader` to `writer` until the input closes.
-pub async fn serve<S: RecordStore, R: BufRead, W: Write>(
+/// Serves `reader` to `writer` until the input closes. The (blocking) reads happen on
+/// their own thread, so waiting for the next line never stalls an async worker; one line
+/// is in flight at a time.
+pub async fn serve<S, R, W>(
     server: &McpServer<'_, S>,
     caller: &McpCaller,
-    mut reader: R,
+    reader: R,
     mut writer: W,
     max_line: usize,
-) -> std::io::Result<()> {
-    while let Some(line) = read_line(&mut reader, max_line)? {
-        let response = match line {
+) -> std::io::Result<()>
+where
+    S: RecordStore,
+    R: BufRead + Send + 'static,
+    W: Write,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<Line>>(1);
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        loop {
+            let item = match read_line(&mut reader, max_line) {
+                Ok(Some(line)) => Ok(line),
+                Ok(None) => break,
+                Err(error) => Err(error),
+            };
+            let failed = item.is_err();
+            if tx.blocking_send(item).is_err() || failed {
+                break;
+            }
+        }
+    });
+    while let Some(line) = rx.recv().await {
+        let response = match line? {
             Line::TooLong => Some(error_response(
                 &serde_json::Value::Null,
                 -32600,
@@ -79,11 +101,19 @@ pub async fn serve<S: RecordStore, R: BufRead, W: Write>(
             }
         };
         if let Some(response) = response {
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string(&response).unwrap_or_default()
-            )?;
+            // A response that cannot be encoded is answered, never written as an empty
+            // line (which a client would read as a protocol error).
+            let line = serde_json::to_string(&response).unwrap_or_else(|_| {
+                serde_json::to_string(&error_response(
+                    &serde_json::Value::Null,
+                    -32603,
+                    "Internal error",
+                ))
+                .unwrap_or_else(|_| {
+                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_owned()
+                })
+            });
+            writeln!(writer, "{line}")?;
             writer.flush()?;
         }
     }

@@ -11,7 +11,7 @@ use crate::auth::{AccessControl, Action};
 use crate::config::SpRecordConfig;
 use crate::schema::{ColumnType, RelationKind, TableRegistry, TableSchema};
 
-use super::catalog::usable_table_name;
+use super::catalog::{reserved_table_name, usable_table_name};
 use super::settings::ExposureMode;
 use super::tool::clip;
 
@@ -23,13 +23,37 @@ pub struct SchemaTools<'a> {
     pub record: &'a SpRecordConfig,
     pub access: &'a AccessControl,
     pub mode: ExposureMode,
-    /// Leave out tables that `mcp` / `mcp_actions` hide from agents.
+    /// Leave out tables that `mcp` / `mcp_actions` hide from agents, and the actions an
+    /// agent cannot call (writes in read-only mode, REST-only actions).
     pub hide_from_agents: bool,
+    /// Read-only mode: with `hide_from_agents`, no write action is described.
+    pub read_only: bool,
+    /// The only tables described (an in-process agent sees what it was handed); `None`
+    /// is every table that is visible.
+    pub tables: Option<&'a [String]>,
+    /// The REST RPC prefix: a table named like a reserved route group is not described.
+    pub rpc_prefix: &'a str,
 }
 
 impl SchemaTools<'_> {
     fn visible(&self, schema: &TableSchema) -> bool {
-        usable_table_name(&schema.name) && (!self.hide_from_agents || self.mode.visible(schema))
+        usable_table_name(&schema.name)
+            && !reserved_table_name(&schema.name, self.rpc_prefix)
+            // `mcp(false)` hides a table from every agent-facing description.
+            && schema.mcp != Some(false)
+            && self
+                .tables
+                .is_none_or(|tables| tables.iter().any(|t| t == &schema.name))
+            && (!self.hide_from_agents || self.mode.visible(schema))
+    }
+
+    /// Whether an agent can call `action` (`list`, `read`, `create`, `update`, `delete`).
+    fn callable(&self, schema: &TableSchema, action: &str) -> bool {
+        if !self.hide_from_agents {
+            return true;
+        }
+        let writes = matches!(action, "create" | "update" | "delete");
+        !(writes && self.read_only) && self.mode.allows(schema, action)
     }
 
     fn prefix(&self) -> String {
@@ -72,7 +96,7 @@ impl SchemaTools<'_> {
                     "actions": actions, "isRead": read, "isWrite": write,
                 })
             };
-            if schema.can_read {
+            if schema.can_read && self.callable(schema, "list") {
                 own.push(ep(
                     table.to_owned(),
                     &["GET"],
@@ -81,26 +105,32 @@ impl SchemaTools<'_> {
                     true,
                     false,
                 ));
-                let mut methods = vec!["GET"];
-                let mut actions = vec!["read"];
-                if schema.can_update {
-                    methods.extend(["PUT", "PATCH"]);
-                    actions.push("update");
-                }
-                if schema.can_delete {
-                    methods.push("DELETE");
-                    actions.push("delete");
-                }
+            }
+            let mut methods: Vec<&str> = Vec::new();
+            let mut actions: Vec<&str> = Vec::new();
+            if schema.can_read && self.callable(schema, "read") {
+                methods.push("GET");
+                actions.push("read");
+            }
+            if schema.can_update && self.callable(schema, "update") {
+                methods.extend(["PUT", "PATCH"]);
+                actions.push("update");
+            }
+            if schema.can_delete && self.callable(schema, "delete") {
+                methods.push("DELETE");
+                actions.push("delete");
+            }
+            if !actions.is_empty() {
                 own.push(ep(
                     format!("{table}.detail"),
                     &methods,
                     self.uri(&format!("{table}/{{id}}")),
                     &actions,
-                    true,
-                    schema.can_update || schema.can_delete,
+                    actions.contains(&"read"),
+                    actions.contains(&"update") || actions.contains(&"delete"),
                 ));
             }
-            if schema.can_create {
+            if schema.can_create && self.callable(schema, "create") {
                 own.push(ep(
                     format!("{table}.create"),
                     &["POST"],
@@ -110,63 +140,66 @@ impl SchemaTools<'_> {
                     true,
                 ));
             }
-            if schema.can_upsert {
-                own.push(ep(
-                    format!("{table}.upsert"),
-                    &["POST"],
-                    self.uri(&format!("{table}/upsert")),
-                    &["upsert"],
-                    false,
-                    true,
-                ));
-            }
-            if schema.can_update && schema.soft_deletes {
-                own.push(ep(
-                    format!("{table}.restore"),
-                    &["POST"],
-                    self.uri(&format!("{table}/{{id}}/restore")),
-                    &["restore"],
-                    false,
-                    true,
-                ));
-            }
-            if schema.can_delete {
-                own.push(ep(
-                    format!("{table}.forceDelete"),
-                    &["DELETE"],
-                    self.uri(&format!("{table}/{{id}}/force")),
-                    &["forceDelete"],
-                    false,
-                    true,
-                ));
-            }
-            if bulk {
-                for (flag, key, label) in [
-                    (schema.can_create, "create", "bulkCreate"),
-                    (schema.can_update, "update", "bulkUpdate"),
-                    (schema.can_delete, "delete", "bulkDelete"),
-                    (schema.can_upsert, "upsert", "bulkUpsert"),
-                ] {
-                    if flag {
+            // REST-only actions (no tool exists for them) are not described to an agent.
+            if !self.hide_from_agents {
+                if schema.can_upsert {
+                    own.push(ep(
+                        format!("{table}.upsert"),
+                        &["POST"],
+                        self.uri(&format!("{table}/upsert")),
+                        &["upsert"],
+                        false,
+                        true,
+                    ));
+                }
+                if schema.can_update && schema.soft_deletes {
+                    own.push(ep(
+                        format!("{table}.restore"),
+                        &["POST"],
+                        self.uri(&format!("{table}/{{id}}/restore")),
+                        &["restore"],
+                        false,
+                        true,
+                    ));
+                }
+                if schema.can_delete {
+                    own.push(ep(
+                        format!("{table}.forceDelete"),
+                        &["DELETE"],
+                        self.uri(&format!("{table}/{{id}}/force")),
+                        &["forceDelete"],
+                        false,
+                        true,
+                    ));
+                }
+                if bulk {
+                    for (flag, key, label) in [
+                        (schema.can_create, "create", "bulkCreate"),
+                        (schema.can_update, "update", "bulkUpdate"),
+                        (schema.can_delete, "delete", "bulkDelete"),
+                        (schema.can_upsert, "upsert", "bulkUpsert"),
+                    ] {
+                        if flag {
+                            own.push(ep(
+                                format!("{table}.{label}"),
+                                &["POST"],
+                                self.uri(&format!("{table}/bulk/{key}")),
+                                &[label],
+                                false,
+                                true,
+                            ));
+                        }
+                    }
+                    if schema.can_create && schema.can_update && schema.can_delete {
                         own.push(ep(
-                            format!("{table}.{label}"),
+                            format!("{table}.bulk"),
                             &["POST"],
-                            self.uri(&format!("{table}/bulk/{key}")),
-                            &[label],
+                            self.uri(&format!("{table}/bulk")),
+                            &["bulkMixed"],
                             false,
                             true,
                         ));
                     }
-                }
-                if schema.can_create && schema.can_update && schema.can_delete {
-                    own.push(ep(
-                        format!("{table}.bulk"),
-                        &["POST"],
-                        self.uri(&format!("{table}/bulk")),
-                        &["bulkMixed"],
-                        false,
-                        true,
-                    ));
                 }
             }
             if let Some(needle) = &search {
@@ -203,14 +236,16 @@ impl SchemaTools<'_> {
             }
             actions.insert(name.to_owned(), entry);
         };
-        if schema.can_read {
+        if schema.can_read && self.callable(schema, "list") {
             act("list", json!("GET"), table, None);
+        }
+        if schema.can_read && self.callable(schema, "read") {
             act("read", json!("GET"), &format!("{table}/{{id}}"), None);
         }
-        if schema.can_create {
+        if schema.can_create && self.callable(schema, "create") {
             act("create", json!("POST"), table, None);
         }
-        if schema.can_update {
+        if schema.can_update && self.callable(schema, "update") {
             act(
                 "update",
                 json!(["PUT", "PATCH"]),
@@ -218,32 +253,35 @@ impl SchemaTools<'_> {
                 None,
             );
         }
-        if schema.can_delete {
+        if schema.can_delete && self.callable(schema, "delete") {
             act("delete", json!("DELETE"), &format!("{table}/{{id}}"), None);
         }
-        if schema.can_upsert {
-            act(
-                "upsert",
-                json!("POST"),
-                &format!("{table}/upsert"),
-                Some("Send {\"records\": [...], \"conflict_keys\": [\"col\"]}."),
-            );
-        }
-        if schema.can_update && schema.soft_deletes {
-            act(
-                "restore",
-                json!("POST"),
-                &format!("{table}/{{id}}/restore"),
-                Some("Restores a soft-deleted record."),
-            );
-        }
-        if schema.can_delete {
-            act(
-                "forceDelete",
-                json!("DELETE"),
-                &format!("{table}/{{id}}/force"),
-                Some("Permanently deletes the record, bypassing soft deletes."),
-            );
+        // REST-only actions (no tool exists for them) are not described to an agent.
+        if !self.hide_from_agents {
+            if schema.can_upsert {
+                act(
+                    "upsert",
+                    json!("POST"),
+                    &format!("{table}/upsert"),
+                    Some("Send {\"records\": [...], \"conflict_keys\": [\"col\"]}."),
+                );
+            }
+            if schema.can_update && schema.soft_deletes {
+                act(
+                    "restore",
+                    json!("POST"),
+                    &format!("{table}/{{id}}/restore"),
+                    Some("Restores a soft-deleted record."),
+                );
+            }
+            if schema.can_delete {
+                act(
+                    "forceDelete",
+                    json!("DELETE"),
+                    &format!("{table}/{{id}}/force"),
+                    Some("Permanently deletes the record, bypassing soft deletes."),
+                );
+            }
         }
         if let Some(requested) = args.get("actions").filter(|v| !v.is_null()) {
             let names: Vec<&str> = match requested.as_array() {
@@ -300,20 +338,21 @@ impl SchemaTools<'_> {
 
         let mut includes = Vec::new();
         for (name, rel) in &schema.relations {
+            // A relation to a table the agent may not see is not named at all.
             let target_visible = self
                 .registry
                 .get(&rel.target_table)
                 .ok()
                 .is_some_and(|t| self.visible(t));
-            let mut inc = json!({
+            if !target_visible {
+                continue;
+            }
+            includes.push(json!({
                 "name": name,
                 "kind": relation_kind(rel.kind),
-                "writable": target_visible && matches!(rel.kind, RelationKind::HasMany | RelationKind::MorphHasMany | RelationKind::BelongsToMany),
-            });
-            if target_visible && let Some(map) = inc.as_object_mut() {
-                map.insert("table".to_owned(), json!(rel.target_table));
-            }
-            includes.push(inc);
+                "table": rel.target_table,
+                "writable": matches!(rel.kind, RelationKind::HasMany | RelationKind::MorphHasMany | RelationKind::BelongsToMany),
+            }));
         }
 
         let filters: Vec<Value> = schema
@@ -358,7 +397,11 @@ impl SchemaTools<'_> {
             "includes": includes,
             "auth": {"read": schema.auth_read, "write": schema.auth_write, "permissions": permissions},
         });
-        if let (Some(version), Some(map)) = (&schema.version_column, out.as_object_mut()) {
+        let version = schema
+            .version_column
+            .as_ref()
+            .filter(|v| !schema.is_hidden_column(v));
+        if let (Some(version), Some(map)) = (version, out.as_object_mut()) {
             map.insert(
                 "concurrency".to_owned(),
                 json!({"versionColumn": version, "hint": "Send expected_version in the payload to detect a concurrent change (409)."}),

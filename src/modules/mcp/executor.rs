@@ -21,7 +21,7 @@ use crate::crud::validation::WriteOptions;
 use crate::error::SpApiError;
 use crate::schema::{IdType, TableSchema};
 
-use super::catalog::{SCHEMA_TOOLS, usable_table_name};
+use super::catalog::{SCHEMA_TOOLS, reserved_table_name, usable_table_name};
 use super::schema_tools::SchemaTools;
 use super::settings::McpSettings;
 use super::tool::{McpCaller, ToolAction, ToolError, ToolResult, clip};
@@ -50,6 +50,8 @@ pub struct ToolExecutor<'a, S: RecordStore> {
     record: &'a SpRecordConfig,
     schema_only: bool,
     honour_mcp: bool,
+    /// An in-process caller's tables: the schema tools describe only these.
+    only_tables: Option<Vec<String>>,
 }
 
 impl<'a, S: RecordStore> ToolExecutor<'a, S> {
@@ -66,6 +68,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             record,
             schema_only,
             honour_mcp: true,
+            only_tables: None,
         }
     }
 
@@ -82,7 +85,15 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             record,
             schema_only: false,
             honour_mcp: false,
+            only_tables: None,
         }
+    }
+
+    /// Limits what the schema tools describe to these tables (an agent sees only the
+    /// tables it was handed).
+    pub fn restrict_tables(mut self, tables: Vec<String>) -> Self {
+        self.only_tables = Some(tables);
+        self
     }
 
     fn schema_tools(&self) -> SchemaTools<'_> {
@@ -92,6 +103,9 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             access: self.service.access(),
             mode: self.settings.mode,
             hide_from_agents: self.honour_mcp,
+            read_only: self.settings.read_only,
+            tables: self.only_tables.as_deref(),
+            rpc_prefix: &self.settings.rpc_prefix,
         }
     }
 
@@ -171,7 +185,8 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         if self.honour_mcp && self.settings.read_only && action.changes_data() {
             return Err(ToolError::not_found(name).into());
         }
-        if !usable_table_name(table) {
+        // A table named like a reserved route group is a 404 over REST: no tool either.
+        if !usable_table_name(table) || reserved_table_name(table, &self.settings.rpc_prefix) {
             return Err(ToolError::not_found(name).into());
         }
         // An unknown table, one the registry flags off, and one agents may not see are one
@@ -301,7 +316,42 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             }
             ToolAction::Schema => return Err(ToolError::not_found(name).into()),
         };
+        let envelope = if action.changes_data() {
+            self.bounded_write_envelope(&schema, envelope)
+        } else {
+            envelope
+        };
         Ok(ToolResult::ok(json!({"response": envelope}), envelope))
+    }
+
+    /// A write that has been committed is always reported as a success. When its record
+    /// would not fit in a result, the record is replaced by its key and flagged, so a
+    /// model is never told to "narrow" a change that already happened (and then retries
+    /// it).
+    fn bounded_write_envelope(&self, schema: &TableSchema, envelope: Value) -> Value {
+        let wire = ToolResult::ok(json!({"response": envelope.clone()}), envelope.clone());
+        let size = serde_json::to_vec(&wire.to_wire())
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if size <= self.settings.max_result_bytes {
+            return envelope;
+        }
+        let id = envelope["data"]
+            .get(schema.primary_key.as_str())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut data = Map::new();
+        data.insert(schema.primary_key.clone(), id);
+        let mut meta = Map::new();
+        meta.insert("truncated".to_owned(), Value::Bool(true));
+        meta.insert(
+            "note".to_owned(),
+            Value::String(
+                "The change was applied. The record is too large to return here; read it with select to see fields."
+                    .to_owned(),
+            ),
+        );
+        envelope_with(Value::Object(data), meta)
     }
 
     /// The REST pipeline, mapped to the MCP error codes.
@@ -385,17 +435,27 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             return Ok(());
         }
         let registry = self.service.registry();
-        let wanted: String = pairs
-            .iter()
-            .filter(|(k, _)| matches!(k.as_str(), "select" | "with" | "include"))
-            .map(|(_, v)| v.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
+        // Exact names: the tokens of the include-bearing parameters, and the relation part
+        // of a `relation.column` filter key. A name that merely contains a relation's name
+        // is not that relation.
+        let mut wanted: Vec<&str> = Vec::new();
+        for (key, value) in pairs {
+            if matches!(key.as_str(), "select" | "with" | "include") {
+                wanted.extend(
+                    value
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                        .filter(|t| !t.is_empty()),
+                );
+            }
+            if let Some((relation, _)) = key.split_once('.') {
+                wanted.push(relation);
+            }
+        }
         let used: Vec<&str> = schema
             .relations
             .iter()
             .filter(|(name, rel)| {
-                wanted.contains(name.as_str())
+                wanted.contains(&name.as_str())
                     && registry
                         .get(&rel.target_table)
                         .is_ok_and(|t| t.tenant_column.is_some())
@@ -485,7 +545,7 @@ fn parse_args<'v>(
         .collect();
     if !unknown.is_empty() {
         return Err(Stop::Tool(format!(
-            "Unknown argument(s): {}. Accepted: id, payload, queryParams.",
+            "Unknown argument(s): {}. Accepted: id, payload, queryParams, tenantId.",
             unknown.join(", ")
         )));
     }
@@ -602,7 +662,11 @@ fn limit_to_per_page(pairs: Vec<(String, String)>, max: u32) -> Vec<(String, Str
     out
 }
 
-fn envelope(data: Value, mut meta: Map<String, Value>) -> Value {
+fn envelope(data: Value, meta: Map<String, Value>) -> Value {
+    envelope_with(data, meta)
+}
+
+fn envelope_with(data: Value, mut meta: Map<String, Value>) -> Value {
     meta.insert(
         "timestamp".to_owned(),
         Value::String(laravel::time::Timestamp::now().to_string()),

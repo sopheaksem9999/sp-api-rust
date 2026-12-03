@@ -304,6 +304,10 @@ pub struct SpPermissionsConfig {
 
 /// MCP servers (PHP `config/sp-api-mcp.php` plus `record.mcp.*`). See [`crate::modules::mcp`].
 ///
+/// The schema token is a bearer secret: generate it (for example 32 random bytes, hex
+/// encoded). The endpoint refuses a token shorter than 16 bytes or with fewer than 8
+/// distinct bytes, and throttles failed attempts, but a guessable token is still guessable.
+///
 /// Everything is off or read-only by default: both endpoints are disabled, writes are
 /// removed from the tool list, and (Rust-only hardening, PHP defaults to `all`) only tables
 /// that opt in with `TableSchema::mcp(true)` are visible to agents.
@@ -350,6 +354,15 @@ pub struct SpMcpConfig {
     /// Most rows a `list_*` tool returns per page (Rust-only bound).
     #[env("SP_MCP_MAX_PER_PAGE", default = 100)]
     pub max_per_page: u32,
+    /// Seconds a whole request (a batch) may run before it stops starting new messages
+    /// (Rust-only bound).
+    #[env("SP_MCP_REQUEST_DEADLINE", default = 60)]
+    pub request_deadline_seconds: u64,
+    /// Failed schema-token attempts a minute (all sources together; the endpoint has no
+    /// principal to key on) before the endpoint answers 429 for the rest of the minute;
+    /// `0` is off (Rust-only bound).
+    #[env("SP_MCP_SCHEMA_FAILURE_LIMIT", default = 10)]
+    pub schema_failure_limit: u32,
 }
 
 impl std::fmt::Debug for SpMcpConfig {

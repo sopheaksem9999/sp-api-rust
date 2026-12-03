@@ -36,6 +36,8 @@ pub struct RecordTool<S: RecordStore> {
     principal: Option<AuthenticatedPrincipal>,
     tenant: Option<String>,
     approval: Approval,
+    /// For the schema tools: the only tables they describe.
+    schema_tables: Option<Vec<String>>,
 }
 
 impl<S: RecordStore + 'static> RecordTool<S> {
@@ -45,6 +47,7 @@ impl<S: RecordStore + 'static> RecordTool<S> {
         principal: Option<AuthenticatedPrincipal>,
         tenant: Option<String>,
         approval: Approval,
+        schema_tables: Option<Vec<String>>,
     ) -> Self {
         Self {
             definition,
@@ -52,6 +55,7 @@ impl<S: RecordStore + 'static> RecordTool<S> {
             principal,
             tenant,
             approval,
+            schema_tables,
         }
     }
 
@@ -96,21 +100,47 @@ impl<S: RecordStore + 'static> RecordTool<S> {
         )
     }
 
-    /// What the model sees: compact JSON. A refusal (forbidden, unauthenticated, tenant
+    /// What the model sees: compact JSON. A write that needs approval
+    /// ([`needs_approval`](Self::needs_approval)) is **not run**: it answers that approval is
+    /// required, and the host runs it with [`handle_approved`](Self::handle_approved) once
+    /// a person has said yes (default deny; the PHP package leaves this to the agent
+    /// framework's approval flow, which a Rust host does not have). A refusal (forbidden, unauthenticated, tenant
     /// refused), a failed record operation or an argument of the wrong shape is returned
     /// as `{"error": ...}` so the model can explain or fix it and the run continues.
     /// Nothing unexpected carries its message: a panic is a fixed sentence.
     pub async fn handle(&self, arguments: Value) -> String {
+        if let Some(reason) = self.needs_approval() {
+            return encode(&json!({"error": {
+                "code": "approval_required",
+                "message": format!(
+                    "Approval required: {reason}. The change was not made; a person must approve it first."
+                ),
+            }}));
+        }
+        self.run(arguments).await
+    }
+
+    /// Runs the call after the host has obtained the approval
+    /// [`needs_approval`](Self::needs_approval) asks for. Everything else (permissions,
+    /// tenant, validation) still applies: approval widens nothing.
+    pub async fn handle_approved(&self, arguments: Value) -> String {
+        self.run(arguments).await
+    }
+
+    async fn run(&self, arguments: Value) -> String {
         let arguments = match self.arguments(arguments) {
             Ok(arguments) => arguments,
             Err(message) => return encode(&json!({"error": {"message": message}})),
         };
         let caller = McpCaller::new(self.principal.clone(), self.tenant.clone());
-        let executor = ToolExecutor::in_process(
+        let mut executor = ToolExecutor::in_process(
             &self.shared.service,
             &self.shared.runtime.settings,
             &self.shared.runtime.record,
         );
+        if let Some(tables) = &self.schema_tables {
+            executor = executor.restrict_tables(tables.clone());
+        }
         let outcome = run_guarded(
             &executor,
             &self.definition.name,

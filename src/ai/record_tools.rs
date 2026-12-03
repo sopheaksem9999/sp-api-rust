@@ -52,6 +52,27 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
         &self,
         tables: impl IntoIterator<Item = T>,
     ) -> Result<RecordToolSet<S>, AiError> {
+        let tables = self.checked_tables(tables)?;
+        let catalog = ToolCatalog::new(
+            self.shared.service.registry(),
+            &self.shared.runtime.settings,
+        );
+        let all = catalog.data(Some(false), false);
+        let mut definitions = Vec::new();
+        for table in &tables {
+            for definition in all.iter().filter(|d| d.table.as_deref() == Some(table)) {
+                assert_name(definition)?;
+                definitions.push(definition.clone());
+            }
+        }
+        Ok(RecordToolSet::of(self.shared.clone(), definitions, None))
+    }
+
+    /// The table names, checked: at least one, each registered and usable in a tool name.
+    fn checked_tables<T: AsRef<str>>(
+        &self,
+        tables: impl IntoIterator<Item = T>,
+    ) -> Result<Vec<String>, AiError> {
         let tables: Vec<String> = tables.into_iter().map(|t| t.as_ref().to_owned()).collect();
         if tables.is_empty() {
             return Err(AiError::NoTables);
@@ -65,17 +86,11 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
                     registered: registered.join(", "),
                 });
             }
-        }
-        let catalog = ToolCatalog::new(registry, &self.shared.runtime.settings);
-        let all = catalog.data(Some(false), false);
-        let mut definitions = Vec::new();
-        for table in &tables {
-            for definition in all.iter().filter(|d| d.table.as_deref() == Some(table)) {
-                assert_name(definition)?;
-                definitions.push(definition.clone());
+            if !usable_table_name(table) {
+                return Err(AiError::BadName(table.clone()));
             }
         }
-        Ok(RecordToolSet::of(self.shared.clone(), definitions))
+        Ok(tables)
     }
 
     /// list and read tools only.
@@ -86,8 +101,14 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
         self.for_tables(tables)?.only(&["list", "read"])
     }
 
-    /// The four schema discovery tools (`sp_api_*`): API metadata, never records.
-    pub fn schema(&self) -> Result<RecordToolSet<S>, AiError> {
+    /// The four schema discovery tools (`sp_api_*`): API metadata, never records. They
+    /// describe only the `tables` the agent is handed (and never a table that sets
+    /// `mcp(false)`), so schema discovery cannot reveal tables the agent has no tools for.
+    pub fn schema<T: AsRef<str>>(
+        &self,
+        tables: impl IntoIterator<Item = T>,
+    ) -> Result<RecordToolSet<S>, AiError> {
+        let tables = self.checked_tables(tables)?;
         let catalog = ToolCatalog::new(
             self.shared.service.registry(),
             &self.shared.runtime.settings,
@@ -96,7 +117,11 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
         for definition in &definitions {
             assert_name(definition)?;
         }
-        Ok(RecordToolSet::of(self.shared.clone(), definitions))
+        Ok(RecordToolSet::of(
+            self.shared.clone(),
+            definitions,
+            Some(tables),
+        ))
     }
 }
 
@@ -124,6 +149,7 @@ pub struct RecordToolSet<S: RecordStore> {
     approval: Approval,
     principal: Option<AuthenticatedPrincipal>,
     tenant: Option<String>,
+    schema_tables: Option<Vec<String>>,
 }
 
 impl<S: RecordStore> Clone for RecordToolSet<S> {
@@ -134,18 +160,24 @@ impl<S: RecordStore> Clone for RecordToolSet<S> {
             approval: self.approval.clone(),
             principal: self.principal.clone(),
             tenant: self.tenant.clone(),
+            schema_tables: self.schema_tables.clone(),
         }
     }
 }
 
 impl<S: RecordStore + 'static> RecordToolSet<S> {
-    pub(crate) fn of(shared: Arc<Shared<S>>, definitions: Vec<ToolDefinition>) -> Self {
+    pub(crate) fn of(
+        shared: Arc<Shared<S>>,
+        definitions: Vec<ToolDefinition>,
+        schema_tables: Option<Vec<String>>,
+    ) -> Self {
         Self {
             shared,
             definitions,
             approval: Approval::Default,
             principal: None,
             tenant: None,
+            schema_tables,
         }
     }
 
@@ -253,6 +285,7 @@ impl<S: RecordStore + 'static> RecordToolSet<S> {
                     self.principal.clone(),
                     self.tenant.clone(),
                     self.approval.clone(),
+                    self.schema_tables.clone(),
                 )
             })
             .collect()

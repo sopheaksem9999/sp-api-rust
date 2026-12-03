@@ -30,6 +30,12 @@ pub fn usable_table_name(table: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Whether the REST layer reserves this table name for a route group (`docs`, `mcp`, the
+/// RPC prefix): it answers 404 for such a table, so there is no tool for it either.
+pub fn reserved_table_name(table: &str, rpc_prefix: &str) -> bool {
+    crate::http::router::is_reserved(table, rpc_prefix)
+}
+
 /// The tool catalog over a registry.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolCatalog<'a> {
@@ -146,7 +152,9 @@ impl<'a> ToolCatalog<'a> {
         let mode = self.settings.mode;
         let mut tools = Vec::new();
         for schema in self.registry.tables() {
-            if !usable_table_name(&schema.name) {
+            if !usable_table_name(&schema.name)
+                || reserved_table_name(&schema.name, &self.settings.rpc_prefix)
+            {
                 continue;
             }
             let expose = |action: &str| !honour_exposure || mode.allows(schema, action);
@@ -180,7 +188,10 @@ impl<'a> ToolCatalog<'a> {
         }
         self.registry
             .tables()
-            .filter(|t| usable_table_name(&t.name))
+            .filter(|t| {
+                usable_table_name(&t.name)
+                    && !reserved_table_name(&t.name, &self.settings.rpc_prefix)
+            })
             .filter(|t| !honour_exposure || self.settings.mode.visible(t))
             .map(|t| {
                 json!({
@@ -265,6 +276,16 @@ fn data_output() -> Value {
     })
 }
 
+/// The assertion every data tool accepts: it must equal the tenant the request resolved,
+/// and can never choose one.
+fn tenant_schema() -> Value {
+    json!({
+        "type": "string",
+        "maxLength": 128,
+        "description": "Optional assertion of the tenant you expect. It must match the tenant of the authenticated request; it can never select another tenant.",
+    })
+}
+
 fn id_schema() -> Value {
     json!({"type": ["string", "integer"], "maxLength": 128})
 }
@@ -277,11 +298,14 @@ fn list_tool(table: &str) -> ToolDefinition {
         &format!("List records from {table}"),
         json!({
             "type": "object",
-            "properties": {"queryParams": {
-                "type": "object",
-                "description": QUERY_PARAMS_LIST,
-                "additionalProperties": true,
-            }},
+            "properties": {
+                "queryParams": {
+                    "type": "object",
+                    "description": QUERY_PARAMS_LIST,
+                    "additionalProperties": true,
+                },
+                "tenantId": tenant_schema(),
+            },
             "additionalProperties": false,
         }),
         data_output(),
@@ -299,6 +323,7 @@ fn read_tool(table: &str) -> ToolDefinition {
             "properties": {
                 "id": id_schema(),
                 "queryParams": {"type": "object", "description": "Query parameters (e.g., select)", "additionalProperties": true},
+                "tenantId": tenant_schema(),
             },
             "required": ["id"],
             "additionalProperties": false,
@@ -308,6 +333,8 @@ fn read_tool(table: &str) -> ToolDefinition {
         Some(table),
     )
 }
+
+const UPDATE_HINT: &str = " Only the keys sent in payload change; omitted fields keep their values (a partial update, though it is sent as PUT). There is no If-Match header over MCP: to detect a concurrent change on a table with a version column, send the version you read as expected_version in the payload (a stale one is a 409 conflict).";
 
 const UNKNOWN_FIELD_HINT: &str = " Every payload key must be a real column or relationship alias from sp_api_get_endpoint (fields[]/includes[]): an invented or misspelled key is rejected with an error naming it, not silently dropped.";
 
@@ -332,6 +359,7 @@ fn create_tool(schema: &TableSchema) -> ToolDefinition {
             "properties": {
                 "payload": {"type": "object", "additionalProperties": true},
                 "queryParams": {"type": "object", "additionalProperties": true},
+                "tenantId": tenant_schema(),
             },
             "required": ["payload"],
             "additionalProperties": false,
@@ -347,7 +375,7 @@ fn update_tool(schema: &TableSchema) -> ToolDefinition {
     define(
         &format!("update_{table}"),
         &format!(
-            "Update an existing record in {table}.{}{UNKNOWN_FIELD_HINT}",
+            "Update an existing record in {table}.{UPDATE_HINT}{}{UNKNOWN_FIELD_HINT}",
             relation_hint(schema)
         ),
         json!({
@@ -356,6 +384,7 @@ fn update_tool(schema: &TableSchema) -> ToolDefinition {
                 "id": id_schema(),
                 "payload": {"type": "object", "additionalProperties": true},
                 "queryParams": {"type": "object", "additionalProperties": true},
+                "tenantId": tenant_schema(),
             },
             "required": ["id", "payload"],
             "additionalProperties": false,
@@ -375,6 +404,7 @@ fn delete_tool(table: &str) -> ToolDefinition {
             "properties": {
                 "id": id_schema(),
                 "queryParams": {"type": "object", "additionalProperties": true},
+                "tenantId": tenant_schema(),
             },
             "required": ["id"],
             "additionalProperties": false,

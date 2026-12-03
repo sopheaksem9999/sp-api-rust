@@ -15,6 +15,25 @@ use super::tool::McpPrincipal;
 /// The schema token must be at least this many bytes, or the endpoint refuses everyone.
 pub const MIN_SCHEMA_TOKEN_LEN: usize = 16;
 
+/// ... and contain at least this many distinct bytes, which turns away `aaaa...` and
+/// `abab...` (length alone is not entropy).
+pub const MIN_SCHEMA_TOKEN_DISTINCT: usize = 8;
+
+fn token_is_strong_enough(token: &str) -> bool {
+    if token.len() < MIN_SCHEMA_TOKEN_LEN {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0;
+    for byte in token.bytes() {
+        if !seen[usize::from(byte)] {
+            seen[usize::from(byte)] = true;
+            distinct += 1;
+        }
+    }
+    distinct >= MIN_SCHEMA_TOKEN_DISTINCT
+}
+
 /// Which tables agents see (PHP `record.mcp.mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExposureMode {
@@ -72,6 +91,13 @@ pub struct McpSettings {
     pub max_result_bytes: usize,
     pub tool_timeout: Duration,
     pub max_per_page: u32,
+    /// How long a request (a batch) may keep starting new messages.
+    pub request_deadline: Duration,
+    /// Failed schema-token attempts a minute before a lockout; `0` is off.
+    pub schema_failure_limit: u32,
+    /// The record API's RPC prefix: a table named like a reserved route group is not an
+    /// MCP table (REST answers 404 for it).
+    pub rpc_prefix: String,
     schema_token: Option<String>,
 }
 
@@ -103,6 +129,9 @@ impl Default for McpSettings {
             max_result_bytes: 1_048_576,
             tool_timeout: Duration::from_secs(30),
             max_per_page: 100,
+            request_deadline: Duration::from_secs(60),
+            schema_failure_limit: 10,
+            rpc_prefix: "rpc".to_owned(),
             schema_token: None,
         }
     }
@@ -123,6 +152,9 @@ impl McpSettings {
             max_result_bytes: usize::try_from(config.max_result_bytes).unwrap_or(1_048_576),
             tool_timeout: Duration::from_secs(config.tool_timeout_seconds.max(1)),
             max_per_page: config.max_per_page.max(1),
+            request_deadline: Duration::from_secs(config.request_deadline_seconds.max(1)),
+            schema_failure_limit: config.schema_failure_limit,
+            rpc_prefix: "rpc".to_owned(),
             schema_token: config.schema_token.clone(),
         }
     }
@@ -137,8 +169,8 @@ impl McpSettings {
     /// [`MIN_SCHEMA_TOKEN_LEN`] bytes.
     pub fn schema_token_usable(&self) -> bool {
         self.schema_token
-            .as_ref()
-            .is_some_and(|t| t.len() >= MIN_SCHEMA_TOKEN_LEN)
+            .as_deref()
+            .is_some_and(token_is_strong_enough)
     }
 
     /// Constant-time check of the bearer token against the configured one. Fails closed
@@ -148,7 +180,7 @@ impl McpSettings {
         let (Some(expected), Some(given)) = (self.schema_token.as_deref(), bearer) else {
             return false;
         };
-        if expected.len() < MIN_SCHEMA_TOKEN_LEN || given.is_empty() {
+        if !token_is_strong_enough(expected) || given.is_empty() {
             return false;
         }
         let a = Sha256::digest(expected.as_bytes());
@@ -166,18 +198,47 @@ impl McpSettings {
     }
 }
 
-/// A fixed-window limiter per key (PHP `ThrottleMcpPrincipal`, in process).
+/// A fixed-window limiter per key (PHP `ThrottleMcpPrincipal`, in process). Memory is
+/// bounded: at most [`Self::MAX_TRACKED_KEYS`] keys are held. When the map is full the
+/// expired keys are swept (at most once per window, so a flood cannot make every call a
+/// full scan); if it is still full, a key that is not tracked yet is refused until the
+/// window turns, rather than evicting someone's counter or growing without bound.
 #[derive(Debug, Default)]
 pub struct McpRateLimiter {
-    windows: Mutex<HashMap<String, (Instant, u32)>>,
+    state: Mutex<LimiterState>,
 }
 
-const MAX_TRACKED_KEYS: usize = 10_000;
+#[derive(Debug, Default)]
+struct LimiterState {
+    windows: HashMap<String, (Instant, u32)>,
+    last_sweep: Option<Instant>,
+    sweeps: usize,
+}
+
 const WINDOW: Duration = Duration::from_secs(60);
 
 impl McpRateLimiter {
+    pub const MAX_TRACKED_KEYS: usize = 10_000;
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LimiterState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Keys currently tracked.
+    pub fn tracked(&self) -> usize {
+        self.lock().windows.len()
+    }
+
+    /// Full sweeps made so far (a test and diagnostics hook).
+    pub fn sweeps(&self) -> usize {
+        self.lock().sweeps
     }
 
     /// Counts `n` messages for `key`; `Err(seconds)` when the minute's budget is spent.
@@ -187,14 +248,27 @@ impl McpRateLimiter {
             return Ok(());
         }
         let now = Instant::now();
-        let mut windows = match self.windows.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if windows.len() >= MAX_TRACKED_KEYS {
-            windows.retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
+        let mut state = self.lock();
+        if !state.windows.contains_key(key) && state.windows.len() >= Self::MAX_TRACKED_KEYS {
+            let due = state
+                .last_sweep
+                .is_none_or(|at| now.duration_since(at) >= WINDOW);
+            if due {
+                state
+                    .windows
+                    .retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
+                state.last_sweep = Some(now);
+                state.sweeps += 1;
+            }
+            if state.windows.len() >= Self::MAX_TRACKED_KEYS {
+                let left = state
+                    .last_sweep
+                    .map(|at| WINDOW.saturating_sub(now.duration_since(at)).as_secs())
+                    .unwrap_or(1);
+                return Err(left.max(1));
+            }
         }
-        let slot = windows.entry(key.to_owned()).or_insert((now, 0));
+        let slot = state.windows.entry(key.to_owned()).or_insert((now, 0));
         if now.duration_since(slot.0) >= WINDOW {
             *slot = (now, 0);
         }
@@ -204,5 +278,60 @@ impl McpRateLimiter {
         }
         slot.1 += n;
         Ok(())
+    }
+}
+
+/// Failed schema-token attempts, counted across every source (the schema endpoint has no
+/// principal, and a client address is not trustworthy behind a proxy). After `limit`
+/// failures in a window the endpoint answers 429 for the rest of it, whoever asks: a
+/// guesser is slowed to `limit` guesses a minute, at the price of the endpoint (metadata
+/// only) being unavailable to its legitimate users while someone is guessing.
+#[derive(Debug, Default)]
+pub struct FailureThrottle {
+    state: Mutex<(Option<Instant>, u32)>,
+}
+
+impl FailureThrottle {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<Instant>, u32)> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// `Err(seconds)` while locked out.
+    pub fn check(&self, limit: u32) -> Result<(), u64> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut state = self.lock();
+        match state.0 {
+            Some(start) if now.duration_since(start) < WINDOW => {
+                if state.1 >= limit {
+                    Err(WINDOW
+                        .saturating_sub(now.duration_since(start))
+                        .as_secs()
+                        .max(1))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => {
+                *state = (None, 0);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn record_failure(&self) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        match state.0 {
+            Some(start) if now.duration_since(start) < WINDOW => {
+                state.1 = state.1.saturating_add(1);
+            }
+            _ => *state = (Some(now), 1),
+        }
     }
 }

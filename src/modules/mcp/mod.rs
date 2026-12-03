@@ -29,8 +29,11 @@ pub mod settings;
 pub mod stdio;
 pub mod tool;
 
-pub use catalog::{SCHEMA_TOOLS, ToolCatalog, usable_table_name};
+pub use catalog::{SCHEMA_TOOLS, ToolCatalog, reserved_table_name, usable_table_name};
 pub use executor::ToolExecutor;
 pub use server::{McpOutcome, McpRuntime, McpServer};
-pub use settings::{ExposureMode, MIN_SCHEMA_TOKEN_LEN, McpRateLimiter, McpSettings};
+pub use settings::{
+    ExposureMode, FailureThrottle, MIN_SCHEMA_TOKEN_DISTINCT, MIN_SCHEMA_TOKEN_LEN, McpRateLimiter,
+    McpSettings,
+};
 pub use tool::{McpCaller, McpPrincipal, ToolAction, ToolDefinition, ToolError, ToolResult};
