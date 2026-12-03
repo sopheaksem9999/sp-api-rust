@@ -227,12 +227,18 @@ impl ApiClientExportService {
         for mut parsed in requests {
             let tag = parsed.tag.clone();
             let is_rpc = tag.starts_with("RPC");
-            // Two operations with one summary in one folder would share a file/name.
-            let taken = names_in_folder.entry(tag.clone()).or_default();
-            if !taken.insert(parsed.request.name.clone()) {
+            // Two operations with one summary in one folder would share a file/name. Names
+            // are compared the way the file system sees them: sanitised, lower-cased, and per
+            // *sanitised* folder (tags `A/B` and `A_B` are one directory).
+            let taken = names_in_folder
+                .entry(fs::sanitize_file_name(&tag).to_lowercase())
+                .or_default();
+            let key = |name: &str| fs::sanitize_file_name(name).to_lowercase();
+            if !taken.insert(key(&parsed.request.name)) {
                 let mut n = 2;
-                let base = parsed.request.name.clone();
-                while !taken.insert(format!("{base} ({n})")) {
+                // Short enough that the file-name cap never cuts the suffix off.
+                let base: String = parsed.request.name.chars().take(100).collect();
+                while !taken.insert(key(&format!("{base} ({n})"))) {
                     n += 1;
                 }
                 parsed.request.name = format!("{base} ({n})");

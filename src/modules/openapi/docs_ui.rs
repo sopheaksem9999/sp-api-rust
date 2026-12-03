@@ -429,15 +429,8 @@ impl DocsService {
                 &escape_html(&format!("{} - API Docs", s.app_name)),
             )
             .replace("{{NONCE}}", &escape_html(nonce));
-        let script_origin = Url::parse(&s.scalar_url)
-            .ok()
-            .filter(|u| matches!(u.scheme(), "https" | "http"))
-            .map(|u| u.origin().ascii_serialization())
-            .filter(|o| o != "null")
-            .map(|o| format!(" {o}"))
-            .unwrap_or_default();
         let csp = format!(
-            "default-src 'none'; script-src 'nonce-{nonce}'{script_origin}; style-src 'self' 'unsafe-inline'; \
+            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; worker-src blob:; \
 frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         );
@@ -518,7 +511,7 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         let expired = limiter
             .window_start
             .is_none_or(|start| now.duration_since(start) >= RATE_WINDOW);
-        if expired || limiter.counts.len() > MAX_TRACKED_CLIENTS {
+        if expired {
             limiter.window_start = Some(now);
             limiter.counts.clear();
         }
@@ -528,6 +521,14 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                 .as_secs()
                 .max(1)
         });
+        if !limiter.counts.contains_key(client_key) && limiter.counts.len() >= MAX_TRACKED_CLIENTS {
+            // Full table: refuse unseen clients until the window ends. Evicting or resetting
+            // would let someone presenting many distinct keys wipe a victim's counter and
+            // brute-force the upstream login.
+            let mut failure = LoginFailure::new(429, "Too many login attempts");
+            failure.retry_after_seconds = Some(retry);
+            return Err(failure);
+        }
         let count = limiter.counts.entry(client_key.to_owned()).or_insert(0);
         *count += 1;
         if *count > limit {

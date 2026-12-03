@@ -83,7 +83,9 @@
                     spec: spec,
                     theme: 'default', layout: 'modern', title: 'API Documentation',
                     hideClientButton: false, showSidebar: true, operationTitleSource: 'summary',
-                    persistAuth: false, telemetry: false, withDefaultFonts: false,
+                    persistAuth: false, telemetry: false,
+                    // Never route Try-It through Scalar's hosted proxy (it would see Bearer tokens).
+                    proxyUrl: '', withDefaultFonts: false,
                     documentDownloadType: 'both', orderRequiredPropertiesFirst: true,
                 };
                 try {

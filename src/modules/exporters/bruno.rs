@@ -33,7 +33,7 @@ impl ApiClientEmitter for BrunoEmitter {
         force: bool,
     ) -> Self::Output {
         let mut files = BTreeMap::new();
-        let has = |path: &str| existing.is_some_and(|e| e.contains_key(path));
+        let has = |path: &str| has_path(existing, path);
 
         let bruno_json = serde_json::to_string_pretty(&json!({
             "version": "1",
@@ -61,7 +61,10 @@ impl ApiClientEmitter for BrunoEmitter {
         for folder in &result.folders {
             for (index, request) in folder.requests.iter().enumerate() {
                 let path = Self::request_path(&folder.name, &request.name);
-                if force || result.should_regenerate_tag(&folder.name) || !has(&path) {
+                if force
+                    || result.should_regenerate_tag(&folder.name)
+                    || !self.is_existing(existing, &folder.name, &request.name)
+                {
                     files.insert(
                         path,
                         render_request(request, index + 1, &result.access_token_key),
@@ -89,14 +92,30 @@ impl ApiClientEmitter for BrunoEmitter {
         let Some(existing) = existing else {
             return false;
         };
-        // The file is the unit on disk: a file at the request's path is "there" whatever it
-        // calls itself, so a hand-renamed request is skipped rather than overwritten.
-        existing.contains_key(&Self::request_path(folder, name))
-            || self
-                .extract_request_names(Some(existing))
-                .iter()
-                .any(|n| n == name)
+        // A file at the request's path is "there" whatever it calls itself (case-insensitive:
+        // macOS/Windows see one file), so a hand-renamed request is skipped, not overwritten.
+        if has_path(Some(existing), &Self::request_path(folder, name)) {
+            return true;
+        }
+        // Or the request lives under another file name in the same folder. PHP looked at the
+        // whole collection, which also hid a same-named request of another table (a request
+        // that was never written); here the match is folder-scoped.
+        let dir = format!("{}/", sanitize_file_name(folder).to_lowercase());
+        existing.iter().any(|(path, content)| {
+            path.to_lowercase().starts_with(&dir)
+                && request_name_of(content).is_some_and(|n| n == name)
+        })
     }
+}
+
+/// Case-insensitive path membership.
+fn has_path(existing: Option<&BTreeMap<String, String>>, path: &str) -> bool {
+    existing.is_some_and(|e| {
+        e.contains_key(path) || {
+            let wanted = path.to_lowercase();
+            e.keys().any(|k| k.to_lowercase() == wanted)
+        }
+    })
 }
 
 /// `name:` of the first `meta` block line (PHP: the first `name:` line).

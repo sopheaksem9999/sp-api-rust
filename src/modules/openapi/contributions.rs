@@ -365,8 +365,9 @@ pub(super) fn validate_local_refs(
             for (key, nested) in map {
                 if key == "$ref"
                     && let Some(reference) = nested.as_str()
-                    && reference.starts_with("#/components/")
                 {
+                    // Only local component references: a file:// or http(s):// `$ref` would be
+                    // resolved by downstream tooling (typegen, importers, Scalar).
                     assert_component_exists(reference, &format!("{source}.{key}"), root)?;
                 }
                 validate_local_refs(nested, root, &format!("{source}.{key}"))?;

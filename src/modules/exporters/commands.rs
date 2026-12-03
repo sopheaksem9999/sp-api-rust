@@ -11,7 +11,7 @@ use laravel::console::{Console, clap};
 use laravel::container::Inject;
 use serde_json::Value;
 
-use super::fs::{load_existing_directory, write_files, write_single_file};
+use super::fs::{load_existing_directory, write_files_guarded, write_single_file};
 use super::{
     ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportResult, ExportSettings,
     PostmanEmitter,
@@ -114,7 +114,17 @@ pub(crate) struct Options {
 pub(crate) trait Collection: ApiClientEmitter {
     const NAME: &'static str;
     fn load(&self, path: &Path) -> Result<Option<Self::Existing>, String>;
-    fn write(&self, path: &Path, output: &Self::Output) -> Result<(), String>;
+    fn write(
+        &self,
+        path: &Path,
+        output: &Self::Output,
+        result: &ExportResult,
+        force: bool,
+    ) -> Result<(), String>;
+    /// True when writing `output` would change nothing (so the file is not rewritten).
+    fn unchanged(&self, _existing: Option<&Self::Existing>, _output: &Self::Output) -> bool {
+        false
+    }
 }
 
 impl Collection for BrunoEmitter {
@@ -134,10 +144,31 @@ impl Collection for BrunoEmitter {
         Ok((!files.is_empty()).then_some(files))
     }
 
-    fn write(&self, path: &Path, output: &Self::Output) -> Result<(), String> {
-        write_files(path, output)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+    fn write(
+        &self,
+        path: &Path,
+        output: &Self::Output,
+        result: &ExportResult,
+        force: bool,
+    ) -> Result<(), String> {
+        // Only regenerated folders (or --force) may replace a file; everything else is
+        // create-only, so a file that appeared since it was read is never overwritten. The
+        // environment file is the one exception: it is topped up in place.
+        let replaceable: BTreeSet<String> = result
+            .folders
+            .iter()
+            .filter(|f| result.should_regenerate_tag(&f.name))
+            .flat_map(|f| {
+                f.requests
+                    .iter()
+                    .map(|r| BrunoEmitter::request_path(&f.name, &r.name))
+            })
+            .collect();
+        write_files_guarded(path, output, |relative| {
+            force || relative == "environments/Local.bru" || replaceable.contains(relative)
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -168,7 +199,17 @@ impl Collection for PostmanEmitter {
         }
     }
 
-    fn write(&self, path: &Path, output: &Self::Output) -> Result<(), String> {
+    fn unchanged(&self, existing: Option<&Self::Existing>, output: &Self::Output) -> bool {
+        existing == Some(output)
+    }
+
+    fn write(
+        &self,
+        path: &Path,
+        output: &Self::Output,
+        _result: &ExportResult,
+        _force: bool,
+    ) -> Result<(), String> {
         let json = serde_json::to_string_pretty(output).map_err(|e| e.to_string())?;
         write_single_file(path, json.as_bytes()).map_err(|e| e.to_string())
     }
@@ -249,7 +290,12 @@ pub(crate) fn run<E: Collection>(
     if options.dry_run {
         return 0;
     }
-    if let Err(message) = emitter.write(&path, &rendered) {
+    if emitter.unchanged(existing.as_ref(), &rendered) {
+        console.line("");
+        console.line("Nothing to change.");
+        return 0;
+    }
+    if let Err(message) = emitter.write(&path, &rendered, &result, options.force) {
         console.error(format!("Failed to write {} collection: {message}", E::NAME));
         return 1;
     }

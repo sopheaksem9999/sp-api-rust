@@ -670,6 +670,9 @@ Unknown payload fields answer `422`. `If-Match` guards tables with a version col
             && let Some(Value::String(t)) = schema.get("type").cloned()
         {
             schema["type"] = json!([t, "null"]);
+            // 3.1 expresses nullability in the type array; the PHP contract (3.0.3) used
+            // `nullable`. Keep both so 3.0-style readers still see the flag.
+            schema["nullable"] = json!(true);
         }
         schema
     }

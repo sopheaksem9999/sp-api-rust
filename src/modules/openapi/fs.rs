@@ -36,7 +36,10 @@ pub fn sanitize_file_name(name: &str) -> String {
     let mut out: String = name
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if c.is_control()
+                || is_format_char(c)
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
                 '_'
             } else {
                 c
@@ -58,7 +61,41 @@ pub fn sanitize_file_name(name: &str) -> String {
         out.pop();
         out.push('_');
     }
+    if is_reserved_device_name(&out) {
+        out.insert(0, '_');
+    }
     out
+}
+
+/// Unicode format characters (bidi overrides and isolates, zero-width, BOM, soft hyphen,
+/// line/paragraph separators): invisible, and they let a file name read as something else.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`, with or without an extension (Windows
+/// treats `nul.txt` as the device too), in any case.
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
 }
 
 fn safe_component(component: &str) -> bool {
@@ -66,8 +103,11 @@ fn safe_component(component: &str) -> bool {
         && component != "."
         && component != ".."
         && !component.starts_with('.')
+        && !is_reserved_device_name(component)
         && !component.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            c.is_control()
+                || is_format_char(c)
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
 }
 
@@ -116,23 +156,47 @@ fn ensure_no_symlinks(root: &Path, path: &Path) -> Result<(), ExportError> {
     Ok(())
 }
 
+fn make_dirs(dir: &Path) -> Result<(), ExportError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| io_err("could not create directory", &e))
+}
+
 /// Creates `dir` (and parents) below `root`, one level at a time, refusing symlinks.
 fn create_dirs(root: &Path, dir: &Path) -> Result<(), ExportError> {
     ensure_no_symlinks(root, dir)?;
-    fs::create_dir_all(dir).map_err(|e| io_err("could not create directory", &e))?;
+    make_dirs(dir)?;
     ensure_no_symlinks(root, dir)
 }
 
 /// Writes `bytes` to `path` atomically (temporary file in the same directory, then rename).
-/// An existing target must be a regular file.
+/// An existing target must be a regular file and keeps its permissions; a new file is
+/// created `0644` (never wider, whatever the umask).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
+    write_atomic_with(path, bytes, true).map(|_| ())
+}
+
+/// `replace == false`: the file is only created when nothing (in any letter case) is at
+/// `path`; `Ok(false)` means it already existed and was left alone.
+fn write_atomic_with(path: &Path, bytes: &[u8], replace: bool) -> Result<bool, ExportError> {
+    let existing = fs::symlink_metadata(path).ok();
+    if let Some(meta) = &existing
         && !meta.file_type().is_file()
     {
         return Err(ExportError::UnsafePath(format!(
             "{} is not a regular file",
             path.display()
         )));
+    }
+    if !replace && (existing.is_some() || exists_ignoring_case(path)) {
+        return Ok(false);
     }
     let parent = path
         .parent()
@@ -141,18 +205,55 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| ExportError::UnsafePath(path.display().to_string()))?;
-    let temp = parent.join(format!(".{file_name}.{}.tmp", laravel::str::uuid()));
+    // Keep the temporary name well below NAME_MAX whatever the target's length in bytes.
+    let temp = parent.join(format!(
+        ".{}.{}.tmp",
+        truncate_bytes(file_name, 80),
+        laravel::str::uuid()
+    ));
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        let mut file = options
             .open(&temp)
             .map_err(|e| io_err("could not create file", &e))?;
         file.write_all(bytes)
             .map_err(|e| io_err("could not write file", &e))?;
         file.sync_all()
             .map_err(|e| io_err("could not write file", &e))?;
-        fs::rename(&temp, path).map_err(|e| io_err("could not replace file", &e))
+        drop(file);
+        if replace {
+            if let Some(meta) = &existing {
+                let _ = fs::set_permissions(&temp, meta.permissions());
+            }
+            fs::rename(&temp, path).map_err(|e| io_err("could not replace file", &e))?;
+            return Ok(true);
+        }
+        // Exclusive create: a hard link fails when something appeared at `path` meanwhile.
+        match fs::hard_link(&temp, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp);
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temp);
+                Ok(false)
+            }
+            Err(_) => {
+                // No hard links here: last check, then rename.
+                if fs::symlink_metadata(path).is_ok() || exists_ignoring_case(path) {
+                    let _ = fs::remove_file(&temp);
+                    return Ok(false);
+                }
+                fs::rename(&temp, path).map_err(|e| io_err("could not create file", &e))?;
+                Ok(true)
+            }
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -160,11 +261,45 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
     result
 }
 
+fn truncate_bytes(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// True when the directory of `path` holds an entry whose name equals the file name of
+/// `path` in any letter case (macOS and Windows file systems treat those as one file).
+fn exists_ignoring_case(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    let wanted = name.to_lowercase();
+    fs::read_dir(parent).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().to_lowercase() == wanted)
+    })
+}
+
 /// Writes `files` (`relative path -> content`) below `root`. Every path is validated before
 /// anything is written; returns the written relative paths, in order.
 pub fn write_files(
     root: &Path,
     files: &BTreeMap<String, String>,
+) -> Result<Vec<String>, ExportError> {
+    write_files_guarded(root, files, |_| true)
+}
+
+/// Like [`write_files`], but a path for which `may_replace` is false is only ever created:
+/// when anything is already there (checked case-insensitively and again at the moment of
+/// writing) it is left untouched and not reported as written.
+pub fn write_files_guarded(
+    root: &Path,
+    files: &BTreeMap<String, String>,
+    may_replace: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>, ExportError> {
     let mut planned = Vec::with_capacity(files.len());
     for relative in files.keys() {
@@ -180,8 +315,9 @@ pub fn write_files(
             create_dirs(root, parent)?;
         }
         ensure_no_symlinks(root, &path)?;
-        write_atomic(&path, files[&relative].as_bytes())?;
-        written.push(relative);
+        if write_atomic_with(&path, files[&relative].as_bytes(), may_replace(&relative))? {
+            written.push(relative);
+        }
     }
     Ok(written)
 }
@@ -192,7 +328,7 @@ pub fn write_single_file(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| io_err("could not create directory", &e))?;
+        make_dirs(parent)?;
     }
     write_atomic(path, bytes)
 }
@@ -227,14 +363,21 @@ pub fn load_existing_directory(root: &Path) -> BTreeMap<String, String> {
                 if name != "node_modules" {
                     stack.push((entry.path(), relative));
                 }
-            } else if file_type.is_file()
-                && (name.ends_with(".bru") || name == "bruno.json")
-                && files.len() < MAX_EXISTING_FILES
-                && entry
-                    .metadata()
-                    .is_ok_and(|m| m.len() <= MAX_EXISTING_BYTES)
-                && let Ok(content) = fs::read_to_string(entry.path())
-            {
+            } else if file_type.is_file() && (name.ends_with(".bru") || name == "bruno.json") {
+                // A file that cannot be read back (too large, not UTF-8, past the cap) still
+                // *exists*: it is recorded with empty content so it is skipped, never
+                // regenerated over.
+                let content = if files.len() < MAX_EXISTING_FILES
+                    && entry
+                        .metadata()
+                        .is_ok_and(|m| m.len() <= MAX_EXISTING_BYTES)
+                {
+                    fs::read(entry.path())
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 files.insert(relative, content);
             }
         }

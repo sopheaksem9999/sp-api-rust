@@ -345,6 +345,16 @@ async fn openapi_json_describes_the_live_routes_and_behaviour() {
         json!(["number", "null"])
     );
     assert_eq!(read["properties"]["price"]["format"], "decimal");
+    assert_eq!(
+        read["properties"]["price"]["nullable"], true,
+        "3.0-style readers keep the flag"
+    );
+    assert!(read["properties"]["name"].get("nullable").is_none());
+    assert_eq!(
+        read["properties"]["price"]["nullable"], true,
+        "3.0-style readers (Dart typegen) keep the flag"
+    );
+    assert!(read["properties"]["name"].get("nullable").is_none());
     assert_eq!(read["required"], json!(["name"]));
     assert!(
         read["properties"].get("created_at").is_none()
@@ -953,8 +963,14 @@ mod scalar {
         );
         assert!(page.html.contains("nonce=\"abc123nonce\""));
         assert!(
+            page.csp.contains("script-src 'nonce-abc123nonce';"),
+            "{}",
             page.csp
-                .contains("script-src 'nonce-abc123nonce' https://cdn.jsdelivr.net")
+        );
+        assert!(!page.csp.contains("jsdelivr"), "no CDN origin in the CSP");
+        assert!(
+            page.html.contains("proxyUrl: ''"),
+            "Scalar's hosted proxy is disabled"
         );
         assert!(
             page.csp.contains("default-src 'none'") && page.csp.contains("frame-ancestors 'none'")
@@ -2264,5 +2280,369 @@ mod exporters {
         .assert_failed();
         // And no `.tmp` leftovers anywhere.
         assert!(walk(&tmp.0).iter().all(|p| !p.contains(".tmp")));
+    }
+}
+
+#[cfg(feature = "openapi")]
+mod review_fixes_a {
+    use super::*;
+    use sp_api_rust::modules::openapi::docs_ui::{DocsService, DocsSettings, FakeLoginSender};
+    use sp_api_rust::security::StaticResolver;
+
+    #[laravel::test]
+    async fn filling_the_rate_limiter_does_not_reset_other_clients_counters() {
+        let sender = FakeLoginSender::new();
+        let resolver = StaticResolver::new();
+        resolver.set("api.example.com", &["93.184.216.34"]);
+        let svc = DocsService::new(DocsSettings {
+            app_url: "https://api.example.com".to_owned(),
+            login_rate_limit_per_minute: 2,
+            ..DocsSettings::default()
+        })
+        .with_sender(Arc::new(sender.clone()))
+        .with_resolver(Arc::new(resolver));
+        let body = json!({"username": "a", "password": "b"});
+        for _ in 0..2 {
+            sender.push_response(401, "{}");
+            assert_eq!(svc.login(&body, "victim").await.unwrap_err().status, 401);
+        }
+        assert_eq!(svc.login(&body, "victim").await.unwrap_err().status, 429);
+        // An attacker presenting many distinct client keys must not reset the victim's window.
+        for i in 0..10_050 {
+            sender.push_response(401, "{}");
+            let _ = svc.login(&body, &format!("attacker-{i}")).await;
+        }
+        assert_eq!(
+            svc.login(&body, "victim").await.unwrap_err().status,
+            429,
+            "counter survived"
+        );
+    }
+
+    #[laravel::test]
+    async fn contributions_reject_non_local_refs() {
+        for bad in [
+            "http://internal/x.json#/a",
+            "file:///etc/passwd",
+            "other.json#/a",
+            "#/paths/~1x",
+        ] {
+            let app = build_app(
+                move |reg| {
+                    reg.register_table(products());
+                    let mut contributions = OpenApiContributions::default();
+                    contributions
+                        .components
+                        .entry("schemas".into())
+                        .or_default()
+                        .insert("Bad".into(), json!({"$ref": bad}));
+                    reg.openapi_contributions(contributions);
+                },
+                |_| {},
+            );
+            app.get("/api/v1/docs/openapi.json")
+                .await
+                .assert_status(500);
+        }
+    }
+}
+
+#[cfg(feature = "exporters")]
+mod review_fixes_b {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    use super::*;
+    use sp_api_rust::modules::exporters::fs::{
+        confined_path, load_existing_directory, sanitize_file_name, write_atomic,
+        write_files_guarded,
+    };
+    use sp_api_rust::modules::exporters::{
+        ApiClientEmitter, ApiClientExportService, BrunoEmitter, ExportSettings,
+    };
+    use sp_api_rust::modules::openapi::OpenApiService;
+
+    struct Tmp(std::path::PathBuf);
+    impl Tmp {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("sp-fixb-{}", laravel::str::uuid()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p.canonicalize().unwrap())
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app() -> Application {
+        build_app(
+            |reg| {
+                reg.register_table(products());
+                reg.register_table(reviews());
+            },
+            |_| {},
+        )
+    }
+
+    fn service(rpc_names: &[(&str, &str)]) -> OpenApiService {
+        let mut rpc = SpApiRegistry::default();
+        for (name, description) in rpc_names {
+            rpc.register_global_fn(
+                *name,
+                RpcFunction::new(|_| async { Ok(json!(1)) }).description(*description),
+            );
+        }
+        let mut registry = sp_api_rust::schema::TableRegistry::default();
+        registry.register_table(products());
+        OpenApiService::new(
+            registry,
+            rpc.rpc_registry().clone(),
+            Default::default(),
+            OpenApiSettings::default(),
+        )
+    }
+
+    fn build(
+        svc: &OpenApiService,
+        existing: Option<&BTreeMap<String, String>>,
+    ) -> (
+        sp_api_rust::modules::exporters::ExportResult,
+        BTreeMap<String, String>,
+    ) {
+        let spec = svc.generate().unwrap();
+        let settings = ExportSettings::new(
+            "Shop",
+            "https://api.example.com",
+            "api/v1",
+            "/v1/auth/login",
+            "access_token",
+        );
+        let result =
+            ApiClientExportService::new(settings).build(&spec, existing, None, &BrunoEmitter);
+        let files = BrunoEmitter.render(&result, existing, false);
+        (result, files)
+    }
+
+    #[laravel::test]
+    async fn unreadable_existing_files_are_skipped_never_overwritten() {
+        let tmp = Tmp::new();
+        let dir = tmp.0.join("bruno");
+        let folder = dir.join("Products");
+        fs::create_dir_all(&folder).unwrap();
+        let latin1: Vec<u8> = b"meta {\n  name: List Products\n}\n\xe9 hand edit\n".to_vec();
+        fs::write(folder.join("List Products.bru"), &latin1).unwrap();
+        let big = vec![b'x'; 3 * 1024 * 1024];
+        fs::write(folder.join("Get Products.bru"), &big).unwrap();
+        // They are seen as existing even though they cannot be read back.
+        let loaded = load_existing_directory(&dir);
+        assert!(
+            loaded.contains_key("Products/List Products.bru")
+                && loaded.contains_key("Products/Get Products.bru")
+        );
+        app()
+            .command(&format!(
+                "sp-api-rust:export-bruno --output {}",
+                dir.display()
+            ))
+            .await
+            .assert_successful();
+        assert_eq!(fs::read(folder.join("List Products.bru")).unwrap(), latin1);
+        assert_eq!(fs::read(folder.join("Get Products.bru")).unwrap(), big);
+    }
+
+    #[test]
+    fn create_only_writes_never_replace_whatever_is_there_in_any_letter_case() {
+        let tmp = Tmp::new();
+        let root = tmp.0.join("out");
+        fs::create_dir_all(root.join("Products")).unwrap();
+        fs::write(root.join("Products/list products.bru"), "mine").unwrap();
+        fs::write(root.join("Products/Get Products.bru"), "mine too").unwrap();
+        let mut files = BTreeMap::new();
+        for name in [
+            "Products/List Products.bru",
+            "Products/Get Products.bru",
+            "Products/New.bru",
+            "Products/Forced.bru",
+        ] {
+            files.insert(name.to_owned(), "generated".to_owned());
+        }
+        fs::write(root.join("Products/Forced.bru"), "old").unwrap();
+        let written = write_files_guarded(&root, &files, |p| p == "Products/Forced.bru").unwrap();
+        assert_eq!(
+            written,
+            vec![
+                "Products/Forced.bru".to_owned(),
+                "Products/New.bru".to_owned()
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Products/list products.bru")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Products/Get Products.bru")).unwrap(),
+            "mine too"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Products/Forced.bru")).unwrap(),
+            "generated"
+        );
+        let names: Vec<String> = fs::read_dir(root.join("Products"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_lowercase())
+            .collect();
+        assert_eq!(
+            names.iter().filter(|n| *n == "list products.bru").count(),
+            1,
+            "no case-variant twin: {names:?}"
+        );
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn colliding_sanitised_names_get_stable_suffixes_and_no_request_is_lost() {
+        let svc = service(&[
+            ("a", "A/B"),
+            ("b", "A_B"),
+            ("c", "a_b"),
+            ("d", &"x".repeat(130)),
+            ("e", &"x".repeat(125)),
+        ]);
+        let (result, files) = build(&svc, None);
+        let requests: usize = result.folders.iter().map(|f| f.requests.len()).sum();
+        let rpc_files = files.keys().filter(|k| k.starts_with("RPC")).count();
+        let rpc_requests: usize = result
+            .folders
+            .iter()
+            .filter(|f| f.name.starts_with("RPC"))
+            .map(|f| f.requests.len())
+            .sum();
+        assert_eq!(rpc_files, rpc_requests, "one file per request");
+        assert!(requests >= rpc_requests);
+        assert_eq!(
+            result.added.len(),
+            requests,
+            "the report counts every request once"
+        );
+        // Same input, same names.
+        assert_eq!(files, build(&svc, None).1);
+        let lower: std::collections::BTreeSet<String> =
+            files.keys().map(|k| k.to_lowercase()).collect();
+        assert_eq!(lower.len(), files.len(), "no two files differ only by case");
+    }
+
+    #[test]
+    fn bruno_classification_is_folder_scoped_and_matches_what_is_written() {
+        let svc = service(&[]);
+        let (_, all) = build(&svc, None);
+        let mut disk: BTreeMap<String, String> = all.clone();
+        disk.remove("Products/List Products.bru");
+        // Same name in another folder does not count; the request is added and written.
+        disk.insert(
+            "Elsewhere/Whatever.bru".to_owned(),
+            "meta {\n  name: List Products\n}\n".to_owned(),
+        );
+        let (result, out) = build(&svc, Some(&disk));
+        assert!(
+            result.added.contains(&"List Products".to_owned()),
+            "{:?}",
+            result.added
+        );
+        assert!(out.contains_key("Products/List Products.bru"));
+        // Renamed file inside the same folder: skipped, and not written either.
+        disk.remove("Elsewhere/Whatever.bru");
+        disk.insert(
+            "Products/Mine.bru".to_owned(),
+            "meta {\n  name: List Products\n}\n".to_owned(),
+        );
+        let (result, out) = build(&svc, Some(&disk));
+        assert!(result.skipped.contains(&"List Products".to_owned()));
+        assert!(
+            !out.contains_key("Products/List Products.bru"),
+            "skipped means untouched and not recreated"
+        );
+        // Case-only difference of the path counts as existing.
+        disk.remove("Products/Mine.bru");
+        disk.insert("products/list products.bru".to_owned(), "hand".to_owned());
+        let (result, out) = build(&svc, Some(&disk));
+        assert!(result.skipped.contains(&"List Products".to_owned()));
+        assert!(!out.contains_key("Products/List Products.bru"));
+    }
+
+    #[test]
+    fn windows_device_names_and_bidi_controls_are_neutralised() {
+        for name in [
+            "CON", "con", "NUL", "aux", "COM1", "lpt9", "nul.txt", "Prn.bru",
+        ] {
+            let clean = sanitize_file_name(name);
+            assert!(clean.starts_with('_'), "{name} -> {clean}");
+            assert!(
+                confined_path(std::path::Path::new("/tmp/r"), &format!("{name}/x.bru")).is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(sanitize_file_name("COM10"), "COM10");
+        assert_eq!(sanitize_file_name("console"), "console");
+        let spoof = sanitize_file_name("List\u{202e}ur.bru\u{200b}\u{feff}");
+        assert!(
+            !spoof
+                .chars()
+                .any(|c| matches!(c, '\u{202e}' | '\u{200b}' | '\u{feff}')),
+            "{spoof}"
+        );
+        assert!(confined_path(std::path::Path::new("/tmp/r"), "a\u{202e}b/x.bru").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modes_are_kept_on_replace_and_never_wider_than_0644_on_create() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Tmp::new();
+        let private = tmp.0.join("private.bru");
+        fs::write(&private, "old").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&private, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let fresh = tmp.0.join("fresh.bru");
+        write_atomic(&fresh, b"x").unwrap();
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o022,
+            0
+        );
+        assert!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777 <= 0o644);
+    }
+
+    #[laravel::test]
+    async fn an_all_skipped_postman_run_leaves_the_file_byte_identical() {
+        let tmp = Tmp::new();
+        let file = tmp.0.join("collection.json");
+        let app = app();
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {}",
+            file.display()
+        ))
+        .await
+        .assert_successful();
+        // Re-save it the way a user's editor might: compact JSON, different key order of nothing.
+        let value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let compact = serde_json::to_string(&value).unwrap();
+        fs::write(&file, &compact).unwrap();
+        app.command(&format!(
+            "sp-api-rust:export-postman --output {}",
+            file.display()
+        ))
+        .await
+        .assert_successful();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            compact,
+            "nothing to add: not rewritten"
+        );
     }
 }
