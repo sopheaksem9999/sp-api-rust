@@ -456,6 +456,9 @@ pub struct CacheKeySpec<'a> {
     pub authenticated: bool,
     /// The caller's own-records restrictions, one `table.column=principal` token each.
     pub own_scopes: Vec<String>,
+    /// Whether the cursor options ignore a `page` parameter (the list key drops it then, so
+    /// it must depend on this).
+    pub ignore_page_param: bool,
     /// Other tables the result reads (includes, relation filters).
     pub dependencies: Vec<&'a TableSchema>,
 }
@@ -623,6 +626,9 @@ impl QueryCacheService {
     }
 
     async fn bump(&self, key: &str) {
+        if !self.config.enabled {
+            return;
+        }
         // Seed first so a missing counter jumps to a fresh seed instead of starting at 1.
         let bumped = match self.store.add(key, counter_seed(), NAMESPACE_TTL).await {
             Ok(_) => self.store.increment(key, NAMESPACE_TTL).await.is_ok(),
@@ -635,8 +641,10 @@ impl QueryCacheService {
     }
 
     /// Invalidates every cached read of `table`, in every tenant (PHP `invalidateTable`).
-    /// Runs even while the cache is disabled, so toggling it (or a rolling deploy with the
-    /// cache on in other instances) never leaves stale entries behind.
+    /// Does nothing while the cache is disabled (PHP parity, and a default deployment pays no
+    /// store call per write). After switching the cache on against a shared store that other
+    /// instances wrote to while it was off, flush the namespaces (or wait out the TTL):
+    /// entries stored before the toggle can be stale.
     pub async fn invalidate_table(&self, table: &str) {
         self.bump(&self.namespace_key(table, None)).await;
     }
@@ -719,6 +727,7 @@ impl QueryCacheService {
             "authenticated": spec.authenticated,
             "own": spec.own_scopes,
             "params": params,
+            "ignore_page_param": spec.ignore_page_param,
             "namespaces": namespaces,
             "schemas": schemas,
         })
@@ -853,7 +862,7 @@ impl InvalidateRecordCacheListener {
 
     /// Handles a transaction's events, bumping each namespace once.
     pub async fn handle_all(&self, events: &[RecordEvent]) {
-        if events.is_empty() {
+        if !self.cache.is_enabled() || events.is_empty() {
             return;
         }
         let mut targets: BTreeSet<(String, Option<String>)> = BTreeSet::new();

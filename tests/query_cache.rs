@@ -938,14 +938,7 @@ async fn disabled_cache_reads_through_and_stores_nothing() {
     list(&h, &[], &a).await;
     seed(&h, "A", "u1", "Bolt").await;
     assert_eq!(list(&h, &[], &a).await.0, ["Acme", "Bolt"]);
-    // Reads store no entry; only invalidation counters (see the next test) may exist.
-    assert!(
-        h.cache_store
-            .values()
-            .iter()
-            .all(|v| v.parse::<i64>().is_ok()),
-        "a disabled cache stores no entry"
-    );
+    assert!(h.cache_store.values().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1257,41 +1250,64 @@ async fn oversized_queries_bypass_the_cache() {
 }
 
 #[tokio::test]
-async fn a_disabled_cache_still_bumps_so_other_instances_do_not_serve_stale_entries() {
+async fn a_disabled_cache_makes_no_store_calls_on_write_and_runs_the_sink_inline() {
     let shared = MemoryQueryCacheStore::new();
-    let rows = InMemoryRecordStore::new();
-    let on = RecordService::new(rows.clone(), registry())
-        .with_query_cache(QueryCacheService::new(enabled_config(), shared.clone()));
-    let off = RecordService::new(rows, registry())
-        .with_query_cache(QueryCacheService::new(SpCacheConfig::default(), shared));
-    let a = writer();
-    let read = |service: &RecordService<InMemoryRecordStore>| {
-        let service = service.clone();
-        let a = a.clone();
+    let fired = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&fired);
+    let service = RecordService::new(InMemoryRecordStore::new(), registry())
+        .with_query_cache(QueryCacheService::new(
+            SpCacheConfig::default(),
+            shared.clone(),
+        ))
+        .with_event_sink(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+    // No spawn-capable runtime needed and nothing deferred: the sink has run when create returns.
+    service
+        .create("customers", json!({"name": "Acme"}), &seed_opts("A", "u1"))
+        .await
+        .expect("create");
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert!(
+        shared.values().is_empty(),
+        "a disabled cache touches the store never"
+    );
+}
+
+#[tokio::test]
+async fn the_key_depends_on_the_ignore_page_option() {
+    let h = harness();
+    seed(&h, "A", "u1", "Acme").await;
+    let a = http(Some("A"), Some("u1"));
+    let with = |ignore: bool| ListOptions {
+        cursor: sp_api_rust::query::cursor::CursorOptions {
+            ignore_page_param: ignore,
+            ..Default::default()
+        },
+        ..ListOptions::default()
+    };
+    let run = |ignore: bool| {
+        let (h, a) = (&h, a.clone());
         async move {
-            names(
-                &service
-                    .list_cached(
-                        "customers",
-                        &[],
-                        &a,
-                        &ListOptions::default(),
-                        &CacheRequestContext::new(),
-                    )
-                    .await
-                    .expect("list")
-                    .rows,
-            )
+            let ctx = CacheRequestContext::new();
+            let r = h
+                .cached
+                .list_cached("customers", &[("page", "2")], &a, &with(ignore), &ctx)
+                .await;
+            (r.is_ok(), ctx.stats().hits)
         }
     };
-    off.create("customers", json!({"name": "Acme"}), &seed_opts("A", "u1"))
+    assert_eq!(run(true).await, (true, 0));
+    assert_eq!(run(true).await, (true, 1));
+    // Without the option `page` is refused, and must never be answered from the entry above.
+    assert!(!run(false).await.0);
+    // The page-less read under the other option set is a different key.
+    let ctx = CacheRequestContext::new();
+    h.cached
+        .list_cached("customers", &[], &a, &with(false), &ctx)
         .await
-        .expect("create");
-    assert_eq!(read(&on).await, ["Acme"]);
-    off.create("customers", json!({"name": "Bolt"}), &seed_opts("A", "u1"))
-        .await
-        .expect("create");
-    assert_eq!(read(&on).await, ["Acme", "Bolt"]);
+        .expect("list");
+    assert_eq!(ctx.stats().hits, 0);
 }
 
 #[tokio::test]

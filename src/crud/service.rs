@@ -1197,6 +1197,7 @@ impl<S: RecordStore> RecordService<S> {
                     tenant_id: opts.tenant_id.as_deref(),
                     authenticated: opts.actor_id.is_some(),
                     own_scopes: own_scope_tokens(scopes.iter()),
+                    ignore_page_param: list_opts.cursor.ignore_page_param,
                     dependencies: self.cache_dependencies(&schema, &plan.list_query.select),
                 };
                 match query_cache.key(ctx, &spec).await {
@@ -1305,6 +1306,7 @@ impl<S: RecordStore> RecordService<S> {
             tenant_id: opts.tenant_id.as_deref(),
             authenticated: opts.actor_id.is_some(),
             own_scopes: own_scope_tokens(scope.iter()),
+            ignore_page_param: false,
             dependencies: Vec::new(),
         };
         let key = query_cache.key(ctx, &spec).await;
@@ -2489,7 +2491,7 @@ impl<S: RecordStore> RecordService<S> {
         Ok(())
     }
 
-    /// After a commit: the query cache is invalidated first (awaited, so the response that
+    /// After a commit (cache enabled only; otherwise the sink runs inline): the query cache is invalidated first (awaited, so the response that
     /// reports the write never races a stale read), then the event sink runs.
     ///
     /// With a query cache this runs detached ([`crate::cache::run_detached`]): the commit is
@@ -2497,7 +2499,12 @@ impl<S: RecordStore> RecordService<S> {
     /// skip the invalidation or the sink. A failing or panicking invalidation never stops the
     /// sink.
     async fn emit_events(&self, events: Vec<RecordEvent>) {
-        let Some(listener) = self.cache_listener.clone() else {
+        let listener = self.cache_listener.clone().filter(|_| {
+            self.query_cache
+                .as_ref()
+                .is_some_and(QueryCacheService::is_enabled)
+        });
+        let Some(listener) = listener else {
             if let Some(ref sink) = self.event_sink {
                 for ev in events {
                     sink(ev);
