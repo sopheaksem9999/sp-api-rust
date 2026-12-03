@@ -793,3 +793,71 @@ fn relation_search_without_a_registry_fails_closed() {
         .is_some()
     );
 }
+
+#[test]
+fn postgres_search_numbers_placeholders_across_direct_and_relation_columns() {
+    use sp_api_rust::auth::own_records::{OwnRecordsScope, OwnRecordsScopes};
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        TableSchema::new("orders")
+            .tenant("tenant_id")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("tenant_id", ColumnType::String))
+            .column(ColumnDef::new("customer_id", ColumnType::Integer))
+            .column(ColumnDef::new("status", ColumnType::String))
+            .searchable(["status", "customer.name", "customer.email"])
+            .relation(RelationDef::new(
+                "customer",
+                RelationKind::BelongsTo,
+                "customers",
+                "customer_id",
+                "id",
+            )),
+    );
+    registry.register_table(
+        TableSchema::new("customers")
+            .tenant("tenant_id")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("tenant_id", ColumnType::String))
+            .column(ColumnDef::new("name", ColumnType::String))
+            .column(ColumnDef::new("email", ColumnType::String)),
+    );
+    let mut scopes = OwnRecordsScopes::default();
+    scopes.insert(OwnRecordsScope::new(
+        "customers",
+        "owner_id",
+        "u-1",
+        Some(ColumnType::String),
+    ));
+    let orders = registry.get("orders").unwrap();
+    for (search, s) in [(Some("x"), None), (None, Some("x"))] {
+        let c = SearchSpec::compile_search_scoped(
+            search,
+            s,
+            orders,
+            Some(&registry),
+            DbDialect::Postgres,
+            true,
+            Some("t-1"),
+            Some(&scopes),
+        )
+        .unwrap()
+        .unwrap();
+        let n = c.binds.len();
+        // Placeholders are exactly $1..=$n, each used once, in bind order.
+        for i in 1..=n {
+            assert!(c.sql.contains(&format!("${i}")), "missing ${i}: {}", c.sql);
+        }
+        assert!(!c.sql.contains(&format!("${}", n + 1)), "{}", c.sql);
+        // Each relation EXISTS carries its own tenant and owner binds.
+        assert_eq!(c.sql.matches("_rel_customer.tenant_id = $").count(), 2);
+        assert_eq!(c.sql.matches("_rel_customer.owner_id = $").count(), 2);
+        let owners = c
+            .binds
+            .iter()
+            .filter(|b| **b == BindValue::String("u-1".to_owned()))
+            .count();
+        assert_eq!(owners, 2);
+    }
+}
