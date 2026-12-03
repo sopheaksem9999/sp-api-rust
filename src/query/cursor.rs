@@ -149,6 +149,13 @@ pub struct CursorPaginator;
 
 impl CursorPaginator {
     /// Compile composite keyset `WHERE`, `ORDER BY`, and `LIMIT` (`per_page + 1`) for `query`.
+    ///
+    /// The order is `(cursor_column, pk)` in `sort.order` (flipped when reading backwards), with
+    /// `NULL` as the largest value: last ascending, first descending, on every dialect (the
+    /// PostgreSQL default and the in-memory store's order). The `WHERE` is NULL-aware to match: a
+    /// token whose value is `null` continues through the remaining `NULL` rows by primary key and
+    /// then (descending) into the values; an ascending read from a value continues into the
+    /// `NULL` rows. A `NULL` is never bound (`col > NULL` would end paging).
     #[allow(clippy::result_large_err)]
     pub fn compile_keyset(
         query: &CursorQuery,
@@ -161,16 +168,10 @@ impl CursorPaginator {
             (SortOrder::Asc, false) | (SortOrder::Desc, true)
         );
         let op = if effective_asc { ">" } else { "<" };
-        let dir_sql = if effective_asc { "ASC" } else { "DESC" };
 
         let cursor_col = &query.cursor_column;
         let pk = &schema.primary_key;
-
-        let order_by = if cursor_col == pk {
-            format!("{pk} {dir_sql}")
-        } else {
-            format!("{cursor_col} {dir_sql}, {pk} {dir_sql}")
-        };
+        let order_by = keyset_order_by(cursor_col, effective_asc, schema, dialect);
 
         let where_clause = match &query.cursor {
             Some(tok) => {
@@ -188,15 +189,38 @@ impl CursorPaginator {
                         sql: format!("{pk} {op} {p1}"),
                         binds: vec![bind],
                     })
+                } else if tok.val.is_null() {
+                    let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk))?;
+                    let p1 = placeholder(dialect, 1);
+                    let sql = if effective_asc {
+                        // NULLs are last: only the NULL rows after the cursor's key remain.
+                        format!("({cursor_col} IS NULL AND {pk} > {p1})")
+                    } else {
+                        // NULLs are first: the NULL rows after the key, then every value.
+                        format!(
+                            "({cursor_col} IS NOT NULL OR ({cursor_col} IS NULL AND {pk} < {p1}))"
+                        )
+                    };
+                    Some(CompiledWhere {
+                        sql,
+                        binds: vec![pk_bind],
+                    })
                 } else {
                     let col_bind = cursor_value_bind(&tok.val, column_type(schema, cursor_col))?;
                     let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk))?;
                     let p1 = placeholder(dialect, 1);
                     let p2 = placeholder(dialect, 2);
                     let p3 = placeholder(dialect, 3);
+                    // Ascending, the NULL rows come after every value; descending they came
+                    // before the cursor, and `<` already excludes them.
+                    let nulls_after = if effective_asc && column_nullable(schema, cursor_col) {
+                        format!(" OR {cursor_col} IS NULL")
+                    } else {
+                        String::new()
+                    };
                     Some(CompiledWhere {
                         sql: format!(
-                            "({cursor_col} {op} {p1} OR ({cursor_col} = {p2} AND {pk} {op} {p3}))"
+                            "({cursor_col} {op} {p1} OR ({cursor_col} = {p2} AND {pk} {op} {p3}){nulls_after})"
                         ),
                         binds: vec![col_bind.clone(), col_bind, pk_bind],
                     })
@@ -232,24 +256,20 @@ impl CursorPaginator {
         query: &CursorQuery,
         sort: &SortSpec,
         schema: &TableSchema,
+        dialect: DbDialect,
         total: Option<u64>,
     ) -> Result<Option<CursorSqlPlan>, SpApiError> {
         let Some(last_page_size) = last_page_size(query, total) else {
             return Ok(None);
         };
 
-        let dir_sql = if sort.order == SortOrder::Asc {
-            "DESC"
-        } else {
-            "ASC"
-        };
-        let cursor_col = &query.cursor_column;
-        let pk = &schema.primary_key;
-        let order_by = if cursor_col == pk {
-            format!("{pk} {dir_sql}")
-        } else {
-            format!("{cursor_col} {dir_sql}, {pk} {dir_sql}")
-        };
+        // The list read from its end: the reverse of `sort.order`, NULL placement included.
+        let order_by = keyset_order_by(
+            &query.cursor_column,
+            sort.order == SortOrder::Desc,
+            schema,
+            dialect,
+        );
         let limit = u32::try_from(last_page_size.saturating_add(1)).unwrap_or(u32::MAX);
         Ok(Some(CursorSqlPlan {
             where_clause: None,
@@ -341,6 +361,41 @@ fn last_page_size(query: &CursorQuery, total: Option<u64>) -> Option<u64> {
 /// PHP reads backwards only when a cursor is present and `direction=prev`.
 pub(crate) fn reads_backwards(query: &CursorQuery) -> bool {
     query.cursor.is_some() && query.direction == CursorDirection::Prev
+}
+
+/// `ORDER BY` of the keyset: `(cursor_col, pk)`, ascending or descending, `NULL` largest.
+fn keyset_order_by(
+    cursor_col: &str,
+    asc: bool,
+    schema: &TableSchema,
+    dialect: DbDialect,
+) -> String {
+    let pk = &schema.primary_key;
+    let dir = if asc { "ASC" } else { "DESC" };
+    if cursor_col == pk {
+        return format!("{pk} {dir}");
+    }
+    let col_order = if !column_nullable(schema, cursor_col) {
+        format!("{cursor_col} {dir}")
+    } else {
+        match dialect {
+            // PostgreSQL already sorts NULL as the largest value.
+            DbDialect::Postgres => format!("{cursor_col} {dir}"),
+            // SQLite (3.30+) sorts NULL smallest by default but supports `NULLS FIRST/LAST`.
+            DbDialect::Sqlite => {
+                let nulls = if asc { "LAST" } else { "FIRST" };
+                format!("{cursor_col} {dir} NULLS {nulls}")
+            }
+            // MySQL/MariaDB sort NULL smallest and have no `NULLS LAST`: order by `IS NULL` first.
+            DbDialect::Mysql => format!("{cursor_col} IS NULL {dir}, {cursor_col} {dir}"),
+        }
+    };
+    format!("{col_order}, {pk} {dir}")
+}
+
+/// Whether `column` may hold `NULL` (an undeclared column is assumed nullable).
+fn column_nullable(schema: &TableSchema, column: &str) -> bool {
+    schema.columns.get(column).is_none_or(|c| c.nullable)
 }
 
 fn placeholder(dialect: DbDialect, index: usize) -> String {

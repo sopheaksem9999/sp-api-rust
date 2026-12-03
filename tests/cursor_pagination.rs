@@ -307,25 +307,26 @@ fn page_of(
     schema: &TableSchema,
     total: u64,
 ) -> sp_api_rust::query::cursor::CursorPage {
-    let boundary_rows = CursorPaginator::compile_last_boundary(q, sort, schema, Some(total))
-        .unwrap()
-        .map(|plan| {
-            let mut bq = q.clone();
-            bq.cursor = None;
-            bq.direction = CursorDirection::Next;
-            bq.per_page = plan.limit;
-            let rev = SortSpec {
-                column: sort.column.clone(),
-                order: if sort.order == SortOrder::Asc {
-                    SortOrder::Desc
-                } else {
-                    SortOrder::Asc
-                },
-            };
-            let mut rows = simulate_fetch(dataset, &bq, &rev, &schema.primary_key);
-            rows.truncate(plan.limit as usize);
-            rows
-        });
+    let boundary_rows =
+        CursorPaginator::compile_last_boundary(q, sort, schema, DbDialect::Postgres, Some(total))
+            .unwrap()
+            .map(|plan| {
+                let mut bq = q.clone();
+                bq.cursor = None;
+                bq.direction = CursorDirection::Next;
+                bq.per_page = plan.limit;
+                let rev = SortSpec {
+                    column: sort.column.clone(),
+                    order: if sort.order == SortOrder::Asc {
+                        SortOrder::Desc
+                    } else {
+                        SortOrder::Asc
+                    },
+                };
+                let mut rows = simulate_fetch(dataset, &bq, &rev, &schema.primary_key);
+                rows.truncate(plan.limit as usize);
+                rows
+            });
     CursorPaginator::paginate_rows(
         simulate_fetch(dataset, q, sort, &schema.primary_key),
         boundary_rows.as_deref(),
@@ -346,9 +347,10 @@ fn cursor_meta_php_parity_keys_and_last_cursor_opens_last_page() {
     let q1 = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
 
     // Boundary plan: list read from its end, last_page_size (5 % 2 = 1) + 1 rows.
-    let boundary_plan = CursorPaginator::compile_last_boundary(&q1, &sort, &schema, Some(5))
-        .unwrap()
-        .expect("total > per_page needs a boundary read");
+    let boundary_plan =
+        CursorPaginator::compile_last_boundary(&q1, &sort, &schema, DbDialect::Postgres, Some(5))
+            .unwrap()
+            .expect("total > per_page needs a boundary read");
     assert_eq!(boundary_plan.order_by, "created_at ASC, id ASC");
     assert_eq!(boundary_plan.limit, 2);
     let mut bq = q1.clone();
@@ -416,12 +418,12 @@ fn compile_last_boundary_is_none_when_total_unknown_or_fits_one_page() {
     let opts = CursorOptions::default();
     let q = parse_cursor_params(&[("per_page", "5")], &sort, &schema, &opts).unwrap();
     assert!(
-        CursorPaginator::compile_last_boundary(&q, &sort, &schema, Some(5))
+        CursorPaginator::compile_last_boundary(&q, &sort, &schema, DbDialect::Postgres, Some(5))
             .unwrap()
             .is_none()
     );
     assert!(
-        CursorPaginator::compile_last_boundary(&q, &sort, &schema, None)
+        CursorPaginator::compile_last_boundary(&q, &sort, &schema, DbDialect::Postgres, None)
             .unwrap()
             .is_none()
     );
@@ -433,14 +435,14 @@ fn compile_last_boundary_is_none_when_total_unknown_or_fits_one_page() {
     )
     .unwrap();
     assert!(
-        CursorPaginator::compile_last_boundary(&q2, &sort, &schema, Some(5))
+        CursorPaginator::compile_last_boundary(&q2, &sort, &schema, DbDialect::Postgres, Some(5))
             .unwrap()
             .is_none()
     );
     // total divisible by per_page: last page holds a full page.
     let q3 = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
     assert_eq!(
-        CursorPaginator::compile_last_boundary(&q3, &sort, &schema, Some(4))
+        CursorPaginator::compile_last_boundary(&q3, &sort, &schema, DbDialect::Postgres, Some(4))
             .unwrap()
             .unwrap()
             .limit,
@@ -478,7 +480,8 @@ fn prev_without_cursor_reads_forward_like_php() {
     .unwrap();
     // PHP only reads backwards when a cursor is present.
     let plan = CursorPaginator::compile_keyset(&q, &sort, &schema, DbDialect::Sqlite).unwrap();
-    assert_eq!(plan.order_by, "created_at DESC, id DESC");
+    // `created_at` is nullable: SQLite is told to sort NULL first descending (SPAPI-68).
+    assert_eq!(plan.order_by, "created_at DESC NULLS FIRST, id DESC");
     let dataset = five_rows();
     let page = page_of(&dataset, &q, &sort, &schema, 5);
     let ids: Vec<i64> = page
@@ -586,10 +589,11 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
     .unwrap();
     let plan_prev =
         CursorPaginator::compile_keyset(&q_prev, &sort, &schema, DbDialect::Sqlite).unwrap();
-    assert_eq!(plan_prev.order_by, "created_at ASC, id ASC");
+    // Reading backwards is ascending: NULL rows come after every value (SPAPI-68).
+    assert_eq!(plan_prev.order_by, "created_at ASC NULLS LAST, id ASC");
     assert_eq!(
         plan_prev.where_clause.unwrap().sql,
-        "(created_at > ? OR (created_at = ? AND id > ?))"
+        "(created_at > ? OR (created_at = ? AND id > ?) OR created_at IS NULL)"
     );
 
     let page_prev = page_of(&dataset, &q_prev, &sort, &schema, 5);
@@ -692,7 +696,7 @@ fn paginate_query_combines_filters_and_keyset_with_postgres_reindexing() {
     let wc = plan.where_clause.expect("combined WHERE expected");
     assert_eq!(
         wc.sql,
-        "amount > $1 AND (created_at > $2 OR (created_at = $3 AND id > $4))"
+        "amount > $1 AND (created_at > $2 OR (created_at = $3 AND id > $4) OR created_at IS NULL)"
     );
     assert_eq!(
         wc.binds,
@@ -723,9 +727,10 @@ fn boundary_for_asc_sort_opens_last_page() {
     let opts = CursorOptions::default();
     let dataset = five_rows();
     let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
-    let plan = CursorPaginator::compile_last_boundary(&q, &sort, &schema, Some(5))
-        .unwrap()
-        .unwrap();
+    let plan =
+        CursorPaginator::compile_last_boundary(&q, &sort, &schema, DbDialect::Postgres, Some(5))
+            .unwrap()
+            .unwrap();
     assert_eq!(plan.order_by, "created_at DESC, id DESC");
     assert_eq!(plan.limit, 2);
 
@@ -755,9 +760,10 @@ fn boundary_with_cursor_column_equal_to_primary_key() {
     let dataset = five_rows();
     let q = parse_cursor_params(&[("per_page", "2")], &sort, &schema, &opts).unwrap();
     assert_eq!(q.cursor_column, "id");
-    let plan = CursorPaginator::compile_last_boundary(&q, &sort, &schema, Some(5))
-        .unwrap()
-        .unwrap();
+    let plan =
+        CursorPaginator::compile_last_boundary(&q, &sort, &schema, DbDialect::Postgres, Some(5))
+            .unwrap()
+            .unwrap();
     assert_eq!(plan.order_by, "id ASC");
 
     let page1 = page_of(&dataset, &q, &sort, &schema, 5);
@@ -867,4 +873,289 @@ fn cursor_zero_in_any_digit_form_is_the_first_page_with_no_keyset_where() {
     // Not a zero: still decoded as a token (and rejected when malformed).
     let err = parse_cursor_params(&[("cursor", "01")], &sort, &schema, &opts).unwrap_err();
     assert_eq!(err.status_code(), 422);
+}
+
+// ---------------------------------------------------------------------------
+// SPAPI-68: NULL cursor values. The keyset treats NULL as the largest value (PostgreSQL's
+// default order, and the in-memory store's): last ascending, first descending.
+// ---------------------------------------------------------------------------
+
+fn nullable_schema() -> TableSchema {
+    TableSchema::new("invoices")
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("amount", ColumnType::Decimal))
+        .column(ColumnDef::new("code", ColumnType::String).nullable(false))
+}
+
+fn keyset_query(
+    col: &str,
+    val: serde_json::Value,
+    id: i64,
+    direction: CursorDirection,
+) -> sp_api_rust::query::cursor::CursorQuery {
+    sp_api_rust::query::cursor::CursorQuery {
+        cursor: Some(CursorToken {
+            col: col.to_owned(),
+            val,
+            id: json!(id),
+        }),
+        direction,
+        cursor_column: col.to_owned(),
+        per_page: 2,
+        include_total: false,
+    }
+}
+
+fn sort_by(col: &str, order: SortOrder) -> SortSpec {
+    SortSpec {
+        column: col.to_owned(),
+        order,
+    }
+}
+
+#[test]
+fn keyset_after_a_null_cursor_value_is_null_aware() {
+    let schema = nullable_schema();
+    // (sort order, direction) -> effective order: asc reads NULLs last, desc reads them first.
+    let after_null_asc = "(amount IS NULL AND id > $1)";
+    let after_null_desc = "(amount IS NOT NULL OR (amount IS NULL AND id < $1))";
+    for (order, direction, want) in [
+        (SortOrder::Asc, CursorDirection::Next, after_null_asc),
+        (SortOrder::Desc, CursorDirection::Prev, after_null_asc),
+        (SortOrder::Desc, CursorDirection::Next, after_null_desc),
+        (SortOrder::Asc, CursorDirection::Prev, after_null_desc),
+    ] {
+        let q = keyset_query("amount", serde_json::Value::Null, 3, direction);
+        let plan = CursorPaginator::compile_keyset(
+            &q,
+            &sort_by("amount", order),
+            &schema,
+            DbDialect::Postgres,
+        )
+        .unwrap();
+        let wc = plan.where_clause.expect("a cursor WHERE");
+        assert_eq!(wc.sql, want, "{order:?} {direction:?}");
+        // No NULL is bound: `amount > NULL` would end paging.
+        assert_eq!(wc.binds, vec![BindValue::Int(3)], "{order:?} {direction:?}");
+
+        let sqlite = CursorPaginator::compile_keyset(
+            &q,
+            &sort_by("amount", order),
+            &schema,
+            DbDialect::Sqlite,
+        )
+        .unwrap();
+        assert_eq!(
+            sqlite.where_clause.unwrap().sql,
+            want.replace("$1", "?"),
+            "sqlite {order:?} {direction:?}"
+        );
+    }
+}
+
+#[test]
+fn ascending_keyset_from_a_value_continues_into_nulls() {
+    let schema = nullable_schema();
+    // Effective ascending: the NULL rows come after every value.
+    for (order, direction) in [
+        (SortOrder::Asc, CursorDirection::Next),
+        (SortOrder::Desc, CursorDirection::Prev),
+    ] {
+        let q = keyset_query("amount", json!(10), 3, direction);
+        let wc = CursorPaginator::compile_keyset(
+            &q,
+            &sort_by("amount", order),
+            &schema,
+            DbDialect::Postgres,
+        )
+        .unwrap()
+        .where_clause
+        .unwrap();
+        assert_eq!(
+            wc.sql,
+            "(amount > $1 OR (amount = $2 AND id > $3) OR amount IS NULL)"
+        );
+        assert_eq!(
+            wc.binds,
+            // Cursor values bind by their JSON type.
+            vec![BindValue::Int(10), BindValue::Int(10), BindValue::Int(3)]
+        );
+    }
+    // Effective descending: NULLs come before every value, so `<` already excludes them.
+    for (order, direction) in [
+        (SortOrder::Desc, CursorDirection::Next),
+        (SortOrder::Asc, CursorDirection::Prev),
+    ] {
+        let q = keyset_query("amount", json!(10), 3, direction);
+        let wc = CursorPaginator::compile_keyset(
+            &q,
+            &sort_by("amount", order),
+            &schema,
+            DbDialect::Postgres,
+        )
+        .unwrap()
+        .where_clause
+        .unwrap();
+        assert_eq!(wc.sql, "(amount < $1 OR (amount = $2 AND id < $3))");
+    }
+    // A NOT NULL column keeps the plain keyset.
+    let q = keyset_query("code", json!("b"), 3, CursorDirection::Next);
+    let plan = CursorPaginator::compile_keyset(
+        &q,
+        &sort_by("code", SortOrder::Asc),
+        &schema,
+        DbDialect::Sqlite,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.where_clause.unwrap().sql,
+        "(code > ? OR (code = ? AND id > ?))"
+    );
+    assert_eq!(plan.order_by, "code ASC, id ASC");
+}
+
+#[test]
+fn keyset_order_puts_nulls_last_ascending_on_every_dialect() {
+    let schema = nullable_schema();
+    for (dialect, asc, desc) in [
+        (
+            DbDialect::Postgres,
+            "amount ASC, id ASC",
+            "amount DESC, id DESC",
+        ),
+        (
+            DbDialect::Sqlite,
+            "amount ASC NULLS LAST, id ASC",
+            "amount DESC NULLS FIRST, id DESC",
+        ),
+        (
+            DbDialect::Mysql,
+            "amount IS NULL ASC, amount ASC, id ASC",
+            "amount IS NULL DESC, amount DESC, id DESC",
+        ),
+    ] {
+        let first_page = sp_api_rust::query::cursor::CursorQuery {
+            cursor: None,
+            direction: CursorDirection::Next,
+            cursor_column: "amount".to_owned(),
+            per_page: 2,
+            include_total: true,
+        };
+        let plan_asc = CursorPaginator::compile_keyset(
+            &first_page,
+            &sort_by("amount", SortOrder::Asc),
+            &schema,
+            dialect,
+        )
+        .unwrap();
+        assert_eq!(plan_asc.order_by, asc, "{dialect:?}");
+        let plan_desc = CursorPaginator::compile_keyset(
+            &first_page,
+            &sort_by("amount", SortOrder::Desc),
+            &schema,
+            dialect,
+        )
+        .unwrap();
+        assert_eq!(plan_desc.order_by, desc, "{dialect:?}");
+
+        // Reading backwards flips the whole order, NULL placement included.
+        let prev = keyset_query("amount", json!(10), 3, CursorDirection::Prev);
+        let plan_prev = CursorPaginator::compile_keyset(
+            &prev,
+            &sort_by("amount", SortOrder::Desc),
+            &schema,
+            dialect,
+        )
+        .unwrap();
+        assert_eq!(plan_prev.order_by, asc, "{dialect:?} prev");
+
+        // The last-page boundary reads the list from its end in the same NULL placement.
+        let boundary = CursorPaginator::compile_last_boundary(
+            &first_page,
+            &sort_by("amount", SortOrder::Desc),
+            &schema,
+            dialect,
+            Some(5),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(boundary.order_by, asc, "{dialect:?} boundary");
+    }
+}
+
+/// Walk every page forward, then every page backward, with the in-memory keyset (the reference
+/// the SQL plans above mirror): with NULL cursor values no row is skipped or repeated.
+#[test]
+fn in_memory_walk_over_null_cursor_values_sees_every_row_once() {
+    use sp_api_rust::query::memory_eval::apply_keyset;
+
+    let schema = nullable_schema();
+    let rows = vec![
+        json!({"id": 1, "amount": 5, "code": "a"}),
+        json!({"id": 2, "amount": null, "code": "a"}),
+        json!({"id": 3, "amount": 5, "code": "a"}),
+        json!({"id": 4, "amount": null, "code": "a"}),
+        json!({"id": 5, "amount": 1, "code": "a"}),
+        json!({"id": 6, "amount": null, "code": "a"}),
+    ];
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let sort = sort_by("amount", order);
+        for per_page in 1..=4u32 {
+            let mut q = sp_api_rust::query::cursor::CursorQuery {
+                cursor: None,
+                direction: CursorDirection::Next,
+                cursor_column: "amount".to_owned(),
+                per_page,
+                include_total: false,
+            };
+            let mut seen = Vec::new();
+            let mut pages = Vec::new();
+            loop {
+                let fetched = apply_keyset(rows.clone(), &q, &sort, &schema).unwrap();
+                let has_more = fetched.len() > per_page as usize;
+                let page =
+                    CursorPaginator::paginate_rows(fetched, None, &q, &schema, None).unwrap();
+                seen.extend(ids_of(&page));
+                pages.push(page.clone());
+                if !has_more {
+                    break;
+                }
+                q.cursor =
+                    Some(CursorToken::decode(page.meta.next_cursor.as_deref().unwrap()).unwrap());
+            }
+            let mut sorted = seen.clone();
+            sorted.sort_unstable();
+            assert_eq!(
+                sorted,
+                vec![1, 2, 3, 4, 5, 6],
+                "{order:?} per_page={per_page}: {seen:?}"
+            );
+            let expected = match order {
+                SortOrder::Asc => vec![5, 1, 3, 2, 4, 6],
+                SortOrder::Desc => vec![6, 4, 2, 3, 1, 5],
+            };
+            assert_eq!(seen, expected, "{order:?} per_page={per_page}");
+
+            // prev from each page's first row returns the page before it.
+            for pair in pages.windows(2) {
+                let prev_q = sp_api_rust::query::cursor::CursorQuery {
+                    cursor: Some(
+                        CursorToken::decode(pair[1].meta.prev_cursor.as_deref().unwrap()).unwrap(),
+                    ),
+                    direction: CursorDirection::Prev,
+                    cursor_column: "amount".to_owned(),
+                    per_page,
+                    include_total: false,
+                };
+                let fetched = apply_keyset(rows.clone(), &prev_q, &sort, &schema).unwrap();
+                let page =
+                    CursorPaginator::paginate_rows(fetched, None, &prev_q, &schema, None).unwrap();
+                assert_eq!(
+                    ids_of(&page),
+                    ids_of(&pair[0]),
+                    "{order:?} per_page={per_page} prev"
+                );
+            }
+        }
+    }
 }

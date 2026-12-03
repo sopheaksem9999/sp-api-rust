@@ -34,7 +34,7 @@ use std::cmp::Ordering;
 use serde_json::{Map, Value};
 
 use crate::error::{HttpErrorCode, SpApiError};
-use crate::query::catalog::FilterOperator;
+use crate::query::catalog::{DbDialect, FilterOperator};
 use crate::query::compiler::{
     BindValue, coerce_bind_value, contains_pattern, ilike_pattern, validate_column,
 };
@@ -770,7 +770,9 @@ pub fn apply_last_boundary(
     schema: &TableSchema,
     total: Option<u64>,
 ) -> Result<Option<Vec<Value>>, SpApiError> {
-    let Some(plan) = CursorPaginator::compile_last_boundary(q, sort, schema, total)? else {
+    let Some(plan) =
+        CursorPaginator::compile_last_boundary(q, sort, schema, DbDialect::Postgres, total)?
+    else {
         return Ok(None);
     };
     let order = SortSpec {
