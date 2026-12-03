@@ -34,9 +34,6 @@ pub struct ObjectMeta {
     pub content_type: Option<String>,
 }
 
-/// Largest `start + len` the default [`AttachmentStorage::get_range`] will buffer.
-pub const RANGE_FALLBACK_LIMIT: u64 = 64 * 1024 * 1024;
-
 pub trait AttachmentStorage: Send + Sync {
     fn put<'a>(
         &'a self,
@@ -53,10 +50,18 @@ pub trait AttachmentStorage: Send + Sync {
     -> StorageFuture<'a, Bytes>;
     /// `None` when the object does not exist.
     fn head<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, Option<ObjectMeta>>;
+    /// Whether [`get_range`](Self::get_range) reads from `start` without reading the bytes
+    /// before it (a seek or a ranged GET). Default `false`: the module then only asks such a
+    /// store for ranges that end within `max_serve_mb`, so one request never costs more than
+    /// serving a whole file of that size; a range deeper into a larger object is `413`.
+    /// Override together with `get_range`.
+    fn supports_seek(&self) -> bool {
+        false
+    }
     /// The bytes `start..start + len` of the object (fewer when it is shorter), without
-    /// reading more than `len` bytes into memory. The default reads a prefix, which is only
-    /// acceptable for a small `start + len` ([`RANGE_FALLBACK_LIMIT`]); an implementation
-    /// over a store that can seek or stream overrides it.
+    /// holding more than `len` bytes. The default reads a prefix of `start + len` bytes, so
+    /// it is only correct for a store that does not [`support seeking`](Self::supports_seek);
+    /// the module never asks such a store for more than `max_serve_mb` in total.
     fn get_range<'a>(
         &'a self,
         disk: &'a str,
@@ -65,13 +70,10 @@ pub trait AttachmentStorage: Send + Sync {
         len: u64,
     ) -> StorageFuture<'a, Bytes> {
         Box::pin(async move {
-            let end = start.saturating_add(len);
-            if end > RANGE_FALLBACK_LIMIT {
-                return Err(StorageError::Failed);
-            }
-            let end = usize::try_from(end).map_err(|_| StorageError::Failed)?;
+            let end =
+                usize::try_from(start.saturating_add(len)).map_err(|_| StorageError::TooLarge)?;
             let prefix = self.read_prefix(disk, key, end).await?;
-            let start = usize::try_from(start).map_err(|_| StorageError::Failed)?;
+            let start = usize::try_from(start).map_err(|_| StorageError::TooLarge)?;
             Ok(prefix.slice(start.min(prefix.len())..))
         })
     }
@@ -239,6 +241,10 @@ impl AttachmentStorage for InMemoryStorage {
         })
     }
 
+    fn supports_seek(&self) -> bool {
+        true
+    }
+
     fn get_range<'a>(
         &'a self,
         disk: &'a str,
@@ -345,9 +351,12 @@ impl AttachmentStorage for LaravelDiskStorage {
         })
     }
 
+    /// `laravel::storage` has no seek or ranged read, so `supports_seek` stays `false`: the
+    /// module keeps `start + len` within `max_serve_mb` for this store.
+    ///
     /// Streams the object, discarding the first `start` bytes chunk by chunk and keeping at
-    /// most `len`: memory stays bounded by `len` however large the object is, and the
-    /// stream is dropped as soon as the range is complete.
+    /// most `len`: memory stays bounded by `len`, and the stream is dropped as soon as the
+    /// range is complete.
     fn get_range<'a>(
         &'a self,
         disk: &'a str,

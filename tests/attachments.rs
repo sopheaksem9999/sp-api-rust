@@ -119,9 +119,33 @@ impl sp_api_rust::triggers::RecordTrigger for FailLinkDelete {
     }
 }
 
+/// Hangs the creation of a link row while armed (a cancelled request is dropped here).
+#[derive(Clone, Default)]
+struct HangLinkCreate(Arc<std::sync::atomic::AtomicBool>);
+
+impl sp_api_rust::triggers::RecordTrigger for HangLinkCreate {
+    fn before_create<'a>(
+        &'a self,
+        _table: &'a str,
+        _data: &'a mut serde_json::Map<String, Value>,
+    ) -> sp_api_rust::triggers::TriggerFuture<'a> {
+        let hang = self.0.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Makes the next storage `put` wait until released (to hold a completion in storage I/O).
 #[derive(Default)]
 struct Gate {
+    /// Makes the wrapped store non-seekable (the default for a custom store).
+    noseek: std::sync::atomic::AtomicBool,
+    /// Bytes asked of `read_prefix` (what a non-seekable range read costs).
+    prefix_bytes: std::sync::atomic::AtomicU64,
     armed: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -165,7 +189,29 @@ impl sp_api_rust::modules::attachments::AttachmentStorage for GateStorage {
         n: usize,
     ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, laravel::axum::body::Bytes>
     {
+        self.gate.prefix_bytes.fetch_add(n as u64, Ordering::SeqCst);
         self.inner.read_prefix(disk, key, n)
+    }
+    fn supports_seek(&self) -> bool {
+        !self.gate.noseek.load(Ordering::SeqCst)
+    }
+    fn get_range<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        start: u64,
+        len: u64,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, laravel::axum::body::Bytes>
+    {
+        if self.gate.noseek.load(Ordering::SeqCst) {
+            // What the trait's default does for a store that cannot seek.
+            return Box::pin(async move {
+                let end = usize::try_from(start + len).unwrap();
+                let prefix = self.read_prefix(disk, key, end).await?;
+                Ok(prefix.slice((start as usize).min(prefix.len())..))
+            });
+        }
+        self.inner.get_range(disk, key, start, len)
     }
     fn head<'a>(
         &'a self,
@@ -190,6 +236,7 @@ struct Env {
     gate: Arc<Gate>,
     fail_links: FailLinkDelete,
     fail_restore: FailRestore,
+    hang_link: HangLinkCreate,
     app: Application,
     storage: InMemoryStorage,
     driver: FakeDirectDriver,
@@ -226,6 +273,10 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     ] {
         store.grant("admin", perm);
     }
+    for perm in ["create:attachment", "view:note", "update:note"] {
+        store.grant("creator", perm);
+    }
+    store.assign_role("u4", "creator");
     store.assign_role("u1", "member");
     store.assign_role("u3", "reader");
     store.assign_role("adm", "admin");
@@ -237,6 +288,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     let offset = Arc::new(AtomicI64::new(0));
     let fail_links = FailLinkDelete::default();
     let fail_restore = FailRestore::default();
+    let hang_link = HangLinkCreate::default();
     let gate = Arc::new(Gate::default());
 
     let mut builder = Application::configure()
@@ -247,18 +299,20 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     }
     let app = builder
         .with_providers({
-            let (storage, driver, resizer, offset, fail_links, fail_restore, gate) = (
+            let (storage, driver, resizer, offset, fail_links, fail_restore, hang_link, gate) = (
                 storage.clone(),
                 driver.clone(),
                 resizer.clone(),
                 offset.clone(),
                 fail_links.clone(),
                 fail_restore.clone(),
+                hang_link.clone(),
                 gate.clone(),
             );
             move |providers| {
                 let fail_links = fail_links.clone();
                 let fail_restore = fail_restore.clone();
+                let hang_link = hang_link.clone();
                 let gate = gate.clone();
                 let (storage, driver, resizer, offset) = (
                     storage.clone(),
@@ -279,6 +333,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
                     reg.attachment_signing_key(signing_key.to_vec());
                     reg.attachment_trigger("sp_attachment_links", fail_links.clone());
                     reg.attachment_trigger("sp_attachment_links", fail_restore.clone());
+                    reg.attachment_trigger("sp_attachment_links", hang_link.clone());
                     reg.attachment_image_size(
                         "thumb",
                         ImageSize {
@@ -312,6 +367,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
         gate,
         fail_links,
         fail_restore,
+        hang_link,
         app,
         storage,
         driver,
@@ -4380,4 +4436,453 @@ async fn the_registered_tick_sweeps_expired_temp_attachments() {
             .as_u16(),
         200
     );
+}
+
+// ---------------------------------------------------------------------------
+// SPAPI-76 fix round
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn a_non_seekable_store_is_never_read_deeper_than_the_serve_cap() {
+    let e = env_with(&[("SP_ATTACHMENTS_MAX_SERVE_MB", "1")]);
+    e.gate.noseek.store(true, Ordering::SeqCst);
+    let size = 3 * 1024 * 1024;
+    let id = e.seed_big("t1", size).await;
+    let url = format!("{BASE}/download");
+    let url = url.replace("/download", &format!("/{id}/download"));
+    let before = e.gate.prefix_bytes.load(Ordering::SeqCst);
+    // A range inside the first MB is served at the cost of what it reaches.
+    let res = e.get_range(&url, "adm", "t1", "bytes=0-9").await;
+    assert_eq!(res.status().as_u16(), 206, "{}", res.text());
+    assert_eq!(res.text().len(), 10);
+    // Deeper requests are refused, never a 500, and read nothing.
+    for range in [
+        "bytes=2097152-2097161",
+        &format!("bytes={}-", size - 1),
+        "bytes=-4",
+        "bytes=1048000-1049000",
+    ] {
+        let res = e.get_range(&url, "adm", "t1", range).await;
+        assert_eq!(res.status().as_u16(), 413, "{range}: {}", res.text());
+        assert!(res.json()["message"].as_str().unwrap().contains("range"));
+    }
+    let cost = e.gate.prefix_bytes.load(Ordering::SeqCst) - before;
+    assert!(cost <= 1024 * 1024, "one cap's worth at most, read {cost}");
+    // The same requests are served by a seekable store.
+    e.gate.noseek.store(false, Ordering::SeqCst);
+    assert_eq!(
+        e.get_range(&url, "adm", "t1", "bytes=2097152-2097161")
+            .await
+            .status()
+            .as_u16(),
+        206
+    );
+}
+
+/// A storage that implements only the required methods (what an older host has).
+struct DefaultOnly(InMemoryStorage);
+
+impl sp_api_rust::modules::attachments::AttachmentStorage for DefaultOnly {
+    fn put<'a>(
+        &'a self,
+        d: &'a str,
+        k: &'a str,
+        data: laravel::axum::body::Bytes,
+        c: Option<&'a str>,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, ()> {
+        self.0.put(d, k, data, c)
+    }
+    fn get<'a>(
+        &'a self,
+        d: &'a str,
+        k: &'a str,
+        m: u64,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, laravel::axum::body::Bytes>
+    {
+        self.0.get(d, k, m)
+    }
+    fn read_prefix<'a>(
+        &'a self,
+        d: &'a str,
+        k: &'a str,
+        n: usize,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, laravel::axum::body::Bytes>
+    {
+        self.0.read_prefix(d, k, n)
+    }
+    fn head<'a>(
+        &'a self,
+        d: &'a str,
+        k: &'a str,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<
+        'a,
+        Option<sp_api_rust::modules::attachments::ObjectMeta>,
+    > {
+        self.0.head(d, k)
+    }
+    fn delete<'a>(
+        &'a self,
+        d: &'a str,
+        k: &'a str,
+    ) -> sp_api_rust::modules::attachments::storage::StorageFuture<'a, ()> {
+        self.0.delete(d, k)
+    }
+}
+
+#[tokio::test]
+async fn the_default_get_range_works_above_64_mib_and_declares_no_seek() {
+    use sp_api_rust::modules::attachments::AttachmentStorage as _;
+    let mem = InMemoryStorage::new();
+    let size = 65 * 1024 * 1024 + 10;
+    mem.seed("d", "k", vec![7u8; size], None);
+    let store = DefaultOnly(mem);
+    assert!(!store.supports_seek());
+    let got = store
+        .get_range("d", "k", 65 * 1024 * 1024, 5)
+        .await
+        .expect("a range past 64 MiB is not an error");
+    assert_eq!(got.len(), 5);
+    let tail = store
+        .get_range("d", "k", size as u64 - 3, 99)
+        .await
+        .unwrap();
+    assert_eq!(tail.len(), 3);
+}
+
+#[laravel::test]
+async fn range_headers_are_parsed_per_the_rfc() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await; // "hello"
+    let url = format!("{BASE}/{id}/view");
+    // The unit is case-insensitive.
+    for unit in ["BYTES=0-1", "Bytes=0-1"] {
+        let res = e.get_range(&url, "u1", "t1", unit).await;
+        assert_eq!(res.status().as_u16(), 206, "{unit}");
+    }
+    // Numbers beyond u64 are unsatisfiable, not ignored.
+    for range in [
+        "bytes=0-99999999999999999999",
+        "bytes=99999999999999999999-",
+        "bytes=-99999999999999999999",
+    ] {
+        let res = e.get_range(&url, "u1", "t1", range).await;
+        assert_eq!(res.status().as_u16(), 416, "{range}");
+        assert_eq!(res.header("content-range"), Some("bytes */5"));
+    }
+}
+
+#[laravel::test]
+async fn a_suffix_longer_than_the_serve_cap_is_413_not_a_wrong_window() {
+    let e = env_with(&[("SP_ATTACHMENTS_MAX_SERVE_MB", "1")]);
+    let size = 3 * 1024 * 1024;
+    let id = e.seed_big("t1", size).await;
+    let url = format!("{BASE}/{id}/download");
+    let res = e.get_range(&url, "adm", "t1", "bytes=-2097152").await;
+    assert_eq!(res.status().as_u16(), 413, "{}", res.text());
+    // A suffix within the cap is the true tail.
+    let res = e.get_range(&url, "adm", "t1", "bytes=-3").await;
+    assert_eq!(res.status().as_u16(), 206);
+    let expected: String = ((size - 3)..size)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    assert_eq!(res.text(), expected);
+}
+
+#[laravel::test]
+async fn replace_old_needs_delete_attachment_when_the_gate_is_on() {
+    let e = env_with(&[("SP_ATTACHMENTS_REQUIRE_PERMISSION", "true")]);
+    let n = e.note("t1", "u4").await;
+    let id = n.to_string();
+    let fields = |replace: bool| {
+        let mut f = vec![
+            ("record_type", "notes".to_owned()),
+            ("record_id", id.clone()),
+            ("collection_name", "docs".to_owned()),
+        ];
+        if replace {
+            f.push(("replace_old", "true".to_owned()));
+        }
+        f
+    };
+    let send = |replace: bool, who: &'static str| {
+        let e = &e;
+        let f = fields(replace);
+        async move {
+            let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (*a, b.as_str())).collect();
+            e.upload(who, "t1", &f, Some(("a.txt", "text/plain", b"x".to_vec())))
+                .await
+        }
+    };
+    // create-only caller: linking works, replacing (which deletes) does not.
+    assert_eq!(send(false, "u4").await.status().as_u16(), 200);
+    let stored = e.storage.len();
+    let res = send(true, "u4").await;
+    assert_eq!(res.status().as_u16(), 403, "{}", res.text());
+    assert_eq!(code(&res), 10008);
+    assert_eq!(e.storage.len(), stored, "nothing stored on a refusal");
+    // A caller with delete:attachment may.
+    assert_eq!(send(true, "adm").await.status().as_u16(), 200);
+}
+
+#[laravel::test]
+async fn link_columns_are_validated_at_their_database_limits() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let n = e.note("t1", "u1").await;
+    let long = |n: usize| "x".repeat(n);
+    let (l129, l128) = (long(129), long(128));
+    // upload: collection_name, record_type, record_id
+    for (field, value) in [
+        ("collection_name", &l129),
+        ("record_type", &l129),
+        ("record_id", &l129),
+    ] {
+        let res = e
+            .upload(
+                "u1",
+                "t1",
+                &[(field, value.as_str())],
+                Some(("a.txt", "text/plain", b"x".to_vec())),
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 422, "{field}: {}", res.text());
+        assert!(res.json()["errors"][field].is_array(), "{field}");
+    }
+    assert_eq!(
+        e.storage.len(),
+        1,
+        "nothing was stored for a refused upload"
+    );
+    // exactly 128 passes validation (the table does not exist, so 404 later, not 422)
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[("collection_name", l128.as_str())],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    // link
+    for body in [
+        json!({"attachment_id": id, "collection_name": l129}),
+        json!({"attachment_id": long(65)}),
+        json!({"attachment_ids": [long(65)]}),
+    ] {
+        let res = e
+            .json_call(
+                "POST",
+                &format!("{BASE}/record/notes/{n}"),
+                "u1",
+                "t1",
+                body,
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+    }
+    // path parameters and the list filter
+    for (method, path) in [
+        ("POST", format!("{BASE}/record/notes/{l129}")),
+        ("GET", format!("{BASE}/record/notes/{l129}")),
+        ("DELETE", format!("{BASE}/record/notes/{l129}/{id}")),
+        (
+            "GET",
+            format!("{BASE}/record/notes/{n}?collection_name={l129}"),
+        ),
+        ("POST", format!("{BASE}/record/{l129}/{n}")),
+    ] {
+        let res = e
+            .json_call(method, &path, "u1", "t1", json!({"attachment_id": id}))
+            .await;
+        assert_eq!(
+            res.status().as_u16(),
+            422,
+            "{method} {path}: {}",
+            res.text()
+        );
+    }
+    // complete-upload validates before it looks at the token
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-upload"),
+            "u1",
+            "t1",
+            json!({"key": "k", "upload_token": "t", "expires_at": 1, "collection_name": l129}),
+        )
+        .await;
+    assert!(
+        [404, 422].contains(&res.status().as_u16()),
+        "direct upload is off here: {}",
+        res.status()
+    );
+}
+
+#[laravel::test]
+async fn complete_upload_validates_collection_name_length() {
+    let e = env_with(DIRECT);
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    e.storage.seed(
+        "s3",
+        start["key"].as_str().unwrap(),
+        &b"data"[..],
+        Some("text/plain"),
+    );
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-upload"),
+            "u1",
+            "t1",
+            complete_body(&start, json!({"collection_name": "x".repeat(129)})),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+    assert!(res.json()["errors"]["collection_name"].is_array());
+    // The refusal did not use the token.
+    let ok = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-upload"),
+            "u1",
+            "t1",
+            complete_body(&start, json!({})),
+        )
+        .await;
+    assert_eq!(ok.status().as_u16(), 200, "{}", ok.text());
+}
+
+#[laravel::test]
+async fn patching_temp_timeout_to_null_cannot_make_a_row_immortal() {
+    // With a zero lifetime a temp row without a timeout never expires.
+    let e = env_with(&[("SP_ATTACHMENTS_TEMP_LIFETIME", "0")]);
+    let id = e
+        .upload_ok(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "10")],
+        )
+        .await;
+    let url = format!("/api/v1/sp_attachments/{id}");
+    let res = e
+        .json_call("PATCH", &url, "adm", "t1", json!({"temp_timeout": null}))
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+    // With a lifetime the fallback is bounded, so clearing is allowed.
+    let e = env();
+    let id = e
+        .upload_ok(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "10")],
+        )
+        .await;
+    let res = e
+        .json_call(
+            "PATCH",
+            &format!("/api/v1/sp_attachments/{id}"),
+            "adm",
+            "t1",
+            json!({"temp_timeout": null}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+}
+
+#[laravel::test]
+async fn a_multipart_refusal_after_the_store_closed_the_upload_keeps_the_token_used() {
+    let e = env_with(DIRECT);
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/create-multipart-upload"),
+            "u1",
+            "t1",
+            json!({"filename": "big.txt"}),
+        )
+        .await;
+    let m = data(&res);
+    let upload_id = m["upload_id"].as_str().unwrap().to_owned();
+    // The assembled object is a Windows executable: refused after the store completed it.
+    let etag = e.driver.upload_part(
+        &upload_id,
+        1,
+        &b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff"[..],
+    );
+    let body = json!({
+        "key": m["key"], "upload_id": upload_id, "upload_token": m["upload_token"],
+        "expires_at": m["expires_at"], "filename": "big.txt",
+        "parts": [{"part_number": 1, "etag": etag}],
+    });
+    let url = format!("{BASE}/complete-multipart-upload");
+    let first = e.json_call("POST", &url, "u1", "t1", body.clone()).await;
+    assert_eq!(first.status().as_u16(), 422, "{}", first.text());
+    let again = e.json_call("POST", &url, "u1", "t1", body).await;
+    assert!(
+        again.text().contains("already been completed"),
+        "the token is not handed back after the point of no return: {}",
+        again.text()
+    );
+}
+
+#[laravel::test]
+async fn a_completion_cancelled_after_the_row_exists_keeps_the_token_consumed() {
+    // Accepted window: the row is committed, the request is cancelled while linking.
+    let e = env_with(DIRECT);
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    e.storage.seed(
+        "s3",
+        start["key"].as_str().unwrap(),
+        &b"data"[..],
+        Some("text/plain"),
+    );
+    let n = e.note("t1", "u1").await;
+    let url = format!("{BASE}/complete-upload");
+    let extra = json!({"record_type": "notes", "record_id": n.to_string()});
+    e.hang_link.0.store(true, Ordering::SeqCst);
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        e.json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            complete_body(&start, extra.clone()),
+        ),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    e.hang_link.0.store(false, Ordering::SeqCst);
+    let retry = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, extra))
+        .await;
+    assert_eq!(retry.status().as_u16(), 422, "{}", retry.text());
+    assert!(retry.text().contains("already been completed"));
+}
+
+#[laravel::test]
+async fn a_failed_restore_keeps_the_failure_class_in_fixed_text() {
+    let e = env();
+    let n = e.note("t1", "u1").await;
+    let before = two_linked(&e, n).await;
+    e.fail_links.0.lock().unwrap().push(before[1]["id"].clone());
+    e.fail_restore.0.store(true, Ordering::SeqCst);
+    let id = n.to_string();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[
+                ("record_type", "notes"),
+                ("record_id", &id),
+                ("collection_name", "docs"),
+                ("replace_old", "true"),
+            ],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    let message = res.json()["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("HTTP 500"), "{message}");
+    assert!(message.contains("could not be restored"), "{message}");
+    assert!(!message.contains("injected") && !message.contains("attachments/"));
 }

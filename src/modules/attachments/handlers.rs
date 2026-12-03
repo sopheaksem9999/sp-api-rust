@@ -407,6 +407,11 @@ async fn load_attachment(ctx: &RpcContext, id: &str) -> Res<Value> {
 // Shared request fields
 // ---------------------------------------------------------------------------
 
+/// Width of `record_id`, `record_type` and `collection_name` in `sp_attachment_links`.
+const LINK_COLUMN_MAX: usize = 128;
+/// Width of `sp_attachment_links.attachment_id`.
+const LINK_ATTACHMENT_MAX: usize = 64;
+
 #[derive(Debug, Default)]
 struct Common {
     folder_id: Option<String>,
@@ -428,9 +433,11 @@ fn read_common(v: &mut Validator<'_>, rt: &Rt) -> Common {
         folder_id: v.string("folder_id", 255).map(|f| canon(&f)),
         title: v.string("title", 255),
         caption: v.string("caption", 65_535),
-        record_id: v.string("record_id", 255),
-        record_type: v.string("record_type", 255),
-        collection_name: v.string("collection_name", 255),
+        // The link columns are 128 wide in the migration: refuse longer values here (422)
+        // instead of leaving them to a database error or silent truncation.
+        record_id: v.string("record_id", LINK_COLUMN_MAX),
+        record_type: v.string("record_type", LINK_COLUMN_MAX),
+        collection_name: v.string("collection_name", LINK_COLUMN_MAX),
         replace_old: v.boolean("replace_old").unwrap_or(false),
         as_temp: v.boolean("as_temp"),
         visibility: v.one_of("visibility", &VISIBILITIES),
@@ -711,8 +718,10 @@ async fn link_if_requested(ctx: &RpcContext, common: &Common, attachment_id: &st
                 return Err(SpApiError::new(
                     500,
                     HttpErrorCode::InternalServerError,
+                    // Fixed text: the original failure class (its HTTP status) and the count.
                     format!(
-                        "The replacement failed and {lost} previous link(s) could not be restored."
+                        "The replacement failed (HTTP {}) and {lost} previous link(s) could not be restored.",
+                        e.status()
                     ),
                 ));
             }
@@ -833,6 +842,7 @@ pub(super) async fn upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     let fit = v.one_of("fit", &["crop", "contain"]);
     let common = read_common(&mut v, rt);
     v.finish()?;
+    gate_replace(rt, &ctx, &common).await?;
     let file = file.ok_or_else(server_error)?;
     if common.timeout_exceeds_maximum(rt) {
         return Err(rejected(
@@ -976,6 +986,7 @@ pub(super) async fn clone_temp(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     let source_id = v.required_string("attachment_id", 255);
     let common = read_common(&mut v, rt);
     v.finish()?;
+    gate_replace(rt, &ctx, &common).await?;
     let source_id = source_id.ok_or_else(server_error)?;
     if common.timeout_exceeds_maximum(rt) {
         return Err(rejected(
@@ -1310,6 +1321,7 @@ pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     };
     let common = read_common(&mut v, rt);
     v.finish()?;
+    gate_replace(rt, &ctx, &common).await?;
     let (key, token, expires) = (
         key.ok_or_else(server_error)?,
         token.ok_or_else(server_error)?,
@@ -1733,6 +1745,7 @@ pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<V
     let common = read_common(&mut v, rt);
     let parts = read_parts(&mut v, &input);
     v.finish()?;
+    gate_replace(rt, &ctx, &common).await?;
     let (reference, parts) = (
         reference.ok_or_else(server_error)?,
         parts.ok_or_else(server_error)?,
@@ -1788,20 +1801,11 @@ pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<V
     .await
     {
         Ok(row) => row,
-        Err(e) => {
-            // A refusal (not a cancellation) gives the token back even after the claim was
-            // committed, as before: the retry gets the real error.
-            rt.release_token(&reference.token);
-            return Err(e);
-        }
+        // Before the store closed the upload id the claim is released on drop; after it the
+        // token stays used (a retry could only fail at the store), refusal or cancellation.
+        Err(e) => return Err(e),
     };
-    match finish_new_attachment(rt, &ctx, &common, row).await {
-        Ok(json) => Ok(json),
-        Err(e) => {
-            rt.release_token(&reference.token);
-            Err(e)
-        }
-    }
+    finish_new_attachment(rt, &ctx, &common, row).await
 }
 
 /// Completes the multipart upload and records it, after the token was claimed. Once the store
@@ -1915,6 +1919,15 @@ async fn authorize_table(ctx: &RpcContext, table: &str, action: Action) -> Res<(
 /// The opt-in `SP_ATTACHMENTS_REQUIRE_PERMISSION` gate: with it on, the caller needs the
 /// attachment permission of `action` (`create:attachment`, `delete:attachment`) before the
 /// request body is read or anything is stored. Off, authentication alone is enough (PHP).
+/// `replace_old` deletes links and, when nothing else links them, attachments: with the gate
+/// on that needs `delete:attachment` as well, not just `create:attachment`.
+async fn gate_replace(rt: &Rt, ctx: &RpcContext, common: &Common) -> Res<()> {
+    if common.replace_old && common.link_target().is_some() {
+        gate(rt, ctx, Action::Delete).await?;
+    }
+    Ok(())
+}
+
 async fn gate(rt: &Rt, ctx: &RpcContext, action: Action) -> Res<()> {
     if rt.settings.require_permission {
         authorize_table(ctx, SP_ATTACHMENTS, action).await?;
@@ -2111,8 +2124,23 @@ pub(super) async fn folder_item(rt: &Rt, ctx: RpcContext) -> Res<Value> {
 // Record links
 // ---------------------------------------------------------------------------
 
+/// The `collection_name` filter of a query string, within the column's width.
+fn query_collection(ctx: &RpcContext) -> Res<Option<&String>> {
+    match ctx.query.get("collection_name").filter(|c| !c.is_empty()) {
+        Some(c) if c.len() > LINK_COLUMN_MAX => Err(rejected(format!(
+            "The collection_name may not be greater than {LINK_COLUMN_MAX} characters."
+        ))),
+        other => Ok(other),
+    }
+}
+
 fn path_params(ctx: &RpcContext) -> Res<(String, String)> {
     match (ctx.params.get("table"), ctx.params.get("record_id")) {
+        (Some(t), Some(r)) if t.len() > LINK_COLUMN_MAX || r.len() > LINK_COLUMN_MAX => {
+            Err(rejected(format!(
+                "The record type and id may not be greater than {LINK_COLUMN_MAX} characters."
+            )))
+        }
         (Some(t), Some(r)) => Ok((t.clone(), r.clone())),
         _ => Err(not_found("Target record not found")),
     }
@@ -2136,7 +2164,7 @@ const ATTACHMENT_BATCH: usize = 100;
 async fn get_for_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str) -> Res<Value> {
     authorize_target(rt, ctx, TargetAction::Read, table, record_id).await?;
     let mut filters = vec![("record_type", eq(table)), ("record_id", eq(record_id))];
-    if let Some(collection) = ctx.query.get("collection_name").filter(|c| !c.is_empty()) {
+    if let Some(collection) = query_collection(ctx)? {
         filters.push(("collection_name", eq(collection)));
     }
     let opts = tenant_opts(ctx);
@@ -2178,8 +2206,10 @@ async fn get_for_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str)
 async fn link_to_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str) -> Res<Value> {
     let input = Input::from_ctx(ctx, 0).await?;
     let mut v = Validator::new(&input);
-    let single = v.string("attachment_id", 255).map(|id| canon(&id));
-    let collection = v.string("collection_name", 255);
+    let single = v
+        .string("attachment_id", LINK_ATTACHMENT_MAX)
+        .map(|id| canon(&id));
+    let collection = v.string("collection_name", LINK_COLUMN_MAX);
     let many = match input.get("attachment_ids") {
         None => None,
         Some(Value::Array(items)) if items.len() > MAX_LINK_BATCH => {
@@ -2193,6 +2223,12 @@ async fn link_to_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str)
             let mut ids = Vec::new();
             for item in items {
                 match item {
+                    Value::String(s) if s.len() > LINK_ATTACHMENT_MAX => v.fail(
+                        "attachment_ids",
+                        format!(
+                            "Each attachment id may not be greater than {LINK_ATTACHMENT_MAX} characters."
+                        ),
+                    ),
                     Value::String(s) if !s.is_empty() => ids.push(canon(s)),
                     Value::Number(n) => ids.push(n.to_string()),
                     _ => v.fail("attachment_ids", "Each attachment id must be a string."),
@@ -2302,7 +2338,7 @@ pub(super) async fn unlink_from_record(rt: &Rt, ctx: RpcContext) -> Res<Value> {
         ("record_type", eq(&table)),
         ("record_id", eq(&record_id)),
     ];
-    if let Some(collection) = ctx.query.get("collection_name").filter(|c| !c.is_empty()) {
+    if let Some(collection) = query_collection(&ctx)? {
         filters.push(("collection_name", eq(collection)));
     }
     let opts = tenant_opts(&ctx);
@@ -2520,35 +2556,53 @@ enum ByteRange {
     From(u64, Option<u64>),
     /// `-n`: the last `n` bytes.
     Suffix(u64),
+    /// A number too large for any object: answered `416`.
+    Unsatisfiable,
 }
 
 /// `None` (serve the whole object, RFC 9110 lets a server ignore `Range`) for another unit,
 /// a syntax error, a reversed range or a multi-range set: a set would need a
-/// `multipart/byteranges` body, which is not offered.
+/// `multipart/byteranges` body, which is not offered. The unit is case-insensitive.
 fn parse_range(header: &str) -> Option<ByteRange> {
-    let spec = header.trim().strip_prefix("bytes=")?.trim();
+    let header = header.trim();
+    let (unit, spec) = header.split_once('=')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let spec = spec.trim();
     if spec.is_empty() || spec.contains(',') {
         return None;
     }
     let (first, last) = spec.split_once('-')?;
-    let number = |raw: &str| {
+    // `Err` is "digits that overflow u64".
+    let number = |raw: &str| -> Option<Result<u64, ()>> {
         (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| raw.parse::<u64>().ok())
-            .flatten()
+            .then(|| raw.parse::<u64>().map_err(|_| ()))
     };
     match (first.trim(), last.trim()) {
-        ("", n) => number(n).map(ByteRange::Suffix),
-        (a, "") => number(a).map(|a| ByteRange::From(a, None)),
-        (a, b) => {
-            let (a, b) = (number(a)?, number(b)?);
-            (a <= b).then_some(ByteRange::From(a, Some(b)))
-        }
+        ("", n) => Some(number(n)?.map_or(ByteRange::Unsatisfiable, ByteRange::Suffix)),
+        (a, "") => Some(number(a)?.map_or(ByteRange::Unsatisfiable, |a| ByteRange::From(a, None))),
+        (a, b) => match (number(a)?, number(b)?) {
+            (Ok(a), Ok(b)) if a <= b => Some(ByteRange::From(a, Some(b))),
+            (Ok(_), Ok(_)) => None,
+            _ => Some(ByteRange::Unsatisfiable),
+        },
     }
 }
 
+fn range_too_deep() -> SpApiError {
+    SpApiError::new(
+        413,
+        HttpErrorCode::GeneralError,
+        "The requested range is too large or too far into the file to be served.",
+    )
+}
+
 /// Answers a byte range: `206` with `Content-Range`, or `416` with `bytes */size`. The size
-/// comes from the store, the length is capped at `max_serve_bytes`, and nothing larger than
-/// that is ever read into memory.
+/// comes from the store and the length is capped at `max_serve_bytes`. A store that cannot
+/// seek is only asked for ranges that end within that cap, so a request never costs more than
+/// serving a whole file of the cap's size; a larger window (a suffix over the cap, a range
+/// deeper into the object) is `413`.
 async fn serve_range(
     rt: &Rt,
     (disk, path): (&str, &str),
@@ -2575,24 +2629,35 @@ async fn serve_range(
         ],
         body: Bytes::new(),
     };
+    let cap = rt.settings.max_serve_bytes.max(1);
+    let last_byte = size.saturating_sub(1);
     let (start, end) = match range {
-        ByteRange::From(start, end) => (
-            start,
-            end.map_or(size.saturating_sub(1), |e| e.min(size.saturating_sub(1))),
-        ),
-        ByteRange::Suffix(0) => return Ok(unsatisfiable()),
-        ByteRange::Suffix(n) => (size.saturating_sub(n), size.saturating_sub(1)),
+        ByteRange::Unsatisfiable | ByteRange::Suffix(0) => return Ok(unsatisfiable()),
+        ByteRange::From(start, end) => (start, end.map_or(last_byte, |e| e.min(last_byte))),
+        // A suffix longer than the object is the whole object (RFC 9110).
+        ByteRange::Suffix(n) => (size.saturating_sub(n), last_byte),
     };
     if size == 0 || start >= size {
         return Ok(unsatisfiable());
     }
-    // A longer range than the cap is shortened (a server may answer less than asked).
-    let len = (end - start + 1).min(rt.settings.max_serve_bytes.max(1));
+    let wanted = end - start + 1;
+    // A suffix is a request for the *tail*: a shorter window would be the wrong bytes.
+    if matches!(range, ByteRange::Suffix(_)) && wanted > cap {
+        return Err(range_too_deep());
+    }
+    // Any other longer range is shortened (a server may answer less than asked).
+    let len = wanted.min(cap);
+    if !rt.storage.supports_seek() && start.saturating_add(len) > cap {
+        return Err(range_too_deep());
+    }
     let body = rt
         .storage
         .get_range(disk, path, start, len)
         .await
-        .map_err(|e| storage_error(&e))?;
+        .map_err(|e| match e {
+            StorageError::TooLarge => range_too_deep(),
+            other => storage_error(&other),
+        })?;
     if body.is_empty() {
         return Ok(unsatisfiable());
     }

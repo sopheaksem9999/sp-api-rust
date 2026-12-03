@@ -645,10 +645,28 @@ impl RecordTrigger for AttachmentTrigger {
             // The upload functions cap a temporary timeout at `max_temp_timeout_minutes`;
             // a CRUD PATCH must not be a way to keep a temporary file past that bound.
             // (Making a row permanent through `visibility` stays allowed, as in PHP.)
-            if let (Some(runtime), Some(Value::String(raw))) =
-                (&self.runtime, data.get("temp_timeout"))
-                && let Some(at) = crate::query::datetime::parse_instant(raw)
-            {
+            if let (Some(runtime), Some(value)) = (&self.runtime, data.get("temp_timeout")) {
+                let refuse = |message: &str| {
+                    Err(crate::error::SpApiError::new(
+                        422,
+                        crate::error::HttpErrorCode::InvalidRequest,
+                        message.to_owned(),
+                    ))
+                };
+                // Without a timeout a temporary row lives `temp_lifetime` minutes from its
+                // creation, and forever when that is 0: clearing must not make a row immortal.
+                let cleared =
+                    value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty());
+                if cleared && runtime.settings.temp_lifetime_minutes == 0 {
+                    return refuse("A temporary attachment needs a timeout");
+                }
+                let Some(raw) = value.as_str().filter(|_| !cleared) else {
+                    return Ok(());
+                };
+                // A value that cannot be read is never "expired": refuse it.
+                let Some(at) = crate::query::datetime::parse_instant(raw) else {
+                    return refuse("The temp_timeout is not a valid date");
+                };
                 let limit = runtime.now().saturating_add(
                     i64::try_from(runtime.settings.max_temp_timeout_minutes)
                         .unwrap_or(i64::MAX / 120)
