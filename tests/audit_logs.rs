@@ -1234,3 +1234,43 @@ async fn audit_entries_carry_the_request_id_even_when_the_host_installs_no_middl
     assert_eq!(jobs[0].user_agent.as_deref(), Some("pkg-agent"));
     assert!(jobs[0].ip_address.is_some());
 }
+
+#[test]
+fn the_audit_table_is_never_cached_even_when_a_host_opts_in() {
+    use sp_api_rust::SpCacheConfig;
+    use sp_api_rust::cache::{CacheAction, LaravelCacheStore, QueryCacheService};
+    let config = SpCacheConfig {
+        enabled: true,
+        ..SpCacheConfig::default()
+    };
+    let cache = QueryCacheService::new(config, LaravelCacheStore::new(None));
+    let audit = audit_logs_table(IdType::Integer, None).disable_cache(false);
+    assert!(!cache.is_cacheable(&audit, CacheAction::Show, &[]));
+    assert!(!cache.is_cacheable(&audit, CacheAction::List, &[]));
+    // Sanity: an ordinary opted-in table is cacheable.
+    assert!(cache.is_cacheable(&notes().disable_cache(false), CacheAction::Show, &[]));
+}
+
+#[test]
+fn dispatch_works_without_a_tokio_runtime() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let mut registry = TableRegistry::default();
+    registry.register_table(notes());
+    let queue = InMemoryAuditQueue::new();
+    let listener =
+        LogRecordAuditListener::new(registry, AuditSettings::default(), Arc::new(queue.clone()));
+    let event = sp_api_rust::triggers::RecordEvent::RecordCreated {
+        table: "notes".into(),
+        id: json!(1),
+        record: json!({"id": 1, "title": "a"}),
+        tenant_id: None,
+        nested: false,
+    };
+    use sp_api_rust::modules::audit::AuditObserver;
+    let mut fut = Box::pin(listener.observe(vec![event], AuditContext::default()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
+    assert_eq!(queue.jobs().len(), 1);
+    assert_eq!(listener.failure_count(), 0);
+}

@@ -192,6 +192,9 @@ pub struct TableSchema {
     /// `true`: writes to this table never reach the audit trail (PHP `disableAuditLog`,
     /// default `false`).
     pub disable_audit_log: bool,
+    /// `true`: reads of this table are never cached, whatever `disable_cache` or the cache
+    /// config say (the audit trail filters its reads per caller, which a cache key cannot).
+    pub never_cached: bool,
 }
 
 impl TableSchema {
@@ -222,6 +225,7 @@ impl TableSchema {
             owner_column: None,
             disable_cache: true,
             disable_audit_log: false,
+            never_cached: false,
         }
     }
 
@@ -374,6 +378,12 @@ impl TableSchema {
 
     /// Opts the table in (`false`) or out (`true`, default) of query caching
     /// (PHP `disableCache`).
+    /// Forbids caching this table's reads for good (see [`Self::never_cached`]).
+    pub fn never_cached(mut self) -> Self {
+        self.never_cached = true;
+        self
+    }
+
     /// PHP `disableAuditLog`: keeps this table's writes out of the audit trail.
     pub fn disable_audit_log(mut self, disabled: bool) -> Self {
         self.disable_audit_log = disabled;

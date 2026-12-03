@@ -548,6 +548,7 @@ impl QueryCacheService {
         self.config.enabled
             && self.config.per_table.get(&schema.name) != Some(&false)
             && !schema.disable_cache
+            && !schema.never_cached
             && !params
                 .iter()
                 .any(|(key, _)| DYNAMIC_QUERY_PARAMS.contains(key))

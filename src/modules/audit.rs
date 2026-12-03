@@ -187,6 +187,8 @@ pub fn audit_logs_table(id_type: IdType, tenant_column: Option<&str>) -> TableSc
     let mut table = TableSchema::new(AUDIT_LOGS_TABLE)
         .id_type(id_type)
         .pms_name("audit_log")
+        .disable_cache(true)
+        .never_cached()
         .auth_read(true)
         .auth_write(false)
         .can_read(true)
@@ -666,11 +668,26 @@ impl LogRecordAuditListener {
                 }
             };
             let queue = inner.queue.clone();
+            // `timeout` needs a tokio runtime; without one (the inline fallback of
+            // `spawn_detached`) the entry is dispatched with no timeout.
+            let has_runtime = tokio::runtime::Handle::try_current().is_ok();
             let outcome = CatchUnwind(Box::pin(async move {
-                tokio::time::timeout(DISPATCH_TIMEOUT, queue.dispatch(job)).await
+                if has_runtime {
+                    tokio::time::timeout(DISPATCH_TIMEOUT, queue.dispatch(job))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(SpApiError::new(
+                                500,
+                                HttpErrorCode::InternalServerError,
+                                "audit queue dispatch timed out",
+                            ))
+                        })
+                } else {
+                    queue.dispatch(job).await
+                }
             }))
             .await;
-            if !matches!(outcome, Ok(Ok(Ok(())))) {
+            if !matches!(outcome, Ok(Ok(()))) {
                 inner.failures.fetch_add(1, Ordering::SeqCst);
             }
         }
