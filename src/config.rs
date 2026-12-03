@@ -134,10 +134,33 @@ pub struct SpAuditConfig {
     pub main_field_labels: BTreeMap<String, String>,
 }
 
+/// Outgoing webhooks (PHP `config/sp-webhooks.php`). See [`crate::modules::webhooks`].
 #[derive(Debug, Clone, Section)]
 pub struct SpWebhooksConfig {
-    #[env("SP_WEBHOOKS_ENABLED", default = true)]
+    /// PHP `webhooks.enabled` (`SP_LARAVEL_API_WEBHOOKS_ENABLED`, default `false`). Off by
+    /// default because enabling it makes the server call out to client-chosen URLs.
+    #[env("SP_WEBHOOKS_ENABLED", default = false)]
     pub enabled: bool,
+    /// PHP `webhooks.queue_name`; `None` uses the job's default queue.
+    #[env("SP_WEBHOOKS_QUEUE")]
+    pub queue_name: Option<String>,
+    /// Queue connection for the delivery jobs; `None` uses the default connection.
+    #[env("SP_WEBHOOKS_QUEUE_CONNECTION")]
+    pub queue_connection: Option<String>,
+    /// PHP `webhooks.max_payload_bytes`: a larger body is not sent (delivery `failed`, 413).
+    /// `0` means no limit.
+    #[env("SP_WEBHOOKS_MAX_PAYLOAD", default = 1_048_576)]
+    pub max_payload_bytes: u64,
+    /// PHP `webhooks.allow_private_ips` (development only): skips the SSRF range checks.
+    #[env("SP_WEBHOOKS_ALLOW_PRIVATE_IPS", default = false)]
+    pub allow_private_ips: bool,
+    /// PHP `RecordConfigConstants::WEBHOOK_TIMEOUT`: seconds to wait for a receiver.
+    #[env("SP_WEBHOOKS_TIMEOUT", default = 10)]
+    pub timeout_seconds: u64,
+    /// Longest receiver response body kept in `sp_webhook_deliveries.response_body`
+    /// (Rust-only; PHP stores it whole).
+    #[env("SP_WEBHOOKS_RESPONSE_BODY_MAX", default = 2_048)]
+    pub response_body_max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Section)]

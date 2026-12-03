@@ -1,0 +1,1332 @@
+//! `webhooks` module (SPAPI-34, feature `webhooks`): outgoing webhooks.
+//!
+//! Port of sp-laravel-api `WebhookTrigger`, `DispatchWebhookJob`, `UrlSecurityValidator`
+//! (see [`crate::security`]), the `sp_webhook_*` migration and table config
+//! (`config/sp-webhooks.php`). PHP is the contract owner (and the JS client's
+//! `verifyWebhook` / `parseWebhook` its consumer); deviations are listed in
+//! `docs/rust/api-rust/modules-and-cli.md` (webhooks section).
+//!
+//! # Write path
+//!
+//! [`WebhookTrigger`] hangs off the post-commit event path of
+//! [`crate::crud::service::RecordService`] exactly like the audit listener: detached,
+//! contained, counted ([`WebhookTrigger::failure_count`]), never able to fail or delay a
+//! write. For every committed create / update / delete it
+//!
+//! 1. builds the payload: the row without hidden columns, `password` / `remember_token`,
+//!    `deleted_at` and relation data;
+//! 2. finds the subscriptions of the event's own tenant for `table` / `*` and `event` / `*`
+//!    whose endpoint (same tenant) is active;
+//! 3. logs a `pending` row in `sp_webhook_deliveries` and queues a [`DispatchWebhookJob`]
+//!    (through a [`WebhookQueue`]: the application's `laravel::queue`, or an in-memory fake).
+//!
+//! The job carries NO url or secret: [`WebhookDeliveryService::attempt`] re-reads the
+//! endpoint when it runs, so a secret never enters a jobs table and a rotated, disabled or
+//! re-pointed endpoint takes effect immediately.
+//!
+//! # Delivery
+//!
+//! `POST` of the JSON body with `X-Webhook-Event: {table}.{action}`, `X-Webhook-Signature`
+//! (lowercase hex HMAC-SHA256 of the exact body, no prefix, no timestamp: what the JS
+//! `verifyWebhook` checks), `Content-Type: application/json` and a `User-Agent`. 10 s
+//! timeout, any non-2xx or transport error is retried after 60 s then 300 s (3 attempts,
+//! [`BACKOFF_SECONDS`]). The URL is re-validated by the SSRF guard right before each send,
+//! the host is resolved once, every address checked, and the sender connects to exactly
+//! those addresses; redirects are never followed.
+//!
+//! # Management tables
+//!
+//! [`webhook_tables`]: authentication required, `*:webhook` permissions, tenant scoped.
+//! `secret` is a hidden (write-only) column. Deliveries are read only. [`WebhookWriteGuard`]
+//! validates endpoint URLs on every write and stops a subscription from covering tables the
+//! caller cannot read.
+
+#![allow(clippy::result_large_err)]
+
+use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use hmac::{Hmac, KeyInit, Mac};
+use laravel::container::Inject;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::Sha256;
+
+use crate::auth::{AccessControl, Action, AuthenticatedPrincipal, BoxFuture, forbidden};
+use crate::config::SpWebhooksConfig;
+use crate::crud::sanitize;
+use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService, RecordStore};
+use crate::crud::validation::{WriteAction, WriteOptions};
+use crate::error::{HttpErrorCode, SpApiError};
+use crate::schema::{ColumnDef, ColumnType, IdType, TableRegistry, TableSchema};
+use crate::security::{UrlSecurityValidator, ValidatedTarget};
+use crate::triggers::RecordEvent;
+
+pub const SP_WEBHOOK_ENDPOINTS: &str = "sp_webhook_endpoints";
+pub const SP_WEBHOOK_SUBSCRIPTIONS: &str = "sp_webhook_subscriptions";
+pub const SP_WEBHOOK_DELIVERIES: &str = "sp_webhook_deliveries";
+
+/// PHP `$tries`.
+pub const MAX_ATTEMPTS: u32 = 3;
+/// PHP `$backoff` (1, 5 and 10 minutes; the last is never used because the third failure
+/// ends the job, as in PHP).
+pub const BACKOFF_SECONDS: [u64; 3] = [60, 300, 600];
+/// Subscriptions read per event (a hard bound on the fan-out of one write).
+const MAX_SUBSCRIPTIONS: usize = 1000;
+/// Longest a queue may take to accept one job; the write has long returned.
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Events a subscription may name (PHP triggers: create, update, delete).
+const EVENTS: [&str; 3] = ["created", "updated", "deleted"];
+/// Attributes that never leave the server (PHP strips the audit exclusion list).
+const ALWAYS_EXCLUDED: [&str; 2] = ["password", "remember_token"];
+const USER_AGENT: &str = concat!("sp-api-rust-webhooks/", env!("CARGO_PKG_VERSION"));
+const REDACTED: &str = "[redacted]";
+
+fn is_webhook_table(name: &str) -> bool {
+    matches!(
+        name,
+        SP_WEBHOOK_ENDPOINTS | SP_WEBHOOK_SUBSCRIPTIONS | SP_WEBHOOK_DELIVERIES
+    )
+}
+
+/// The delay before attempt `attempt + 1` after attempt `attempt` (1-based) failed, or
+/// `None` when the job has used its [`MAX_ATTEMPTS`].
+pub fn backoff_delay(attempt: u32) -> Option<Duration> {
+    if attempt == 0 || attempt >= MAX_ATTEMPTS {
+        return None;
+    }
+    BACKOFF_SECONDS
+        .get(attempt as usize - 1)
+        .map(|s| Duration::from_secs(*s))
+}
+
+// ---------------------------------------------------------------------------
+// Signature
+// ---------------------------------------------------------------------------
+
+/// `hash_hmac('sha256', body, secret)`: lowercase hex, no prefix.
+pub fn sign_payload(secret: &str, body: &[u8]) -> String {
+    hex::encode(mac(secret, body).finalize().into_bytes())
+}
+
+/// Constant-time check of a hex `signature` against `body` and `secret`.
+pub fn verify_signature(secret: &str, body: &[u8], signature: &str) -> bool {
+    hex::decode(signature).is_ok_and(|expected| mac(secret, body).verify_slice(&expected).is_ok())
+}
+
+fn mac(secret: &str, body: &[u8]) -> Hmac<Sha256> {
+    // HMAC accepts keys of any length, so this cannot fail.
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes())
+        .unwrap_or_else(|_| <Hmac<Sha256> as KeyInit>::new(&Default::default()));
+    mac.update(body);
+    mac
+}
+
+// ---------------------------------------------------------------------------
+// Settings and tables
+// ---------------------------------------------------------------------------
+
+/// The webhook options the trigger, service and guard read (PHP `config('webhooks.*')`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookSettings {
+    pub enabled: bool,
+    pub queue_connection: Option<String>,
+    pub queue_name: Option<String>,
+    /// `0` means no limit.
+    pub max_payload_bytes: usize,
+    pub allow_private_ips: bool,
+    pub timeout: Duration,
+    pub response_body_max_bytes: usize,
+}
+
+impl Default for WebhookSettings {
+    fn default() -> Self {
+        Self::from_config(&SpWebhooksConfig::default())
+    }
+}
+
+impl WebhookSettings {
+    pub fn from_config(config: &SpWebhooksConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            queue_connection: config.queue_connection.clone(),
+            queue_name: config.queue_name.clone(),
+            max_payload_bytes: usize::try_from(config.max_payload_bytes).unwrap_or(usize::MAX),
+            allow_private_ips: config.allow_private_ips,
+            timeout: Duration::from_secs(config.timeout_seconds.max(1)),
+            response_body_max_bytes: usize::try_from(config.response_body_max_bytes)
+                .unwrap_or(usize::MAX),
+        }
+    }
+}
+
+/// The three built-in tables (PHP `config/sp-webhooks.php` `tables`). Ids are always UUIDs.
+/// `tenant_column` is `Some` when tenancy is on.
+pub fn webhook_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
+    let base = |name: &str| {
+        let mut table = TableSchema::new(name)
+            .id_type(IdType::Uuid)
+            .pms_name("webhook")
+            .disable_cache(true)
+            .never_cached()
+            .auth_read(true)
+            .auth_write(true)
+            .can_read(true)
+            .can_upsert(false)
+            .column(ColumnDef::new("id", ColumnType::Uuid).nullable(false));
+        if let Some(tenant) = tenant_column {
+            table = table
+                .tenant(tenant)
+                .column(ColumnDef::new(tenant, ColumnType::String).nullable(true));
+        }
+        table
+    };
+    let stamps = |table: TableSchema| {
+        table
+            .column(ColumnDef::new("created_at", ColumnType::DateTime))
+            .column(ColumnDef::new("updated_at", ColumnType::DateTime))
+    };
+    let endpoints = stamps(
+        base(SP_WEBHOOK_ENDPOINTS)
+            .can_create(true)
+            .can_update(true)
+            .can_delete(true)
+            .hidden(["secret"])
+            .column(ColumnDef::new("name", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("url", ColumnType::String).nullable(false))
+            .column(
+                ColumnDef::new("secret", ColumnType::String)
+                    .nullable(false)
+                    .hidden(true),
+            )
+            // Nullable here (no column defaults in the schema); the guard defaults it to true.
+            .column(ColumnDef::new("is_active", ColumnType::Boolean)),
+    );
+    let subscriptions = stamps(
+        base(SP_WEBHOOK_SUBSCRIPTIONS)
+            .can_create(true)
+            .can_update(true)
+            .can_delete(true)
+            .column(ColumnDef::new("endpoint_id", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("table_name", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("event", ColumnType::String).nullable(false)),
+    );
+    let deliveries = stamps(
+        base(SP_WEBHOOK_DELIVERIES)
+            .can_create(false)
+            .can_update(false)
+            .can_delete(false)
+            .column(ColumnDef::new("endpoint_id", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("event", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("payload", ColumnType::Json).nullable(false))
+            .column(ColumnDef::new("response_status", ColumnType::Integer))
+            .column(ColumnDef::new("response_body", ColumnType::Text))
+            .column(ColumnDef::new("status", ColumnType::String).nullable(false)),
+    );
+    [endpoints, subscriptions, deliveries]
+}
+
+// ---------------------------------------------------------------------------
+// Job and queue
+// ---------------------------------------------------------------------------
+
+/// One delivery to make (PHP `DispatchWebhookJob`). Already sanitized; carries no url and no
+/// secret (they are read from the endpoint when the job runs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, laravel::queue::Queueable)]
+pub struct DispatchWebhookJob {
+    pub delivery_id: String,
+    pub endpoint_id: String,
+    /// `{table}.{action}`.
+    pub event: String,
+    pub payload: Value,
+    pub tenant_id: Option<String>,
+}
+
+#[laravel::queue::job(
+    name = "sp-api-rust.dispatch-webhook",
+    tries = 3,
+    backoff = [60.seconds(), 300.seconds(), 600.seconds()],
+    timeout = 60.seconds()
+)]
+impl DispatchWebhookJob {
+    async fn handle(
+        self,
+        service: Inject<WebhookDeliveryService<InMemoryRecordStore>>,
+        attempt: &laravel::queue::Attempt,
+    ) -> laravel::Result<()> {
+        match service.attempt(&self, attempt.number()).await {
+            AttemptOutcome::Retry(_) => Err(laravel::abort_with(
+                502,
+                "sp-api-rust: webhook delivery failed, retrying",
+            )),
+            AttemptOutcome::Delivered | AttemptOutcome::Rejected | AttemptOutcome::GaveUp => Ok(()),
+        }
+    }
+}
+
+/// Where [`WebhookTrigger`] sends its [`DispatchWebhookJob`]s.
+pub trait WebhookQueue: Send + Sync {
+    fn dispatch(&self, job: DispatchWebhookJob) -> BoxFuture<'_, Result<(), SpApiError>>;
+}
+
+/// [`WebhookQueue`] over the application's `laravel::queue` (needs an application context).
+#[derive(Debug, Clone, Default)]
+pub struct LaravelWebhookQueue {
+    pub connection: Option<String>,
+    pub queue: Option<String>,
+}
+
+impl WebhookQueue for LaravelWebhookQueue {
+    fn dispatch(&self, job: DispatchWebhookJob) -> BoxFuture<'_, Result<(), SpApiError>> {
+        Box::pin(async move {
+            let mut pending = job.dispatch();
+            if let Some(connection) = &self.connection {
+                pending = pending.on_connection(connection.clone());
+            }
+            if let Some(queue) = &self.queue {
+                pending = pending.on_queue(queue.clone());
+            }
+            pending.await.map(|_| ()).map_err(|_| {
+                SpApiError::new(
+                    500,
+                    HttpErrorCode::InternalServerError,
+                    "webhook queue dispatch failed",
+                )
+            })
+        })
+    }
+}
+
+/// In-memory [`WebhookQueue`] for tests: records jobs; `fail_dispatch`, `panic_on_dispatch`
+/// and `delay_dispatch` simulate a broken or slow queue.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryWebhookQueue {
+    state: Arc<QueueState>,
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    jobs: Mutex<Vec<DispatchWebhookJob>>,
+    fail: std::sync::atomic::AtomicBool,
+    panic: std::sync::atomic::AtomicBool,
+    delay_ms: std::sync::atomic::AtomicU64,
+}
+
+impl InMemoryWebhookQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn jobs(&self) -> Vec<DispatchWebhookJob> {
+        self.state
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn take_jobs(&self) -> Vec<DispatchWebhookJob> {
+        std::mem::take(
+            &mut *self
+                .state
+                .jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    pub fn fail_dispatch(&self, fail: bool) {
+        self.state.fail.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn panic_on_dispatch(&self, panic: bool) {
+        self.state.panic.store(panic, Ordering::SeqCst);
+    }
+
+    pub fn delay_dispatch(&self, delay: Duration) {
+        self.state.delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+impl WebhookQueue for InMemoryWebhookQueue {
+    fn dispatch(&self, job: DispatchWebhookJob) -> BoxFuture<'_, Result<(), SpApiError>> {
+        Box::pin(async move {
+            let delay = self.state.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            assert!(
+                !self.state.panic.load(Ordering::SeqCst),
+                "webhook queue panicked"
+            );
+            if self.state.fail.load(Ordering::SeqCst) {
+                return Err(SpApiError::new(
+                    500,
+                    HttpErrorCode::InternalServerError,
+                    "webhook queue unavailable",
+                ));
+            }
+            self.state
+                .jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(job);
+            Ok(())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP sender
+// ---------------------------------------------------------------------------
+
+/// One request to a receiver. `target` is already validated: connect to its addresses only.
+#[derive(Debug, Clone)]
+pub struct WebhookRequest {
+    pub target: ValidatedTarget,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout: Duration,
+    /// Read at most this many response bytes.
+    pub max_response_bytes: usize,
+}
+
+impl WebhookRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookResponse {
+    pub status: u16,
+    /// At most `max_response_bytes`, lossily decoded.
+    pub body: String,
+}
+
+/// Why nothing came back. Deliberately carries no library message (it may hold the URL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    Timeout,
+    Connect,
+    Other,
+}
+
+impl SendError {
+    fn log_text(self) -> &'static str {
+        match self {
+            Self::Timeout => "Receiver timed out",
+            Self::Connect => "Could not connect to the receiver",
+            Self::Other => "Webhook request failed",
+        }
+    }
+}
+
+/// Sends a [`WebhookRequest`] (injectable so tests never touch the network). Implementations
+/// must connect only to `request.target.addrs` and must not follow redirects.
+pub trait WebhookSender: Send + Sync {
+    fn send(&self, request: WebhookRequest) -> BoxFuture<'_, Result<WebhookResponse, SendError>>;
+}
+
+/// The real sender: `laravel::http::client` (reqwest) with redirects off, proxies off (a proxy
+/// would resolve the name itself) and the host pinned to the validated addresses. Needs an
+/// application context (the worker has one).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReqwestWebhookSender;
+
+impl WebhookSender for ReqwestWebhookSender {
+    fn send(&self, request: WebhookRequest) -> BoxFuture<'_, Result<WebhookResponse, SendError>> {
+        Box::pin(async move {
+            use laravel::http::client::reqwest::redirect::Policy;
+            use laravel::http::client::{Client, reqwest};
+
+            let host = request.target.host.clone();
+            let addrs = request.target.addrs.clone();
+            let mut pending = Client::new()
+                .post(request.target.url.as_str())
+                .timeout(request.timeout)
+                .configure_transport(move |transport: reqwest::ClientBuilder| {
+                    transport
+                        .redirect(Policy::none())
+                        .no_proxy()
+                        .resolve_to_addrs(&host, &addrs)
+                });
+            for (name, value) in &request.headers {
+                pending = pending.header(name, value);
+            }
+            let content_type = request
+                .header("content-type")
+                .unwrap_or("application/json")
+                .to_owned();
+            let response = pending
+                .body(request.body.clone(), content_type)
+                .stream()
+                .await
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        SendError::Timeout
+                    } else if matches!(error, laravel::http::client::Error::Connection(_)) {
+                        SendError::Connect
+                    } else {
+                        SendError::Other
+                    }
+                })?;
+            let status = response.status().as_u16();
+            let mut chunks = response.chunks();
+            let mut body: Vec<u8> = Vec::new();
+            while body.len() < request.max_response_bytes {
+                match futures_util::StreamExt::next(&mut chunks).await {
+                    Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                    Some(Err(_)) | None => break,
+                }
+            }
+            body.truncate(request.max_response_bytes);
+            Ok(WebhookResponse {
+                status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            })
+        })
+    }
+}
+
+/// Scripted [`WebhookSender`] for tests: answers `200 ok` unless responses were queued.
+#[derive(Debug, Clone, Default)]
+pub struct FakeWebhookSender {
+    state: Arc<FakeState>,
+}
+
+#[derive(Debug, Default)]
+struct FakeState {
+    script: Mutex<std::collections::VecDeque<Result<WebhookResponse, SendError>>>,
+    sent: Mutex<Vec<WebhookRequest>>,
+}
+
+impl FakeWebhookSender {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_response(&self, status: u16, body: &str) {
+        self.state
+            .script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(Ok(WebhookResponse {
+                status,
+                body: body.to_owned(),
+            }));
+    }
+
+    pub fn push_error(&self, error: SendError) {
+        self.state
+            .script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(Err(error));
+    }
+
+    pub fn requests(&self) -> Vec<WebhookRequest> {
+        self.state
+            .sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl WebhookSender for FakeWebhookSender {
+    fn send(&self, request: WebhookRequest) -> BoxFuture<'_, Result<WebhookResponse, SendError>> {
+        Box::pin(async move {
+            self.state
+                .sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request);
+            self.state
+                .script
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Ok(WebhookResponse {
+                        status: 200,
+                        body: "ok".to_owned(),
+                    })
+                })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery log
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct DeliveryLog<S: RecordStore> {
+    store: S,
+    registry: TableRegistry,
+}
+
+impl<S: RecordStore> DeliveryLog<S> {
+    fn schema(&self) -> Result<TableSchema, SpApiError> {
+        self.registry.get(SP_WEBHOOK_DELIVERIES).cloned()
+    }
+
+    async fn insert(
+        &self,
+        endpoint_id: &str,
+        event: &str,
+        payload: &Value,
+        tenant: Option<&str>,
+        status: &str,
+        response: Option<(i64, &str)>,
+    ) -> Result<String, SpApiError> {
+        let schema = self.schema()?;
+        let mut row = Map::new();
+        row.insert("endpoint_id".into(), json!(endpoint_id));
+        row.insert("event".into(), json!(event));
+        // PHP stores `json_encode($payload)`: a JSON string inside the json column.
+        row.insert(
+            "payload".into(),
+            Value::String(serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned())),
+        );
+        row.insert("status".into(), json!(status));
+        if let Some((code, body)) = response {
+            row.insert("response_status".into(), json!(code));
+            row.insert("response_body".into(), json!(body));
+        }
+        if let Some(column) = &schema.tenant_column {
+            row.insert(column.clone(), json!(tenant));
+        }
+        let mut tx = self.store.begin_tx().await?;
+        match self.store.insert(&mut tx, &schema, row).await {
+            Ok(created) => {
+                self.store.commit(tx).await?;
+                Ok(created
+                    .get(&schema.primary_key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned())
+            }
+            Err(error) => {
+                let _ = self.store.rollback(tx).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn finish(
+        &self,
+        delivery_id: &str,
+        status: &str,
+        response_status: Option<i64>,
+        response_body: &str,
+    ) -> Result<(), SpApiError> {
+        let schema = self.schema()?;
+        let mut data = Map::new();
+        data.insert("status".into(), json!(status));
+        data.insert("response_status".into(), json!(response_status));
+        data.insert("response_body".into(), json!(response_body));
+        let id = json!(delivery_id);
+        let mut tx = self.store.begin_tx().await?;
+        match self.store.update(&mut tx, &schema, &id, data, None).await {
+            Ok(_) => self.store.commit(tx).await,
+            Err(error) => {
+                let _ = self.store.rollback(tx).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn truncate_utf8(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Polls a future, turning a panic into `Err(())`.
+struct CatchUnwind<F>(std::pin::Pin<Box<F>>);
+
+impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
+    type Output = Result<F::Output, ()>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        match std::panic::catch_unwind(AssertUnwindSafe(|| this.0.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Ready(v)) => std::task::Poll::Ready(Ok(v)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(_) => std::task::Poll::Ready(Err(())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trigger (WebhookTrigger)
+// ---------------------------------------------------------------------------
+
+/// Receives the committed events of [`RecordService`] with the call's tenant.
+pub trait WebhookObserver: Send + Sync {
+    fn observe(&self, events: Vec<RecordEvent>, tenant: Option<String>) -> BoxFuture<'static, ()>;
+}
+
+struct TriggerInner<S: RecordStore> {
+    registry: TableRegistry,
+    settings: WebhookSettings,
+    queue: Arc<dyn WebhookQueue>,
+    log: DeliveryLog<S>,
+    reader: RecordService<S>,
+    failures: AtomicUsize,
+}
+
+/// PHP `WebhookTrigger`: matches subscriptions and queues a [`DispatchWebhookJob`] per
+/// matching endpoint for every committed create / update / delete.
+pub struct WebhookTrigger<S: RecordStore = InMemoryRecordStore> {
+    inner: Arc<TriggerInner<S>>,
+}
+
+impl<S: RecordStore> Clone for WebhookTrigger<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+fn tenant_of(row: &Value, schema: &TableSchema) -> Option<String> {
+    let column = schema.tenant_column.as_deref()?;
+    row.get(column).and_then(Value::as_str).map(str::to_owned)
+}
+
+impl<S: RecordStore + Clone + 'static> WebhookTrigger<S> {
+    pub fn new(
+        store: S,
+        registry: TableRegistry,
+        settings: WebhookSettings,
+        queue: Arc<dyn WebhookQueue>,
+    ) -> Self {
+        let reader = RecordService::new(store.clone(), registry.clone());
+        Self {
+            inner: Arc::new(TriggerInner {
+                log: DeliveryLog {
+                    store,
+                    registry: registry.clone(),
+                },
+                registry,
+                settings,
+                queue,
+                reader,
+                failures: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// Events that could not be fanned out (a failure never reaches the write).
+    pub fn failure_count(&self) -> usize {
+        self.inner.failures.load(Ordering::SeqCst)
+    }
+}
+
+impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
+    /// The row as it may leave the server.
+    fn payload(&self, record: &Value, schema: &TableSchema) -> Value {
+        let mut payload = sanitize::sanitize_record(record.clone(), schema, &self.registry);
+        if let Some(object) = payload.as_object_mut() {
+            for key in ALWAYS_EXCLUDED {
+                object.remove(key);
+            }
+            // Relation data (nested writes) is never part of a webhook body.
+            object.retain(|key, _| !schema.relations.contains_key(key.as_str()));
+        }
+        payload
+    }
+
+    async fn scan(
+        &self,
+        table: &str,
+        params: &[(&str, &str)],
+        tenant: Option<&str>,
+    ) -> Result<Vec<Value>, SpApiError> {
+        let opts = WriteOptions {
+            tenant_enabled: tenant.is_some(),
+            tenant_id: tenant.map(str::to_owned),
+            ..WriteOptions::trusted()
+        };
+        Ok(self
+            .reader
+            .list(table, params, &opts, &ListOptions::default())
+            .await?
+            .rows)
+    }
+
+    async fn handle_event(&self, event: &RecordEvent, ctx_tenant: Option<&str>) {
+        let (table, record, event_tenant, action) = match event {
+            RecordEvent::RecordCreated {
+                table,
+                record,
+                tenant_id,
+                ..
+            } => (table, record, tenant_id, "created"),
+            RecordEvent::RecordUpdated {
+                table,
+                record,
+                tenant_id,
+                ..
+            } => (table, record, tenant_id, "updated"),
+            RecordEvent::RecordDeleted {
+                table,
+                record,
+                tenant_id,
+                ..
+            }
+            | RecordEvent::RecordForceDeleted {
+                table,
+                record,
+                tenant_id,
+                ..
+            } => (table, record, tenant_id, "deleted"),
+            // PHP has no afterRestore webhook.
+            RecordEvent::RecordRestored { .. } => return,
+        };
+        if is_webhook_table(table) {
+            return;
+        }
+        let Ok(schema) = self.registry.get(table) else {
+            return;
+        };
+        let tenant = event_tenant
+            .clone()
+            .or_else(|| ctx_tenant.map(str::to_owned))
+            .or_else(|| tenant_of(record, schema));
+        let Some(endpoints) = self
+            .matching_endpoints(table, action, tenant.as_deref())
+            .await
+        else {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            return;
+        };
+        if endpoints.is_empty() {
+            return;
+        }
+        let payload = self.payload(record, schema);
+        let name = format!("{table}.{action}");
+        let size = serde_json::to_vec(&payload).map_or(usize::MAX, |b| b.len());
+        let max = self.settings.max_payload_bytes;
+        for endpoint_id in endpoints {
+            if max > 0 && size > max {
+                let logged = self
+                    .log
+                    .insert(
+                        &endpoint_id,
+                        &name,
+                        &json!({}),
+                        tenant.as_deref(),
+                        "failed",
+                        Some((413, "Payload too large")),
+                    )
+                    .await;
+                if logged.is_err() {
+                    self.failures.fetch_add(1, Ordering::SeqCst);
+                }
+                continue;
+            }
+            self.queue_one(&endpoint_id, &name, &payload, tenant.as_deref())
+                .await;
+        }
+    }
+
+    async fn queue_one(
+        &self,
+        endpoint_id: &str,
+        event: &str,
+        payload: &Value,
+        tenant: Option<&str>,
+    ) {
+        let Ok(delivery_id) = self
+            .log
+            .insert(endpoint_id, event, payload, tenant, "pending", None)
+            .await
+        else {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            return;
+        };
+        let job = DispatchWebhookJob {
+            delivery_id: delivery_id.clone(),
+            endpoint_id: endpoint_id.to_owned(),
+            event: event.to_owned(),
+            payload: payload.clone(),
+            tenant_id: tenant.map(str::to_owned),
+        };
+        let queue = self.queue.clone();
+        let has_runtime = tokio::runtime::Handle::try_current().is_ok();
+        let outcome = CatchUnwind(Box::pin(async move {
+            if has_runtime {
+                tokio::time::timeout(DISPATCH_TIMEOUT, queue.dispatch(job))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(SpApiError::new(
+                            500,
+                            HttpErrorCode::InternalServerError,
+                            "webhook queue dispatch timed out",
+                        ))
+                    })
+            } else {
+                queue.dispatch(job).await
+            }
+        }))
+        .await;
+        if !matches!(outcome, Ok(Ok(()))) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            // Do not leave a `pending` row that will never be delivered.
+            let _ = self
+                .log
+                .finish(
+                    &delivery_id,
+                    "failed",
+                    Some(503),
+                    "Webhook queue unavailable",
+                )
+                .await;
+        }
+    }
+
+    /// Ids of the active endpoints of `tenant` subscribed to `table` / `action`. `None` when
+    /// the lookup itself failed.
+    async fn matching_endpoints(
+        &self,
+        table: &str,
+        action: &str,
+        tenant: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let subs_schema = self.registry.get(SP_WEBHOOK_SUBSCRIPTIONS).ok()?;
+        let table_filter = format!("in.({table},*)");
+        let event_filter = format!("in.({action},*)");
+        let per_page = MAX_SUBSCRIPTIONS.to_string();
+        let subs = self
+            .scan(
+                SP_WEBHOOK_SUBSCRIPTIONS,
+                &[
+                    ("table_name", table_filter.as_str()),
+                    ("event", event_filter.as_str()),
+                    ("per_page", per_page.as_str()),
+                    ("total", "false"),
+                ],
+                tenant,
+            )
+            .await
+            .ok()?;
+        let mut ids: BTreeSet<String> = BTreeSet::new();
+        for sub in &subs {
+            // Defence in depth over the query: exact match and exact tenant (a row of no
+            // tenant never matches a tenant's event and vice versa).
+            let table_ok = matches!(sub["table_name"].as_str(), Some(t) if t == table || t == "*");
+            let event_ok = matches!(sub["event"].as_str(), Some(e) if e == action || e == "*");
+            if table_ok
+                && event_ok
+                && tenant_of(sub, subs_schema).as_deref() == tenant
+                && let Some(id) = sub["endpoint_id"].as_str()
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+        let endpoints_schema = self.registry.get(SP_WEBHOOK_ENDPOINTS).ok()?;
+        let mut active = Vec::new();
+        for id in ids {
+            let opts = WriteOptions {
+                tenant_enabled: tenant.is_some(),
+                tenant_id: tenant.map(str::to_owned),
+                ..WriteOptions::trusted()
+            };
+            let Ok(row) = self
+                .reader
+                .show(SP_WEBHOOK_ENDPOINTS, &json!(id), &opts, false)
+                .await
+            else {
+                continue;
+            };
+            if row["is_active"] == json!(true)
+                && tenant_of(&row, endpoints_schema).as_deref() == tenant
+            {
+                active.push(id);
+            }
+        }
+        Some(active)
+    }
+}
+
+impl<S: RecordStore + Clone + 'static> WebhookObserver for WebhookTrigger<S> {
+    fn observe(&self, events: Vec<RecordEvent>, tenant: Option<String>) -> BoxFuture<'static, ()> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            if !inner.settings.enabled {
+                return;
+            }
+            for event in events {
+                let worker = inner.clone();
+                let tenant = tenant.clone();
+                let outcome = CatchUnwind(Box::pin(async move {
+                    worker.handle_event(&event, tenant.as_deref()).await;
+                }))
+                .await;
+                if outcome.is_err() {
+                    inner.failures.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery service (DispatchWebhookJob::handle)
+// ---------------------------------------------------------------------------
+
+/// What one delivery attempt came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// 2xx.
+    Delivered,
+    /// Failed; try again after the delay.
+    Retry(Duration),
+    /// Failed and out of attempts.
+    GaveUp,
+    /// Refused for good (SSRF guard, oversize payload, missing or inactive endpoint): never
+    /// retried.
+    Rejected,
+}
+
+/// Runs a [`DispatchWebhookJob`]: reads the endpoint, re-validates its URL, signs, sends and
+/// logs. Never panics on bad input.
+pub struct WebhookDeliveryService<S: RecordStore = InMemoryRecordStore> {
+    store: S,
+    registry: TableRegistry,
+    settings: Arc<WebhookSettings>,
+    validator: UrlSecurityValidator,
+    sender: Arc<dyn WebhookSender>,
+    log: DeliveryLog<S>,
+}
+
+impl<S: RecordStore + Clone> Clone for WebhookDeliveryService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            registry: self.registry.clone(),
+            settings: self.settings.clone(),
+            validator: self.validator.clone(),
+            sender: self.sender.clone(),
+            log: self.log.clone(),
+        }
+    }
+}
+
+impl<S: RecordStore + Clone + 'static> WebhookDeliveryService<S> {
+    pub fn new(
+        store: S,
+        registry: TableRegistry,
+        settings: WebhookSettings,
+        validator: UrlSecurityValidator,
+        sender: Arc<dyn WebhookSender>,
+    ) -> Self {
+        Self {
+            log: DeliveryLog {
+                store: store.clone(),
+                registry: registry.clone(),
+            },
+            store,
+            registry,
+            settings: Arc::new(settings),
+            validator,
+            sender,
+        }
+    }
+
+    /// Logs a `pending` delivery and returns its id.
+    pub async fn create_pending(
+        &self,
+        endpoint_id: &str,
+        event: &str,
+        payload: &Value,
+        tenant: Option<&str>,
+    ) -> Result<String, SpApiError> {
+        self.log
+            .insert(endpoint_id, event, payload, tenant, "pending", None)
+            .await
+    }
+
+    /// `(url, secret)` of the active endpoint of the job's tenant.
+    async fn load_endpoint(&self, job: &DispatchWebhookJob) -> Option<(String, String)> {
+        let schema = self.registry.get(SP_WEBHOOK_ENDPOINTS).ok()?;
+        let id = json!(job.endpoint_id);
+        let mut tx = self.store.begin_tx().await.ok()?;
+        let found = self
+            .store
+            .find_by_id(&mut tx, schema, &id, job.tenant_id.as_deref(), false)
+            .await;
+        let _ = self.store.rollback(tx).await;
+        let row = found.ok()??;
+        if row["is_active"] != json!(true)
+            || tenant_of(&row, schema).as_deref() != job.tenant_id.as_deref()
+        {
+            return None;
+        }
+        let url = row["url"].as_str()?.to_owned();
+        let secret = row["secret"].as_str().filter(|s| !s.is_empty())?.to_owned();
+        Some((url, secret))
+    }
+
+    async fn fail(&self, job: &DispatchWebhookJob, code: i64, text: &str) {
+        let _ = self
+            .log
+            .finish(&job.delivery_id, "failed", Some(code), text)
+            .await;
+    }
+
+    /// One delivery attempt (`attempt` is 1-based). Updates the delivery row.
+    pub async fn attempt(&self, job: &DispatchWebhookJob, attempt: u32) -> AttemptOutcome {
+        let Some((url, secret)) = self.load_endpoint(job).await else {
+            self.fail(job, 404, "Webhook endpoint is missing or inactive")
+                .await;
+            return AttemptOutcome::Rejected;
+        };
+        let Ok(body) = serde_json::to_vec(&job.payload) else {
+            self.fail(job, 422, "Payload could not be encoded").await;
+            return AttemptOutcome::Rejected;
+        };
+        let max = self.settings.max_payload_bytes;
+        if max > 0 && body.len() > max {
+            self.fail(job, 413, "Payload too large").await;
+            return AttemptOutcome::Rejected;
+        }
+        let target = match self.validator.validate(&url).await {
+            Ok(target) => target,
+            Err(_) => {
+                self.fail(
+                    job,
+                    400,
+                    "Webhook URL failed security validation (SSRF protection)",
+                )
+                .await;
+                return AttemptOutcome::Rejected;
+            }
+        };
+        let headers = vec![
+            ("X-Webhook-Event".to_owned(), job.event.clone()),
+            (
+                "X-Webhook-Signature".to_owned(),
+                sign_payload(&secret, &body),
+            ),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("User-Agent".to_owned(), USER_AGENT.to_owned()),
+        ];
+        let keep = self.settings.response_body_max_bytes;
+        let request = WebhookRequest {
+            target,
+            headers,
+            body,
+            timeout: self.settings.timeout,
+            // Room to redact a secret echoed at the cut before truncating.
+            max_response_bytes: keep.saturating_add(secret.len()),
+        };
+        let sent = CatchUnwind(Box::pin(self.sender.send(request))).await;
+        match sent {
+            Ok(Ok(response)) => {
+                let redacted = response.body.replace(&secret, REDACTED);
+                let text = truncate_utf8(&redacted, keep);
+                let ok = (200..300).contains(&response.status);
+                let _ = self
+                    .log
+                    .finish(
+                        &job.delivery_id,
+                        if ok { "success" } else { "failed" },
+                        Some(i64::from(response.status)),
+                        text,
+                    )
+                    .await;
+                if ok {
+                    AttemptOutcome::Delivered
+                } else {
+                    Self::next(attempt)
+                }
+            }
+            Ok(Err(error)) => {
+                self.fail(job, 500, error.log_text()).await;
+                Self::next(attempt)
+            }
+            Err(()) => {
+                self.fail(job, 500, SendError::Other.log_text()).await;
+                Self::next(attempt)
+            }
+        }
+    }
+
+    fn next(attempt: u32) -> AttemptOutcome {
+        backoff_delay(attempt).map_or(AttemptOutcome::GaveUp, AttemptOutcome::Retry)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Write guard for the management tables
+// ---------------------------------------------------------------------------
+
+/// What a [`WebhookGuard`] sees of a write.
+pub struct GuardContext<'a> {
+    pub schema: &'a TableSchema,
+    pub action: WriteAction,
+    /// The validated payload; the guard may fill defaults.
+    pub data: &'a mut Map<String, Value>,
+    pub opts: &'a WriteOptions,
+    pub access: &'a AccessControl,
+    pub registry: &'a TableRegistry,
+}
+
+/// Checked by [`RecordService`] after payload validation on every create / update / upsert.
+pub trait WebhookGuard: Send + Sync {
+    fn check<'a>(&'a self, ctx: GuardContext<'a>) -> BoxFuture<'a, Result<(), SpApiError>>;
+}
+
+/// The guard of the `sp_webhook_*` tables: endpoint URL / secret validation and the
+/// subscription scope rule.
+#[derive(Debug, Clone)]
+pub struct WebhookWriteGuard {
+    validator: UrlSecurityValidator,
+}
+
+impl WebhookWriteGuard {
+    pub fn new(validator: UrlSecurityValidator) -> Self {
+        Self { validator }
+    }
+}
+
+fn field_error(field: &str, message: &str) -> SpApiError {
+    let mut errors = std::collections::BTreeMap::new();
+    errors.insert(field.to_owned(), vec![message.to_owned()]);
+    SpApiError::validation("Validation failed", errors)
+}
+
+impl WebhookGuard for WebhookWriteGuard {
+    fn check<'a>(&'a self, ctx: GuardContext<'a>) -> BoxFuture<'a, Result<(), SpApiError>> {
+        Box::pin(async move {
+            match ctx.schema.name.as_str() {
+                SP_WEBHOOK_ENDPOINTS => self.check_endpoint(ctx),
+                SP_WEBHOOK_SUBSCRIPTIONS => Self::check_subscription(ctx).await,
+                _ => Ok(()),
+            }
+        })
+    }
+}
+
+impl WebhookWriteGuard {
+    fn check_endpoint(&self, ctx: GuardContext<'_>) -> Result<(), SpApiError> {
+        if ctx.action == WriteAction::Upsert {
+            return Err(crate::auth::resource_not_available());
+        }
+        if let Some(url) = ctx.data.get("url") {
+            let url = url
+                .as_str()
+                .ok_or_else(|| field_error("url", "The url must be a string."))?;
+            self.validator.check_static(url).map_err(|rejection| {
+                field_error("url", &format!("The url is not allowed: {rejection}."))
+            })?;
+        }
+        if let Some(secret) = ctx.data.get("secret")
+            && secret.as_str().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(field_error("secret", "The secret must not be empty."));
+        }
+        if ctx.action == WriteAction::Create && ctx.data.get("is_active").is_none_or(Value::is_null)
+        {
+            ctx.data.insert("is_active".to_owned(), json!(true));
+        }
+        Ok(())
+    }
+
+    /// A subscription may only name an existing, readable table and a known event, and (for
+    /// HTTP callers) only tables the caller can read in full: the permission pipeline for
+    /// `read` passes and no own-records restriction applies. Otherwise a user holding only
+    /// `create:webhook` could subscribe to rows they are not allowed to see.
+    async fn check_subscription(ctx: GuardContext<'_>) -> Result<(), SpApiError> {
+        if ctx.action == WriteAction::Upsert {
+            return Err(crate::auth::resource_not_available());
+        }
+        if let Some(event) = ctx.data.get("event")
+            && !event
+                .as_str()
+                .is_some_and(|e| e == "*" || EVENTS.contains(&e))
+        {
+            return Err(field_error(
+                "event",
+                "The event must be one of created, updated, deleted or *.",
+            ));
+        }
+        let Some(table) = ctx.data.get("table_name") else {
+            return Ok(());
+        };
+        let Some(table) = table.as_str() else {
+            return Err(field_error(
+                "table_name",
+                "The table_name must be a string.",
+            ));
+        };
+        let principal = ctx
+            .opts
+            .actor_id
+            .as_ref()
+            .map(|id| AuthenticatedPrincipal { id: id.clone() });
+        let tenant = ctx.opts.tenant_id.as_deref();
+        let may_read = |schema: &TableSchema| {
+            let access = ctx.access;
+            let principal = principal.clone();
+            let schema = schema.clone();
+            async move {
+                access
+                    .authorize_action(&schema, Action::Read, principal.as_ref(), tenant)
+                    .await?;
+                if access
+                    .own_records_scope(&schema, principal.as_ref(), tenant)
+                    .await?
+                    .is_some()
+                {
+                    return Err(forbidden());
+                }
+                Ok::<(), SpApiError>(())
+            }
+        };
+        if table == "*" {
+            if ctx.opts.enforce_access {
+                for schema in ctx.registry.tables() {
+                    if is_webhook_table(&schema.name) || !schema.can_read {
+                        continue;
+                    }
+                    may_read(schema).await?;
+                }
+            }
+            return Ok(());
+        }
+        let schema = ctx
+            .registry
+            .get(table)
+            .ok()
+            .filter(|s| s.can_read && !is_webhook_table(&s.name))
+            .ok_or_else(|| field_error("table_name", "The table_name is not a webhook source."))?;
+        if ctx.opts.enforce_access {
+            may_read(schema).await?;
+        }
+        Ok(())
+    }
+}

@@ -21,7 +21,40 @@ pub struct SpApiRegistry {
     audit_queue: Option<AuditQueueHandle>,
     #[cfg(feature = "audit")]
     audit_filter: Option<AuditFilterHandle>,
+    #[cfg(feature = "webhooks")]
+    webhook_queue: Option<WebhookQueueHandle>,
+    #[cfg(feature = "webhooks")]
+    webhook_sender: Option<WebhookSenderHandle>,
+    #[cfg(feature = "webhooks")]
+    webhook_resolver: Option<WebhookResolverHandle>,
 }
+
+#[cfg(feature = "webhooks")]
+#[derive(Clone)]
+struct WebhookQueueHandle(std::sync::Arc<dyn crate::modules::webhooks::WebhookQueue>);
+#[cfg(feature = "webhooks")]
+#[derive(Clone)]
+struct WebhookSenderHandle(std::sync::Arc<dyn crate::modules::webhooks::WebhookSender>);
+#[cfg(feature = "webhooks")]
+#[derive(Clone)]
+struct WebhookResolverHandle(std::sync::Arc<dyn crate::security::HostResolver>);
+
+#[cfg(feature = "webhooks")]
+macro_rules! debug_handle {
+    ($($ty:ident),*) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(stringify!($ty))
+            }
+        }
+    )*};
+}
+#[cfg(feature = "webhooks")]
+debug_handle!(
+    WebhookQueueHandle,
+    WebhookSenderHandle,
+    WebhookResolverHandle
+);
 
 #[cfg(feature = "audit")]
 #[derive(Clone)]
@@ -65,6 +98,37 @@ impl SpApiRegistry {
         filter: impl crate::modules::audit::AuditLogFilter + 'static,
     ) -> &mut Self {
         self.audit_filter = Some(AuditFilterHandle(std::sync::Arc::new(filter)));
+        self
+    }
+
+    /// Where webhook jobs go instead of the application's `laravel::queue` (tests, hosts with
+    /// their own queue).
+    #[cfg(feature = "webhooks")]
+    pub fn webhook_queue(
+        &mut self,
+        queue: impl crate::modules::webhooks::WebhookQueue + 'static,
+    ) -> &mut Self {
+        self.webhook_queue = Some(WebhookQueueHandle(std::sync::Arc::new(queue)));
+        self
+    }
+
+    /// The HTTP sender webhook jobs use instead of the real one (tests).
+    #[cfg(feature = "webhooks")]
+    pub fn webhook_sender(
+        &mut self,
+        sender: impl crate::modules::webhooks::WebhookSender + 'static,
+    ) -> &mut Self {
+        self.webhook_sender = Some(WebhookSenderHandle(std::sync::Arc::new(sender)));
+        self
+    }
+
+    /// The DNS resolver the SSRF guard uses instead of the system one (tests).
+    #[cfg(feature = "webhooks")]
+    pub fn webhook_resolver(
+        &mut self,
+        resolver: impl crate::security::HostResolver + 'static,
+    ) -> &mut Self {
+        self.webhook_resolver = Some(WebhookResolverHandle(std::sync::Arc::new(resolver)));
         self
     }
 
@@ -192,6 +256,26 @@ fn with_audit_table(mut tables: TableRegistry, config: &Config) -> TableRegistry
     tables
 }
 
+/// With the `webhooks` feature and `SpWebhooksConfig::enabled`, the built-in `sp_webhook_*`
+/// tables join the registry (PHP merges `config('webhooks.tables')`). A host table of the
+/// same name wins.
+#[cfg(feature = "webhooks")]
+fn with_webhook_tables(mut tables: TableRegistry, config: &Config) -> TableRegistry {
+    if !config.section::<crate::config::SpWebhooksConfig>().enabled {
+        return tables;
+    }
+    let record = config.section::<SpRecordConfig>();
+    let tenant = record
+        .enable_tenant_id
+        .then_some(record.tenant_column.as_str());
+    for table in crate::modules::webhooks::webhook_tables(tenant) {
+        if tables.get(&table.name).is_err() {
+            tables.register_table(table);
+        }
+    }
+    tables
+}
+
 #[derive(Default)]
 pub struct SpApiRustServiceProvider {
     registry: SpApiRegistry,
@@ -232,6 +316,8 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let tables = with_builtin_tables(tables, app.config());
         #[cfg(feature = "audit")]
         let tables = with_audit_table(tables, app.config());
+        #[cfg(feature = "webhooks")]
+        let tables = with_webhook_tables(tables, app.config());
         app.instance(self.registry.clone());
         app.instance(tables.clone());
         app.instance(self.meta_registry.clone());
@@ -281,6 +367,54 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 }
                 app.instance(service);
                 records = records.with_audit_observer(std::sync::Arc::new(listener));
+            }
+        }
+        #[cfg(feature = "webhooks")]
+        {
+            use crate::modules::webhooks::{
+                LaravelWebhookQueue, ReqwestWebhookSender, WebhookDeliveryService, WebhookSettings,
+                WebhookTrigger, WebhookWriteGuard,
+            };
+            let config = app
+                .config()
+                .section::<crate::config::SpWebhooksConfig>()
+                .clone();
+            if config.enabled {
+                let settings = WebhookSettings::from_config(&config);
+                let mut validator =
+                    crate::security::UrlSecurityValidator::new(settings.allow_private_ips);
+                if let Some(resolver) = &self.registry.webhook_resolver {
+                    validator = validator.with_resolver(resolver.0.clone());
+                }
+                let queue: std::sync::Arc<dyn crate::modules::webhooks::WebhookQueue> =
+                    match &self.registry.webhook_queue {
+                        Some(handle) => handle.0.clone(),
+                        None => std::sync::Arc::new(LaravelWebhookQueue {
+                            connection: settings.queue_connection.clone(),
+                            queue: settings.queue_name.clone(),
+                        }),
+                    };
+                let sender: std::sync::Arc<dyn crate::modules::webhooks::WebhookSender> =
+                    match &self.registry.webhook_sender {
+                        Some(handle) => handle.0.clone(),
+                        None => std::sync::Arc::new(ReqwestWebhookSender),
+                    };
+                let trigger = WebhookTrigger::new(
+                    record_store.clone(),
+                    tables.clone(),
+                    settings.clone(),
+                    queue,
+                );
+                app.instance(WebhookDeliveryService::new(
+                    record_store.clone(),
+                    tables.clone(),
+                    settings,
+                    validator.clone(),
+                    sender,
+                ));
+                records = records
+                    .with_webhook_observer(std::sync::Arc::new(trigger))
+                    .with_webhook_guard(std::sync::Arc::new(WebhookWriteGuard::new(validator)));
             }
         }
         app.instance(rpc);

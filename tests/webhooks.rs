@@ -1,0 +1,1282 @@
+//! SPAPI-34: outgoing webhooks (HMAC, SSRF guard, retries, delivery log).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use sp_api_rust::SpApiRustServiceProvider;
+use sp_api_rust::auth::{
+    AccessControl, AuthenticatedPrincipal, InMemoryPermissionStore, PermissionService,
+};
+use sp_api_rust::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
+use sp_api_rust::crud::validation::WriteOptions;
+use sp_api_rust::modules::webhooks::{
+    AttemptOutcome, BACKOFF_SECONDS, DispatchWebhookJob, FakeWebhookSender, InMemoryWebhookQueue,
+    MAX_ATTEMPTS, SP_WEBHOOK_DELIVERIES, SP_WEBHOOK_ENDPOINTS, SP_WEBHOOK_SUBSCRIPTIONS, SendError,
+    WebhookDeliveryService, WebhookSettings, WebhookTrigger, WebhookWriteGuard, backoff_delay,
+    sign_payload, verify_signature, webhook_tables,
+};
+use sp_api_rust::schema::{ColumnDef, ColumnType, TableRegistry, TableSchema};
+use sp_api_rust::security::{StaticResolver, UrlRejection, UrlSecurityValidator};
+
+const SECRET: &str = "s3cr3t-signing-key-0123456789";
+
+fn notes() -> TableSchema {
+    TableSchema::new("notes")
+        .pms_name("note")
+        .tenant("tenant_id")
+        .hidden(["secret"])
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("title", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("password", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("secret", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("owner_id", ColumnType::String).nullable(true))
+}
+
+fn registry() -> TableRegistry {
+    let mut registry = TableRegistry::default();
+    registry.register_table(notes());
+    registry.register_table(
+        TableSchema::new("tasks")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true)),
+    );
+    for table in webhook_tables(Some("tenant_id")) {
+        registry.register_table(table);
+    }
+    registry
+}
+
+struct Harness {
+    service: RecordService<InMemoryRecordStore>,
+    delivery: WebhookDeliveryService,
+    queue: InMemoryWebhookQueue,
+    sender: FakeWebhookSender,
+    resolver: StaticResolver,
+    trigger: WebhookTrigger,
+}
+
+fn harness_with(settings: WebhookSettings) -> Harness {
+    let registry = registry();
+    let store = InMemoryRecordStore::new();
+    let queue = InMemoryWebhookQueue::new();
+    let sender = FakeWebhookSender::new();
+    let resolver = StaticResolver::new();
+    resolver.set("hooks.example.com", &["93.184.216.34"]);
+    let validator = UrlSecurityValidator::new(false).with_resolver(Arc::new(resolver.clone()));
+    let trigger = WebhookTrigger::new(
+        store.clone(),
+        registry.clone(),
+        settings.clone(),
+        Arc::new(queue.clone()),
+    );
+    let delivery = WebhookDeliveryService::new(
+        store.clone(),
+        registry.clone(),
+        settings,
+        validator.clone(),
+        Arc::new(sender.clone()),
+    );
+    let service = RecordService::new(store, registry)
+        .with_webhook_observer(Arc::new(trigger.clone()))
+        .with_webhook_guard(Arc::new(WebhookWriteGuard::new(validator)));
+    Harness {
+        service,
+        delivery,
+        queue,
+        sender,
+        resolver,
+        trigger,
+    }
+}
+
+fn harness() -> Harness {
+    harness_with(WebhookSettings {
+        enabled: true,
+        ..WebhookSettings::default()
+    })
+}
+
+fn opts(tenant: &str) -> WriteOptions {
+    WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some(tenant.to_owned()),
+        ..WriteOptions::trusted()
+    }
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(80)).await;
+}
+
+async fn endpoint(h: &Harness, tenant: &str, url: &str) -> String {
+    let row = h
+        .service
+        .create(
+            SP_WEBHOOK_ENDPOINTS,
+            json!({"name": "ep", "url": url, "secret": SECRET}),
+            &opts(tenant),
+        )
+        .await
+        .unwrap();
+    row["id"].as_str().unwrap().to_owned()
+}
+
+async fn subscribe(h: &Harness, tenant: &str, endpoint_id: &str, table: &str, event: &str) {
+    h.service
+        .create(
+            SP_WEBHOOK_SUBSCRIPTIONS,
+            json!({"endpoint_id": endpoint_id, "table_name": table, "event": event}),
+            &opts(tenant),
+        )
+        .await
+        .unwrap();
+}
+
+async fn rows(h: &Harness, table: &str) -> Vec<Value> {
+    h.service
+        .list(
+            table,
+            &[("per_page", "100")],
+            &WriteOptions::trusted(),
+            &ListOptions::default(),
+        )
+        .await
+        .unwrap()
+        .rows
+}
+
+// ---------------------------------------------------------------------------
+// SSRF guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ssrf_matrix_rejects_internal_targets_and_passes_public_ones() {
+    let v = UrlSecurityValidator::new(false);
+    let rejected = [
+        "http://127.0.0.1/hook",
+        "http://127.255.255.254/",
+        "http://10.0.0.1/",
+        "http://172.16.0.1/",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/",
+        "http://0.0.0.0/",
+        "http://224.0.0.1/",
+        "http://255.255.255.255/",
+        "http://[::1]/",
+        "http://[::]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::127.0.0.1]/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[fc00::1]/",
+        "http://[fd12:3456::1]/",
+        "http://[fe80::1]/",
+        "http://[ff02::1]/",
+        "http://[64:ff9b::7f00:1]/",
+        "http://[2002:7f00:1::]/",
+        "http://[2001:db8::1]/",
+        "http://0x7f.1/",
+        "http://2130706433/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
+        "http://localhost/",
+        "http://LOCALHOST./",
+        "http://api.localhost/",
+        "http://db.internal/",
+        "http://printer.local/",
+        "http://intranet/",
+        "http://good.example.com@127.0.0.1/",
+        "http://user:pw@example.com/",
+        "file:///etc/passwd",
+        "ftp://example.com/",
+        "gopher://example.com/",
+        "javascript:alert(1)",
+        "",
+        "not a url",
+        " http://example.com/",
+    ];
+    for url in rejected {
+        assert!(v.check_static(url).is_err(), "must reject {url:?}");
+    }
+    assert_eq!(
+        v.check_static("file:///etc/passwd"),
+        Err(UrlRejection::Scheme)
+    );
+    assert_eq!(
+        v.check_static("http://good@127.0.0.1/"),
+        Err(UrlRejection::UserInfo)
+    );
+    for url in [
+        "https://example.com/hook",
+        "http://example.com:8080/x?y=1",
+        "https://8.8.8.8/",
+        "https://[2606:4700:4700::1111]/",
+    ] {
+        assert!(v.check_static(url).is_ok(), "must accept {url:?}");
+    }
+    assert!(UrlSecurityValidator::is_public_http_url(
+        "https://example.com/hook"
+    ));
+    assert!(!UrlSecurityValidator::is_public_http_url(
+        "http://127.0.0.1"
+    ));
+    // The development switch skips the range checks but never the scheme.
+    let dev = UrlSecurityValidator::new(true);
+    assert!(dev.check_static("http://127.0.0.1:9000/").is_ok());
+    assert!(dev.check_static("file:///etc/passwd").is_err());
+}
+
+#[tokio::test]
+async fn resolved_addresses_are_all_validated_and_pinned() {
+    let resolver = StaticResolver::new();
+    resolver.set("ok.example.com", &["93.184.216.34", "93.184.216.35"]);
+    resolver.set("mixed.example.com", &["93.184.216.34", "127.0.0.1"]);
+    resolver.set("meta.example.com", &["169.254.169.254"]);
+    resolver.set("v6.example.com", &["::ffff:10.0.0.1"]);
+    resolver.set("empty.example.com", &[]);
+    let v = UrlSecurityValidator::new(false).with_resolver(Arc::new(resolver.clone()));
+
+    let target = v.validate("https://ok.example.com/h").await.unwrap();
+    assert_eq!(target.port, 443);
+    assert_eq!(target.addrs.len(), 2);
+    assert!(target.addrs.iter().all(|a| a.port() == 443));
+    for bad in [
+        "https://mixed.example.com/",
+        "https://meta.example.com/",
+        "https://v6.example.com/",
+    ] {
+        assert_eq!(
+            v.validate(bad).await,
+            Err(UrlRejection::PrivateAddress),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        v.validate("https://empty.example.com/").await,
+        Err(UrlRejection::Unresolvable)
+    );
+    assert_eq!(
+        v.validate("https://nxdomain.example.com/").await,
+        Err(UrlRejection::Unresolvable)
+    );
+    // A literal IP needs no lookup.
+    let before = resolver.lookups();
+    assert!(v.validate("https://8.8.8.8/").await.is_ok());
+    assert!(v.validate("http://127.0.0.1/").await.is_err());
+    assert_eq!(resolver.lookups(), before);
+}
+
+#[tokio::test]
+async fn dns_rebinding_after_endpoint_creation_is_caught_at_send_time() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    // The host now resolves to the metadata address (rebinding).
+    h.resolver.set("hooks.example.com", &["169.254.169.254"]);
+    let job = DispatchWebhookJob {
+        delivery_id: delivery_row(&h, &ep, "t1").await,
+        endpoint_id: ep,
+        event: "notes.created".into(),
+        payload: json!({"id": 1}),
+        tenant_id: Some("t1".into()),
+    };
+    assert_eq!(h.delivery.attempt(&job, 1).await, AttemptOutcome::Rejected);
+    assert!(h.sender.requests().is_empty(), "nothing may be sent");
+    let log = &rows(&h, SP_WEBHOOK_DELIVERIES).await[0];
+    assert_eq!(log["status"], "failed");
+    assert_eq!(log["response_status"], 400);
+}
+
+#[tokio::test]
+async fn sender_receives_the_validated_addresses_not_the_name() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    let job = job_for(&h, &ep, "t1", json!({"id": 1})).await;
+    assert_eq!(h.delivery.attempt(&job, 1).await, AttemptOutcome::Delivered);
+    let sent = h.sender.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].target.addrs,
+        vec!["93.184.216.34:443".parse().unwrap()]
+    );
+}
+
+async fn delivery_row(h: &Harness, endpoint_id: &str, tenant: &str) -> String {
+    h.delivery
+        .create_pending(
+            endpoint_id,
+            "notes.created",
+            &json!({"id": 1}),
+            Some(tenant),
+        )
+        .await
+        .unwrap()
+}
+
+async fn job_for(h: &Harness, ep: &str, tenant: &str, payload: Value) -> DispatchWebhookJob {
+    let delivery_id = h
+        .delivery
+        .create_pending(ep, "notes.created", &payload, Some(tenant))
+        .await
+        .unwrap();
+    DispatchWebhookJob {
+        delivery_id,
+        endpoint_id: ep.to_owned(),
+        event: "notes.created".into(),
+        payload,
+        tenant_id: Some(tenant.to_owned()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HMAC
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hmac_known_answer_and_constant_time_verify() {
+    // RFC 4231 test case 2.
+    let sig = sign_payload("Jefe", b"what do ya want for nothing?");
+    assert_eq!(
+        sig,
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    assert!(verify_signature(
+        "Jefe",
+        b"what do ya want for nothing?",
+        &sig
+    ));
+    assert!(!verify_signature(
+        "Jeff",
+        b"what do ya want for nothing?",
+        &sig
+    ));
+    assert!(!verify_signature(
+        "Jefe",
+        b"what do ya want for nothing",
+        &sig
+    ));
+    assert!(!verify_signature("Jefe", b"x", "zz"));
+    assert!(!verify_signature("Jefe", b"x", ""));
+}
+
+#[tokio::test]
+async fn delivery_is_signed_over_the_exact_body_with_php_headers() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    let job = job_for(&h, &ep, "t1", json!({"id": 7, "title": "hi"})).await;
+    assert_eq!(h.delivery.attempt(&job, 1).await, AttemptOutcome::Delivered);
+    let req = &h.sender.requests()[0];
+    assert_eq!(req.header("x-webhook-event"), Some("notes.created"));
+    assert_eq!(req.header("content-type"), Some("application/json"));
+    assert!(req.header("user-agent").unwrap().starts_with("sp-api-rust"));
+    assert_eq!(
+        req.header("x-webhook-signature").unwrap(),
+        sign_payload(SECRET, &req.body)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&req.body).unwrap(),
+        json!({"id": 7, "title": "hi"})
+    );
+    assert_eq!(req.timeout, Duration::from_secs(10));
+}
+
+// ---------------------------------------------------------------------------
+// Matching, payloads, tenants
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn subscriptions_match_by_table_event_and_tenant_and_only_active_endpoints() {
+    let h = harness();
+    let exact = endpoint(&h, "t1", "https://hooks.example.com/exact").await;
+    let wildcard = endpoint(&h, "t1", "https://hooks.example.com/wild").await;
+    let other_table = endpoint(&h, "t1", "https://hooks.example.com/other").await;
+    let other_event = endpoint(&h, "t1", "https://hooks.example.com/ev").await;
+    let foreign = endpoint(&h, "t2", "https://hooks.example.com/t2").await;
+    let inactive = h
+        .service
+        .create(
+            SP_WEBHOOK_ENDPOINTS,
+            json!({"name": "off", "url": "https://hooks.example.com/off", "secret": SECRET, "is_active": false}),
+            &opts("t1"),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    subscribe(&h, "t1", &exact, "notes", "created").await;
+    subscribe(&h, "t1", &wildcard, "*", "*").await;
+    subscribe(&h, "t1", &other_table, "tasks", "created").await;
+    subscribe(&h, "t1", &other_event, "notes", "deleted").await;
+    subscribe(&h, "t2", &foreign, "notes", "created").await;
+    subscribe(&h, "t1", &inactive, "notes", "created").await;
+    // t2's subscription row pointing at t1's endpoint must not deliver either.
+    subscribe(&h, "t2", &exact, "notes", "created").await;
+    settle().await;
+    h.queue.take_jobs();
+
+    h.service
+        .create("notes", json!({"title": "a"}), &opts("t1"))
+        .await
+        .unwrap();
+    settle().await;
+    let mut got: Vec<String> = h.queue.jobs().into_iter().map(|j| j.endpoint_id).collect();
+    got.sort();
+    let mut want = vec![exact.clone(), wildcard.clone()];
+    want.sort();
+    assert_eq!(got, want);
+    assert!(h.queue.jobs().iter().all(|j| j.event == "notes.created"));
+    assert!(
+        h.queue
+            .jobs()
+            .iter()
+            .all(|j| j.tenant_id.as_deref() == Some("t1"))
+    );
+    // One pending delivery row per job, tenant stamped.
+    let log = rows(&h, SP_WEBHOOK_DELIVERIES).await;
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|r| r["status"] == "pending"));
+    assert!(log.iter().all(|r| r["tenant_id"] == "t1"));
+
+    // Update and delete map to `updated` / `deleted`.
+    h.queue.take_jobs();
+    h.service
+        .update("notes", &json!(1), json!({"title": "b"}), &opts("t1"), None)
+        .await
+        .unwrap();
+    settle().await;
+    let events: Vec<String> = h.queue.take_jobs().into_iter().map(|j| j.event).collect();
+    assert_eq!(events, vec!["notes.updated".to_owned()]); // wildcard only
+    h.service
+        .delete("notes", &json!(1), &opts("t1"), None)
+        .await
+        .unwrap();
+    settle().await;
+    let mut events: Vec<String> = h.queue.take_jobs().into_iter().map(|j| j.event).collect();
+    events.sort();
+    assert_eq!(
+        events,
+        vec!["notes.deleted".to_owned(), "notes.deleted".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn tenant_without_subscriptions_gets_nothing_and_null_tenant_never_matches_tenant_rows() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/a").await;
+    subscribe(&h, "t1", &ep, "*", "*").await;
+    settle().await;
+    h.queue.take_jobs();
+    h.service
+        .create("notes", json!({"title": "x"}), &opts("t9"))
+        .await
+        .unwrap();
+    // A trusted write with no tenant at all must not fan out to every tenant either.
+    h.service
+        .create(
+            "notes",
+            json!({"title": "y", "tenant_id": "t1"}),
+            &WriteOptions::trusted(),
+        )
+        .await
+        .ok();
+    settle().await;
+    assert!(
+        h.queue
+            .jobs()
+            .iter()
+            .all(|j| j.tenant_id.as_deref() == Some("t1")),
+        "{:?}",
+        h.queue.jobs()
+    );
+    assert!(h.queue.jobs().len() <= 1);
+}
+
+#[tokio::test]
+async fn job_payload_is_sanitized_and_carries_no_secret_or_url() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    subscribe(&h, "t1", &ep, "notes", "*").await;
+    settle().await;
+    h.queue.take_jobs();
+    h.service
+        .create(
+            "notes",
+            json!({"title": "t", "password": "hunter2", "secret": "top-secret-value"}),
+            &opts("t1"),
+        )
+        .await
+        .unwrap();
+    settle().await;
+    let jobs = h.queue.jobs();
+    assert_eq!(jobs.len(), 1);
+    let payload = &jobs[0].payload;
+    assert_eq!(payload["title"], "t");
+    assert!(payload.get("secret").is_none(), "hidden column");
+    assert!(payload.get("password").is_none(), "excluded attribute");
+    assert!(payload.get("deleted_at").is_none());
+    let wire = serde_json::to_string(&jobs[0]).unwrap();
+    assert!(!wire.contains("top-secret-value"));
+    assert!(!wire.contains("hunter2"));
+    assert!(
+        !wire.contains(SECRET),
+        "endpoint secret never enters the queue"
+    );
+    assert!(
+        !wire.contains("hooks.example.com"),
+        "url is re-read at send time"
+    );
+    // The delivery row logs the sanitized body too.
+    let log = &rows(&h, SP_WEBHOOK_DELIVERIES).await[0];
+    let logged = log["payload"].to_string();
+    assert!(!logged.contains("top-secret-value") && !logged.contains("hunter2"));
+    assert!(!log.to_string().contains(SECRET));
+}
+
+#[tokio::test]
+async fn webhook_tables_never_trigger_webhooks_and_oversized_payloads_are_failed_not_queued() {
+    let h = harness_with(WebhookSettings {
+        enabled: true,
+        max_payload_bytes: 64,
+        ..WebhookSettings::default()
+    });
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    subscribe(&h, "t1", &ep, "*", "*").await;
+    settle().await;
+    assert!(h.queue.jobs().is_empty(), "no loop on sp_webhook_* writes");
+    h.service
+        .create("notes", json!({"title": "x".repeat(200)}), &opts("t1"))
+        .await
+        .unwrap();
+    settle().await;
+    assert!(h.queue.jobs().is_empty());
+    let log = rows(&h, SP_WEBHOOK_DELIVERIES).await;
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["status"], "failed");
+    assert_eq!(log[0]["response_status"], 413);
+}
+
+#[tokio::test]
+async fn disabled_module_dispatches_nothing() {
+    let h = harness_with(WebhookSettings::default());
+    assert!(!WebhookSettings::default().enabled);
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    subscribe(&h, "t1", &ep, "*", "*").await;
+    h.service
+        .create("notes", json!({"title": "x"}), &opts("t1"))
+        .await
+        .unwrap();
+    settle().await;
+    assert!(h.queue.jobs().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Delivery, retries, logging
+// ---------------------------------------------------------------------------
+
+#[test]
+fn backoff_schedule_is_bounded() {
+    assert_eq!(MAX_ATTEMPTS, 3);
+    assert_eq!(BACKOFF_SECONDS, [60, 300, 600]);
+    assert_eq!(backoff_delay(1), Some(Duration::from_secs(60)));
+    assert_eq!(backoff_delay(2), Some(Duration::from_secs(300)));
+    assert_eq!(backoff_delay(3), None);
+    assert_eq!(backoff_delay(0), None);
+    assert_eq!(backoff_delay(99), None);
+}
+
+#[tokio::test]
+async fn failures_retry_on_schedule_then_give_up_and_log() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    let job = job_for(&h, &ep, "t1", json!({"id": 1})).await;
+    h.sender.push_response(500, "boom");
+    h.sender.push_response(503, "later");
+    h.sender.push_error(SendError::Timeout);
+    assert_eq!(
+        h.delivery.attempt(&job, 1).await,
+        AttemptOutcome::Retry(Duration::from_secs(60))
+    );
+    let log = &rows(&h, SP_WEBHOOK_DELIVERIES).await[0];
+    assert_eq!(log["status"], "failed");
+    assert_eq!(log["response_status"], 500);
+    assert_eq!(log["response_body"], "boom");
+    assert_eq!(
+        h.delivery.attempt(&job, 2).await,
+        AttemptOutcome::Retry(Duration::from_secs(300))
+    );
+    assert_eq!(h.delivery.attempt(&job, 3).await, AttemptOutcome::GaveUp);
+    let log = &rows(&h, SP_WEBHOOK_DELIVERIES).await[0];
+    assert_eq!(log["status"], "failed");
+    assert_eq!(
+        log["response_status"], 500,
+        "timeout is logged as 500 like PHP"
+    );
+    assert_eq!(h.sender.requests().len(), 3);
+    // A later success flips the same row.
+    assert_eq!(h.delivery.attempt(&job, 1).await, AttemptOutcome::Delivered);
+    let all = rows(&h, SP_WEBHOOK_DELIVERIES).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0]["status"], "success");
+    assert_eq!(all[0]["response_status"], 200);
+}
+
+#[tokio::test]
+async fn only_2xx_is_success_and_redirects_are_failures_never_followed() {
+    for (status, ok) in [
+        (200, true),
+        (201, true),
+        (204, true),
+        (299, true),
+        (301, false),
+        (302, false),
+        (400, false),
+        (404, false),
+        (500, false),
+    ] {
+        let h = harness();
+        let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+        let job = job_for(&h, &ep, "t1", json!({"id": 1})).await;
+        h.sender.push_response(status, "x");
+        let outcome = h.delivery.attempt(&job, 1).await;
+        assert_eq!(outcome == AttemptOutcome::Delivered, ok, "{status}");
+        assert_eq!(
+            h.sender.requests().len(),
+            1,
+            "a {status} is never re-requested"
+        );
+    }
+}
+
+#[tokio::test]
+async fn response_bodies_are_truncated_and_never_leak_the_secret_or_error_details() {
+    let h = harness_with(WebhookSettings {
+        enabled: true,
+        response_body_max_bytes: 16,
+        ..WebhookSettings::default()
+    });
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    let job = job_for(&h, &ep, "t1", json!({"id": 1})).await;
+    h.sender
+        .push_response(200, &format!("{SECRET}{}", "y".repeat(500)));
+    h.delivery.attempt(&job, 1).await;
+    let log = &rows(&h, SP_WEBHOOK_DELIVERIES).await[0];
+    let body = log["response_body"].as_str().unwrap();
+    assert!(body.len() <= 16);
+    assert!(!body.contains(SECRET));
+    // A transport error stores a fixed text, not the library message (which may carry the URL).
+    h.sender.push_error(SendError::Connect);
+    h.delivery.attempt(&job, 1).await;
+    let log = &rows(&h, SP_WEBHOOK_DELIVERIES).await[0];
+    assert!(
+        !log["response_body"]
+            .as_str()
+            .unwrap()
+            .contains("example.com")
+    );
+    assert_eq!(log["status"], "failed");
+}
+
+#[tokio::test]
+async fn missing_inactive_or_foreign_tenant_endpoint_is_a_terminal_failure() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    let mut job = job_for(&h, &ep, "t1", json!({"id": 1})).await;
+    // Wrong tenant on the job: the endpoint is not visible.
+    job.tenant_id = Some("t2".into());
+    assert_eq!(h.delivery.attempt(&job, 1).await, AttemptOutcome::Rejected);
+    job.tenant_id = Some("t1".into());
+    job.endpoint_id = "00000000-0000-0000-0000-000000000000".into();
+    assert_eq!(h.delivery.attempt(&job, 1).await, AttemptOutcome::Rejected);
+    // Deactivated after the event.
+    let job = job_for(&h, &ep, "t1", json!({"id": 1})).await;
+    h.service
+        .patch(
+            SP_WEBHOOK_ENDPOINTS,
+            &json!(ep),
+            json!({"is_active": false}),
+            &opts("t1"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.delivery.attempt(&job, 1).await, AttemptOutcome::Rejected);
+    assert!(h.sender.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_failing_queue_or_sender_never_fails_the_write() {
+    let h = harness();
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    subscribe(&h, "t1", &ep, "notes", "*").await;
+    settle().await;
+    h.queue.fail_dispatch(true);
+    h.service
+        .create("notes", json!({"title": "a"}), &opts("t1"))
+        .await
+        .unwrap();
+    settle().await;
+    h.queue.fail_dispatch(false);
+    h.queue.panic_on_dispatch(true);
+    h.service
+        .create("notes", json!({"title": "b"}), &opts("t1"))
+        .await
+        .unwrap();
+    settle().await;
+    h.queue.panic_on_dispatch(false);
+    assert!(h.trigger.failure_count() >= 2);
+    assert_eq!(rows(&h, "notes").await.len(), 2);
+    // Failed dispatches leave no pending delivery row behind.
+    assert!(
+        rows(&h, SP_WEBHOOK_DELIVERIES)
+            .await
+            .iter()
+            .all(|r| r["status"] == "failed")
+    );
+    // A slow queue does not delay the write either.
+    h.queue.delay_dispatch(Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    h.service
+        .create("notes", json!({"title": "c"}), &opts("t1"))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(300));
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint management (service level)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn endpoint_urls_are_validated_on_create_and_update_and_secret_is_hidden() {
+    let h = harness();
+    for bad in [
+        "http://127.0.0.1/x",
+        "http://169.254.169.254/",
+        "file:///etc/passwd",
+        "http://good@evil.example.com/",
+        "http://localhost/",
+    ] {
+        let err = h
+            .service
+            .create(
+                SP_WEBHOOK_ENDPOINTS,
+                json!({"name": "n", "url": bad, "secret": SECRET}),
+                &opts("t1"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 422, "{bad}");
+    }
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    let err = h
+        .service
+        .patch(
+            SP_WEBHOOK_ENDPOINTS,
+            &json!(ep),
+            json!({"url": "http://10.0.0.5/"}),
+            &opts("t1"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+    let err = h
+        .service
+        .patch(
+            SP_WEBHOOK_ENDPOINTS,
+            &json!(ep),
+            json!({"secret": ""}),
+            &opts("t1"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+    // Reads (service list / show) never carry the secret.
+    for row in rows(&h, SP_WEBHOOK_ENDPOINTS).await {
+        assert!(row.get("secret").is_none());
+        assert_eq!(row["is_active"], true, "defaults to active");
+    }
+    // And it is not filterable (secret oracle).
+    let err = h
+        .service
+        .list(
+            SP_WEBHOOK_ENDPOINTS,
+            &[("secret", "like.s3")],
+            &opts("t1"),
+            &ListOptions::default(),
+        )
+        .await;
+    assert!(err.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+struct TestAuth;
+impl laravel::http::Middleware for TestAuth {
+    async fn handle(
+        &self,
+        mut request: laravel::http::Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        if let Some(id) = request.header("x-test-principal").map(str::to_owned) {
+            request
+                .extensions_mut()
+                .insert(AuthenticatedPrincipal { id });
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+fn http_app(queue: InMemoryWebhookQueue, sender: FakeWebhookSender) -> Application {
+    use sp_api_rust::SpRecordConfig;
+    use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+    use sp_api_rust::http::middleware::RequestIdMiddleware;
+    use sp_api_rust::http::router::register_api_routes;
+    let store = Arc::new(InMemoryPermissionStore::new());
+    for perm in [
+        "view:webhook",
+        "create:webhook",
+        "update:webhook",
+        "delete:webhook",
+        "view:note",
+        "create:note",
+    ] {
+        store.grant("hooks", perm);
+    }
+    // With `--features permissions` the built-in tables exist too and `*` needs them all.
+    store.grant("hooks", "view:permission");
+    store.grant("hooks", "view:role");
+    store.grant("hooks", "view:audit_log");
+    store.grant("viewer", "view:webhook");
+    for perm in ["view:webhook", "create:webhook", "update:webhook"] {
+        store.grant("nonote", perm);
+        store.grant("ownonly", perm);
+    }
+    store.grant("ownonly", "view:note");
+    store.grant("ownonly", "viewOwn:note");
+    store.grant("plain", "view:note");
+    store.assign_role("h1", "hooks");
+    store.assign_role("h2", "hooks");
+    store.assign_role("v1", "viewer");
+    store.assign_role("n1", "nonote");
+    store.assign_role("o1", "ownonly");
+    store.assign_role("p1", "plain");
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("SP_ENABLE_TENANT_ID", "true"),
+            ("SP_WEBHOOKS_ENABLED", "true"),
+        ])
+        .with_providers(move |providers| {
+            let store = store.clone();
+            let queue = queue.clone();
+            let sender = sender.clone();
+            providers.add(SpApiRustServiceProvider::new(move |reg| {
+                reg.register_table(notes().owner_column("owner_id"));
+                reg.webhook_queue(queue.clone());
+                reg.webhook_sender(sender.clone());
+                reg.access_control(
+                    AccessControl::new()
+                        .with_permission_service(PermissionService::new(store.clone())),
+                );
+            }));
+        })
+        .with_middleware(|m, _| {
+            m.append(RequestIdMiddleware);
+            m.append(TestAuth);
+            m.append(PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| register_api_routes(route, &cfg));
+        })
+        .create()
+}
+
+async fn post(
+    app: &Application,
+    path: &str,
+    who: Option<&str>,
+    tenant: &str,
+    body: Value,
+) -> laravel::testing::TestResponse {
+    let mut r = app.post(path).header("X-Tenant-ID", tenant);
+    if let Some(who) = who {
+        r = r.header("X-Test-Principal", who);
+    }
+    r.json(body).await
+}
+
+async fn get(
+    app: &Application,
+    path: &str,
+    who: Option<&str>,
+    tenant: &str,
+) -> laravel::testing::TestResponse {
+    let mut r = app.get(path).header("X-Tenant-ID", tenant);
+    if let Some(who) = who {
+        r = r.header("X-Test-Principal", who);
+    }
+    r.await
+}
+
+#[laravel::test]
+async fn http_management_is_authenticated_permission_gated_tenant_scoped_and_hides_the_secret() {
+    let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
+    let body = json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET});
+    let path = "/api/v1/sp_webhook_endpoints";
+
+    let res = post(&app, path, None, "t1", body.clone()).await;
+    assert_eq!(res.status().as_u16(), 401);
+    assert_eq!(res.json()["error_code"], 10002);
+    let res = post(&app, path, Some("v1"), "t1", body.clone()).await;
+    assert_eq!(res.status().as_u16(), 403);
+    assert_eq!(res.json()["error_code"], 10008);
+    let res = get(&app, path, None, "t1").await;
+    assert_eq!(res.status().as_u16(), 401);
+    let res = get(&app, path, Some("p1"), "t1").await;
+    assert_eq!(res.status().as_u16(), 403);
+
+    let res = post(&app, path, Some("h1"), "t1", body.clone()).await;
+    assert_eq!(res.status().as_u16(), 201, "{}", res.json());
+    assert!(res.json()["data"].get("secret").is_none());
+    assert!(!res.json().to_string().contains(SECRET));
+    let id = res.json()["data"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 36, "uuid id");
+
+    let list = get(&app, path, Some("h1"), "t1").await.json();
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert!(!list.to_string().contains(SECRET));
+    let show = get(&app, &format!("{path}/{id}"), Some("v1"), "t1")
+        .await
+        .json();
+    assert_eq!(show["data"]["url"], "https://hooks.example.com/in");
+    assert!(show["data"].get("secret").is_none());
+    // Not filterable / sortable by the hidden secret.
+    let oracle = get(
+        &app,
+        &format!("{path}?secret=like.s3cr3t"),
+        Some("h1"),
+        "t1",
+    )
+    .await;
+    assert!(oracle.status().as_u16() >= 400);
+
+    // Another tenant sees nothing and cannot read or change it.
+    let other = get(&app, path, Some("h2"), "t2").await.json();
+    assert_eq!(other["data"].as_array().unwrap().len(), 0);
+    let res = get(&app, &format!("{path}/{id}"), Some("h2"), "t2").await;
+    assert_eq!(res.status().as_u16(), 404);
+    let res = app
+        .patch(format!("{path}/{id}"))
+        .header("X-Tenant-ID", "t2")
+        .header("X-Test-Principal", "h2")
+        .json(json!({"name": "stolen"}))
+        .await;
+    assert_eq!(res.status().as_u16(), 404);
+
+    // SSRF rejected over HTTP with the validation envelope.
+    let res = post(
+        &app,
+        path,
+        Some("h1"),
+        "t1",
+        json!({"name": "n", "url": "http://169.254.169.254/", "secret": SECRET}),
+    )
+    .await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert_eq!(res.json()["error_code"], 10004);
+}
+
+#[laravel::test]
+async fn http_subscriptions_cannot_exfiltrate_tables_the_caller_cannot_read() {
+    let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
+    let ep = post(
+        &app,
+        "/api/v1/sp_webhook_endpoints",
+        Some("h1"),
+        "t1",
+        json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}),
+    )
+    .await
+    .json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = "/api/v1/sp_webhook_subscriptions";
+    let sub =
+        |table: &str, event: &str| json!({"endpoint_id": ep, "table_name": table, "event": event});
+    // Can read notes: allowed.
+    let ok = post(&app, path, Some("h1"), "t1", sub("notes", "created")).await;
+    assert_eq!(ok.status().as_u16(), 201, "{}", ok.json());
+    let wildcard = post(&app, path, Some("h1"), "t1", sub("*", "*")).await;
+    assert_eq!(wildcard.status().as_u16(), 201, "{}", wildcard.json());
+    // Cannot read notes at all, or only their own rows: refused (403 / 10008).
+    for who in ["n1", "o1"] {
+        for table in ["notes", "*"] {
+            let res = post(&app, path, Some(who), "t1", sub(table, "created")).await;
+            assert_eq!(res.status().as_u16(), 403, "{who} {table}");
+            assert_eq!(res.json()["error_code"], 10008);
+        }
+    }
+    // Unknown table / webhook tables / bad events: 422.
+    for (table, event) in [
+        ("nope", "created"),
+        ("sp_webhook_endpoints", "created"),
+        ("notes", "exploded"),
+    ] {
+        let res = post(&app, path, Some("h1"), "t1", sub(table, event)).await;
+        assert_eq!(res.status().as_u16(), 422, "{table} {event}");
+    }
+    // Moving an existing subscription to an unreadable table is refused too.
+    let id = ok.json()["data"]["id"].as_str().unwrap().to_owned();
+    let res = app
+        .patch(format!("{path}/{id}"))
+        .header("X-Tenant-ID", "t1")
+        .header("X-Test-Principal", "n1")
+        .json(json!({"table_name": "notes"}))
+        .await;
+    assert_eq!(res.status().as_u16(), 403);
+}
+
+#[laravel::test]
+async fn http_deliveries_are_read_only_and_tenant_scoped() {
+    let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
+    let path = "/api/v1/sp_webhook_deliveries";
+    for method in ["post", "patch", "delete"] {
+        let url = if method == "post" {
+            path.to_owned()
+        } else {
+            format!("{path}/1")
+        };
+        let req = match method {
+            "post" => app.post(&url),
+            "patch" => app.patch(&url),
+            _ => app.delete(&url),
+        };
+        let res = req
+            .header("X-Tenant-ID", "t1")
+            .header("X-Test-Principal", "h1")
+            .json(json!({"event": "x", "status": "success"}))
+            .await;
+        assert_eq!(res.status().as_u16(), 404, "{method}");
+    }
+    assert_eq!(get(&app, path, None, "t1").await.status().as_u16(), 401);
+    assert_eq!(
+        get(&app, path, Some("p1"), "t1").await.status().as_u16(),
+        403
+    );
+    let ok = get(&app, path, Some("v1"), "t1").await;
+    assert_eq!(ok.status().as_u16(), 200);
+}
+
+#[laravel::test]
+async fn http_write_dispatches_a_job_and_the_write_succeeds_with_a_down_queue() {
+    let queue = InMemoryWebhookQueue::new();
+    let app = http_app(queue.clone(), FakeWebhookSender::new());
+    let ep = post(
+        &app,
+        "/api/v1/sp_webhook_endpoints",
+        Some("h1"),
+        "t1",
+        json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}),
+    )
+    .await
+    .json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    post(
+        &app,
+        "/api/v1/sp_webhook_subscriptions",
+        Some("h1"),
+        "t1",
+        json!({"endpoint_id": ep, "table_name": "notes", "event": "*"}),
+    )
+    .await
+    .assert_status(201);
+    let write = || async {
+        app.post("/api/v1/notes")
+            .header("X-Tenant-ID", "t1")
+            .header("X-Test-Principal", "h1")
+            .json(json!({"title": "x"}))
+            .await
+    };
+    write().await.assert_status(201);
+    settle().await;
+    assert_eq!(queue.take_jobs().len(), 1);
+    queue.fail_dispatch(true);
+    write().await.assert_status(201);
+    settle().await;
+    assert!(queue.jobs().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Migration
+// ---------------------------------------------------------------------------
+
+fn migrated_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SP_ENABLE_TENANT_ID", "true"),
+        ])
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::default());
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = migrated_app)]
+async fn migration_creates_the_three_webhook_tables_on_sqlite(_app: Application) {
+    let db = laravel::db::default_connection().unwrap();
+    for (table, columns) in [
+        (
+            "sp_webhook_endpoints",
+            vec![
+                "id",
+                "tenant_id",
+                "name",
+                "url",
+                "secret",
+                "is_active",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "sp_webhook_subscriptions",
+            vec![
+                "id",
+                "tenant_id",
+                "endpoint_id",
+                "table_name",
+                "event",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "sp_webhook_deliveries",
+            vec![
+                "id",
+                "tenant_id",
+                "endpoint_id",
+                "event",
+                "payload",
+                "response_status",
+                "response_body",
+                "status",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+    ] {
+        assert!(db.schema().has_table(table).await.unwrap(), "{table}");
+        assert!(
+            db.schema().has_columns(table, columns).await.unwrap(),
+            "{table}"
+        );
+    }
+    laravel::db::query!(
+        "INSERT INTO sp_webhook_endpoints (id, tenant_id, name, url, secret) VALUES ('11111111-1111-1111-1111-111111111111', 't1', 'n', 'https://example.com', 's')"
+    )
+    .insert()
+    .await
+    .unwrap();
+    let active: Option<bool> = laravel::db::query!("SELECT is_active FROM sp_webhook_endpoints")
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(active, Some(true), "is_active defaults to true");
+}
+
+// ---------------------------------------------------------------------------
+// Real sender (loopback test server; the SSRF guard sits in front of it, not in it)
+// ---------------------------------------------------------------------------
+
+fn plain_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create()
+}
+
+#[laravel::test(app = plain_app)]
+async fn real_sender_posts_the_body_pins_addresses_never_follows_redirects_and_bounds_the_body(
+    _app: Application,
+) {
+    use sp_api_rust::modules::webhooks::{ReqwestWebhookSender, WebhookRequest, WebhookSender};
+    use sp_api_rust::security::ValidatedTarget;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_owned();
+                seen.lock().unwrap().push(req);
+                let reply = if path == "/redirect" {
+                    "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    let body = "z".repeat(5000);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let sender = ReqwestWebhookSender;
+    let request = |path: &str| WebhookRequest {
+        // The host name is unresolvable on purpose: only the pinned address can work.
+        target: ValidatedTarget {
+            url: format!("http://pinned.invalid:{port}{path}")
+                .parse()
+                .unwrap(),
+            host: "pinned.invalid".into(),
+            port,
+            addrs: vec![format!("127.0.0.1:{port}").parse().unwrap()],
+        },
+        headers: vec![("X-Webhook-Event".into(), "notes.created".into())],
+        body: b"{\"id\":1}".to_vec(),
+        timeout: Duration::from_secs(5),
+        max_response_bytes: 100,
+    };
+    let ok = sender.send(request("/ok")).await.unwrap();
+    assert_eq!(ok.status, 200);
+    assert!(ok.body.len() <= 100, "body bounded, got {}", ok.body.len());
+    let redirected = sender.send(request("/redirect")).await.unwrap();
+    assert_eq!(redirected.status, 302);
+    let log = seen.lock().unwrap().clone();
+    assert_eq!(log.len(), 2, "the redirect target was never requested");
+    assert!(log[0].starts_with("POST /ok"));
+    assert!(
+        log[0]
+            .to_lowercase()
+            .contains("x-webhook-event: notes.created")
+    );
+    assert!(log[0].ends_with("{\"id\":1}"));
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Harness) {}

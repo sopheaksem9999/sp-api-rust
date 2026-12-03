@@ -920,10 +920,10 @@ where
     }
 }
 
-/// Fire and forget (audit): spawns `work` like [`run_detached`] but never waits for it, so
+/// Fire and forget (audit, webhooks): spawns `work` like [`run_detached`] but never waits for it, so
 /// the caller is not delayed by it. A panic in `work` is contained by the runtime. With no
 /// runtime at all it runs inline, as there is nothing to spawn onto.
-#[cfg(feature = "audit")]
+#[cfg(any(feature = "audit", feature = "webhooks"))]
 pub(crate) async fn spawn_detached<F>(work: F)
 where
     F: Future<Output = ()> + Send + 'static,

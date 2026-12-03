@@ -988,6 +988,10 @@ pub struct RecordService<S: RecordStore = InMemoryRecordStore> {
     cache_listener: Option<InvalidateRecordCacheListener>,
     #[cfg(feature = "audit")]
     audit: Option<Arc<dyn crate::modules::audit::AuditObserver>>,
+    #[cfg(feature = "webhooks")]
+    webhook: Option<Arc<dyn crate::modules::webhooks::WebhookObserver>>,
+    #[cfg(feature = "webhooks")]
+    webhook_guard: Option<Arc<dyn crate::modules::webhooks::WebhookGuard>>,
 }
 
 impl<S: RecordStore> RecordService<S> {
@@ -1004,6 +1008,10 @@ impl<S: RecordStore> RecordService<S> {
             cache_listener: None,
             #[cfg(feature = "audit")]
             audit: None,
+            #[cfg(feature = "webhooks")]
+            webhook: None,
+            #[cfg(feature = "webhooks")]
+            webhook_guard: None,
         }
     }
 
@@ -1055,6 +1063,63 @@ impl<S: RecordStore> RecordService<S> {
     ) -> Self {
         self.audit = Some(observer);
         self
+    }
+
+    /// Hangs outgoing webhooks off the post-commit event path (PHP `WebhookTrigger`). The
+    /// observer runs detached: a slow, failing or panicking webhook never touches the write.
+    #[cfg(feature = "webhooks")]
+    pub fn with_webhook_observer(
+        mut self,
+        observer: Arc<dyn crate::modules::webhooks::WebhookObserver>,
+    ) -> Self {
+        self.webhook = Some(observer);
+        self
+    }
+
+    /// Validates writes to the `sp_webhook_*` tables (endpoint URLs, subscription scope)
+    /// right after payload validation, on every create / update / upsert path.
+    #[cfg(feature = "webhooks")]
+    pub fn with_webhook_guard(
+        mut self,
+        guard: Arc<dyn crate::modules::webhooks::WebhookGuard>,
+    ) -> Self {
+        self.webhook_guard = Some(guard);
+        self
+    }
+
+    #[cfg(feature = "webhooks")]
+    async fn run_webhook_guard(
+        &self,
+        schema: &TableSchema,
+        action: WriteAction,
+        data: &mut Map<String, Value>,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        let Some(guard) = &self.webhook_guard else {
+            return Ok(());
+        };
+        guard
+            .check(crate::modules::webhooks::GuardContext {
+                schema,
+                action,
+                data,
+                opts,
+                access: &self.access,
+                registry: &self.registry,
+            })
+            .await
+    }
+
+    #[cfg(not(feature = "webhooks"))]
+    #[allow(clippy::unused_async)]
+    async fn run_webhook_guard(
+        &self,
+        _schema: &TableSchema,
+        _action: WriteAction,
+        _data: &mut Map<String, Value>,
+        _opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        Ok(())
     }
 
     pub fn with_event_sink(mut self, sink: EventSink) -> Self {
@@ -1991,6 +2056,8 @@ impl<S: RecordStore> RecordService<S> {
         let mut data = RecordPayloadExtractor::extract(item, schema, WriteAction::Upsert, opts)?;
         self.validator
             .validate(&data, schema, WriteAction::Upsert)?;
+        self.run_webhook_guard(schema, WriteAction::Upsert, &mut data, opts)
+            .await?;
         let scope = self.own_scope(schema, opts).await?;
         if let Some(scope) = &scope {
             self.assert_no_foreign_matches(tx, schema, &data, conflict_keys, scope)
@@ -2135,6 +2202,8 @@ impl<S: RecordStore> RecordService<S> {
         } = NestedWritePlan::extract(payload, schema)?;
         let mut data = RecordPayloadExtractor::extract(parent_payload, schema, action, opts)?;
         self.validator.validate(&data, schema, action)?;
+        self.run_webhook_guard(schema, action, &mut data, opts)
+            .await?;
 
         let Some(current) = self
             .store
@@ -2210,6 +2279,8 @@ impl<S: RecordStore> RecordService<S> {
             Self::stamp_audit(&mut data, schema, opts);
             self.validator
                 .validate(&data, schema, WriteAction::Create)?;
+            self.run_webhook_guard(schema, WriteAction::Create, &mut data, opts)
+                .await?;
 
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger.before_create(&schema.name, &mut data).await?;
@@ -2609,6 +2680,11 @@ impl<S: RecordStore> RecordService<S> {
         });
         #[cfg(not(feature = "audit"))]
         let _ = opts;
+        #[cfg(feature = "webhooks")]
+        let webhook = self
+            .webhook
+            .clone()
+            .map(|observer| (observer, events.clone(), opts.tenant_id.clone()));
         self.emit_to_cache_and_sink(events).await;
         // The write is committed: whatever the audit trail does (a failing queue, a
         // panicking filter) can no longer change its outcome, so it runs detached and its
@@ -2618,6 +2694,12 @@ impl<S: RecordStore> RecordService<S> {
         #[cfg(feature = "audit")]
         if let Some((observer, events, context)) = audit {
             crate::cache::spawn_detached(async move { observer.observe(events, context).await })
+                .await;
+        }
+        // Same contract for webhooks: committed, detached, result ignored.
+        #[cfg(feature = "webhooks")]
+        if let Some((observer, events, tenant)) = webhook {
+            crate::cache::spawn_detached(async move { observer.observe(events, tenant).await })
                 .await;
         }
     }

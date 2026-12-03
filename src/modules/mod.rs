@@ -5,3 +5,5 @@ pub mod audit;
 #[cfg(feature = "bulk")]
 pub mod bulk;
 pub mod rpc;
+#[cfg(feature = "webhooks")]
+pub mod webhooks;

@@ -13,6 +13,7 @@ pub mod modules;
 pub mod provider;
 pub mod query;
 pub mod schema;
+pub mod security;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod triggers;
