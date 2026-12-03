@@ -294,6 +294,67 @@ pub struct SpWebhooksConfig {
     /// Webhook fan-out batches processed at once per process (Rust-only bound).
     #[env("SP_WEBHOOKS_MAX_CONCURRENCY", default = 8)]
     pub max_concurrency: u64,
+    /// Fan-out batches ONE tenant may have in flight or waiting; beyond it that tenant's
+    /// batches are dropped and counted, so a flooding tenant cannot fill the shared backlog
+    /// (Rust-only bound). `0` means no per-tenant limit.
+    #[env("SP_WEBHOOKS_MAX_PENDING_PER_TENANT", default = 100)]
+    pub max_pending_per_tenant: u64,
+    /// Fan-out batches ONE tenant may process at once, out of `max_concurrency`: a slow
+    /// queue of one tenant can hold at most this many permits (Rust-only bound).
+    #[env("SP_WEBHOOKS_MAX_CONCURRENCY_PER_TENANT", default = 2)]
+    pub max_concurrency_per_tenant: u64,
+    /// Most endpoints one tenant may create (Rust-only; PHP has no cap). `0` means no limit.
+    #[env("SP_WEBHOOKS_MAX_ENDPOINTS_PER_TENANT", default = 100)]
+    pub max_endpoints_per_tenant: u64,
+    /// Most subscriptions one tenant may create (Rust-only). `0` means no limit.
+    #[env("SP_WEBHOOKS_MAX_SUBSCRIPTIONS_PER_TENANT", default = 1_000)]
+    pub max_subscriptions_per_tenant: u64,
+    /// Days a delivery row is kept by `sp-api-rust:clean-webhook-deliveries` (Rust-only; PHP
+    /// never prunes). `0` disables the command's default.
+    #[env("SP_WEBHOOKS_RETENTION_DAYS", default = 30)]
+    pub retention_days: u32,
+    /// Comma separated destination ports a webhook URL may use. Empty (the default) allows
+    /// every port, as PHP does; set `80,443` to restrict.
+    #[env("SP_WEBHOOKS_ALLOWED_PORTS")]
+    pub allowed_ports: Option<String>,
+}
+
+impl SpWebhooksConfig {
+    /// This config with the PHP environment names applied as aliases: `SP_LARAVEL_API_WEBHOOKS_
+    /// {ENABLED,QUEUE,MAX_PAYLOAD}` fill in for `SP_WEBHOOKS_{ENABLED,QUEUE,MAX_PAYLOAD}` when
+    /// the Rust name is NOT set (the Rust name wins when both are).
+    #[must_use]
+    pub fn effective(self) -> Self {
+        self.with_aliases(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::effective`] over an injectable environment lookup.
+    #[must_use]
+    pub fn with_aliases(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let pick = |rust: &str, php: &str| -> Option<String> {
+            if lookup(rust).is_some() {
+                return None;
+            }
+            lookup(php)
+        };
+        if let Some(v) = pick("SP_WEBHOOKS_ENABLED", "SP_LARAVEL_API_WEBHOOKS_ENABLED") {
+            self.enabled = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Some(v) = pick("SP_WEBHOOKS_QUEUE", "SP_LARAVEL_API_WEBHOOKS_QUEUE") {
+            self.queue_name = Some(v).filter(|v| !v.trim().is_empty());
+        }
+        if let Some(v) = pick(
+            "SP_WEBHOOKS_MAX_PAYLOAD",
+            "SP_LARAVEL_API_WEBHOOKS_MAX_PAYLOAD",
+        ) && let Ok(n) = v.trim().parse::<u64>()
+        {
+            self.max_payload_bytes = n;
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Section)]

@@ -13,9 +13,10 @@ use sp_api_rust::crud::service::{InMemoryRecordStore, ListOptions, RecordService
 use sp_api_rust::crud::validation::WriteOptions;
 use sp_api_rust::modules::webhooks::{
     AttemptOutcome, BACKOFF_SECONDS, DispatchWebhookJob, FakeWebhookSender, InMemoryWebhookQueue,
-    MAX_ATTEMPTS, SP_WEBHOOK_DELIVERIES, SP_WEBHOOK_ENDPOINTS, SP_WEBHOOK_SUBSCRIPTIONS, SendError,
-    WebhookDeliveryService, WebhookSettings, WebhookTrigger, WebhookWriteGuard, backoff_delay,
-    sign_payload, verify_signature, webhook_tables,
+    MAX_ATTEMPTS, MAX_ENDPOINT_URL_LEN, SP_WEBHOOK_DELIVERIES, SP_WEBHOOK_ENDPOINTS,
+    SP_WEBHOOK_SUBSCRIPTIONS, SendError, WebhookDeliveryService, WebhookSettings, WebhookTrigger,
+    WebhookWriteGuard, backoff_delay, purge_deliveries, sign_payload, verify_signature,
+    webhook_tables,
 };
 use sp_api_rust::schema::{ColumnDef, ColumnType, TableRegistry, TableSchema};
 use sp_api_rust::security::{StaticResolver, UrlRejection, UrlSecurityValidator};
@@ -834,6 +835,14 @@ impl laravel::http::Middleware for TestAuth {
 }
 
 fn http_app(queue: InMemoryWebhookQueue, sender: FakeWebhookSender) -> Application {
+    http_app_with(queue, sender, false)
+}
+
+fn http_app_with(
+    queue: InMemoryWebhookQueue,
+    sender: FakeWebhookSender,
+    acknowledge: bool,
+) -> Application {
     use sp_api_rust::SpRecordConfig;
     use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
     use sp_api_rust::http::middleware::RequestIdMiddleware;
@@ -883,6 +892,9 @@ fn http_app(queue: InMemoryWebhookQueue, sender: FakeWebhookSender) -> Applicati
                 reg.register_table(notes().owner_column("owner_id"));
                 reg.webhook_queue(queue.clone());
                 reg.webhook_sender(sender.clone());
+                if acknowledge {
+                    reg.acknowledge_in_memory_store();
+                }
                 reg.access_control(
                     AccessControl::new()
                         .with_permission_service(PermissionService::new(store.clone())),
@@ -1589,4 +1601,549 @@ async fn i3_bulk_of_100_rows_is_one_task_with_one_lookup_and_endpoints_are_cappe
     settle().await;
     assert_eq!(h.queue.jobs().len(), 50);
     assert_eq!(h.trigger.dropped_count(), 10);
+}
+
+// ---------------------------------------------------------------------------
+// SPAPI-74: SSRF special-use ranges, ports, env aliases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f74_as112_and_special_use_ranges_are_refused_in_every_spelling() {
+    let v = UrlSecurityValidator::new(false);
+    let rejected = [
+        // AS112 (RFC 7535) and direct delegation, IPv4.
+        "http://192.31.196.1/",
+        "http://192.52.193.1/",
+        "http://192.175.48.1/",
+        "http://192.31.196.255/",
+        // AS112 IPv6 (2001:4:112::/48 sits in 2001::/23; 2620:4f:8000::/48 is direct delegation).
+        "http://[2001:4:112::1]/",
+        "http://[2620:4f:8000::1]/",
+        "http://[2620:4f:8000:1:2:3:4:5]/",
+        // Embedded in IPv4-mapped / NAT64 / 6to4 forms.
+        "http://[::ffff:192.31.196.1]/",
+        "http://[::ffff:c01f:c401]/",
+        "http://[64:ff9b::c01f:c401]/",
+        "http://[2002:c01f:c401::]/",
+        // Decimal, hex, octal and short spellings of 192.31.196.1 (3223307265).
+        "http://3223307265/",
+        "http://0xc01fc401/",
+        "http://0300.0037.0304.0001/",
+        "http://0xc0.0x1f.0xc4.0x01/",
+        // Userinfo never helps.
+        "http://example.com@192.31.196.1/",
+        "http://user:pw@192.52.193.1/",
+        // Other IETF special-use blocks.
+        "http://192.0.0.8/",
+        "http://198.18.0.1/",
+        "http://240.0.0.1/",
+        "http://[2001:2::1]/",
+        "http://[2001:20::1]/",
+        "http://[5f00::1]/",
+    ];
+    for url in rejected {
+        assert!(v.check_static(url).is_err(), "should be refused: {url}");
+    }
+    for url in [
+        "https://8.8.8.8/",
+        "http://192.31.197.1/",
+        "https://[2620:4f:8001::1]/",
+        "https://[2606:4700::1111]/",
+    ] {
+        assert!(v.check_static(url).is_ok(), "should pass: {url}");
+    }
+}
+
+#[tokio::test]
+async fn f74_resolved_as112_addresses_are_refused_and_pinning_is_unchanged() {
+    let resolver = StaticResolver::new();
+    resolver.set("rebind.example.com", &["93.184.216.34", "192.31.196.1"]);
+    resolver.set("ok.example.com", &["93.184.216.34"]);
+    let v = UrlSecurityValidator::new(false).with_resolver(Arc::new(resolver.clone()));
+    assert_eq!(
+        v.validate("https://rebind.example.com/").await.unwrap_err(),
+        UrlRejection::PrivateAddress
+    );
+    let target = v.validate("https://ok.example.com/").await.unwrap();
+    assert_eq!(target.addrs.len(), 1);
+    // The attacker flips the record after validation: the validated target still carries
+    // only the validated address (the sender connects to it, never re-resolves).
+    resolver.set("ok.example.com", &["127.0.0.1"]);
+    assert_eq!(target.addrs[0].ip().to_string(), "93.184.216.34");
+}
+
+#[test]
+fn f74_ports_are_unrestricted_by_default_like_php_and_configurable() {
+    let open = UrlSecurityValidator::new(false);
+    assert!(
+        open.check_static("https://hooks.example.com:8443/x")
+            .is_ok()
+    );
+    let strict = UrlSecurityValidator::new(false).with_allowed_ports(&[80, 443]);
+    assert!(strict.check_static("https://hooks.example.com/x").is_ok());
+    assert!(strict.check_static("http://hooks.example.com/x").is_ok());
+    assert!(
+        strict
+            .check_static("https://hooks.example.com:443/x")
+            .is_ok()
+    );
+    assert_eq!(
+        strict.check_static("https://hooks.example.com:8443/x"),
+        Err(UrlRejection::Port)
+    );
+    assert_eq!(
+        strict.check_static("http://hooks.example.com:22/x"),
+        Err(UrlRejection::Port)
+    );
+    // The port check never loosens the address checks.
+    assert!(strict.check_static("https://127.0.0.1:443/x").is_err());
+}
+
+#[test]
+fn f74_php_env_names_are_aliases_and_the_rust_names_win() {
+    use sp_api_rust::SpWebhooksConfig;
+    use std::collections::BTreeMap;
+    let env = |pairs: &[(&str, &str)]| {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    };
+    let php = SpWebhooksConfig::default().with_aliases(env(&[
+        ("SP_LARAVEL_API_WEBHOOKS_ENABLED", "true"),
+        ("SP_LARAVEL_API_WEBHOOKS_QUEUE", "hooks"),
+        ("SP_LARAVEL_API_WEBHOOKS_MAX_PAYLOAD", "2048"),
+    ]));
+    assert!(php.enabled);
+    assert_eq!(php.queue_name.as_deref(), Some("hooks"));
+    assert_eq!(php.max_payload_bytes, 2048);
+
+    let both = SpWebhooksConfig::default().with_aliases(env(&[
+        ("SP_WEBHOOKS_MAX_PAYLOAD", "10"),
+        ("SP_LARAVEL_API_WEBHOOKS_MAX_PAYLOAD", "2048"),
+        ("SP_WEBHOOKS_ENABLED", "false"),
+        ("SP_LARAVEL_API_WEBHOOKS_ENABLED", "true"),
+    ]));
+    assert!(!both.enabled, "the Rust name wins when both are set");
+    assert_eq!(
+        both.max_payload_bytes,
+        SpWebhooksConfig::default().max_payload_bytes,
+        "a set Rust name is left to the section (not overridden by the alias)"
+    );
+    let none = SpWebhooksConfig::default().with_aliases(env(&[]));
+    assert!(!none.enabled);
+}
+
+// ---------------------------------------------------------------------------
+// SPAPI-74: fairness, drops, ids, caps, cascade, redaction, retention
+// ---------------------------------------------------------------------------
+
+fn h74(settings: WebhookSettings, limits: bool) -> Harness {
+    let mut h = harness_with(settings.clone());
+    if limits {
+        // Rebuild the service with the caps on (the guard carries them).
+        let registry = registry();
+        let store = InMemoryRecordStore::new();
+        let validator =
+            UrlSecurityValidator::new(false).with_resolver(Arc::new(h.resolver.clone()));
+        let trigger = WebhookTrigger::new(
+            store.clone(),
+            registry.clone(),
+            settings.clone(),
+            Arc::new(h.queue.clone()),
+        );
+        h.delivery = WebhookDeliveryService::new(
+            store.clone(),
+            registry.clone(),
+            settings.clone(),
+            validator.clone(),
+            Arc::new(h.sender.clone()),
+        );
+        h.service = RecordService::new(store, registry)
+            .with_webhook_observer(Arc::new(trigger.clone()))
+            .with_webhook_guard(Arc::new(
+                WebhookWriteGuard::new(validator).with_settings(&settings),
+            ));
+        h.trigger = trigger;
+    }
+    h
+}
+
+fn on() -> WebhookSettings {
+    WebhookSettings {
+        enabled: true,
+        ..WebhookSettings::default()
+    }
+}
+
+#[tokio::test]
+async fn f74_a_flooding_tenant_fills_its_own_backlog_and_cannot_starve_another() {
+    let h = harness_with(WebhookSettings {
+        max_concurrency: 2,
+        max_concurrency_per_tenant: 1,
+        max_pending_per_tenant: 2,
+        ..on()
+    });
+    let a = endpoint(&h, "ta", "https://hooks.example.com/a").await;
+    subscribe(&h, "ta", &a, "notes", "created").await;
+    let b = endpoint(&h, "tb", "https://hooks.example.com/b").await;
+    subscribe(&h, "tb", &b, "notes", "created").await;
+    h.queue.delay_dispatch(Duration::from_millis(400));
+    for i in 0..6 {
+        h.service
+            .create("notes", json!({"title": format!("a{i}")}), &opts("ta"))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.service
+        .create("notes", json!({"title": "b"}), &opts("tb"))
+        .await
+        .unwrap();
+    // One batch of `ta` holds ITS single permit for 400 ms; `tb` runs on the other global
+    // permit and is delivered in about one delay, not behind ta's backlog.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let jobs = h.queue.jobs();
+    assert!(
+        jobs.iter().any(|j| j.tenant_id.as_deref() == Some("tb")),
+        "tenant b starved: {jobs:?}"
+    );
+    let stats = h.trigger.stats();
+    assert!(
+        stats.dropped_events >= 3,
+        "ta's backlog cap of 2 drops the rest of its flood: {stats:?}"
+    );
+    assert_eq!(stats.dropped_deliveries, 0, "units are not mixed");
+    assert_eq!(stats.endpoints_truncated, 0);
+    assert!(stats.last_error.as_deref().unwrap().contains("backlog"));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Gates of idle tenants are released.
+    assert_eq!(h.trigger.stats().failures, 0);
+}
+
+#[tokio::test]
+async fn f74_truncated_endpoints_are_counted_logged_as_dropped_rows_without_payload() {
+    let h = harness_with(WebhookSettings {
+        max_endpoints_per_event: 2,
+        ..on()
+    });
+    for i in 0..5 {
+        let e = endpoint(&h, "t1", &format!("https://hooks.example.com/{i}")).await;
+        subscribe(&h, "t1", &e, "notes", "created").await;
+    }
+    h.service
+        .create("notes", json!({"title": "secretive"}), &opts("t1"))
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.queue.jobs().len(), 2);
+    let stats = h.trigger.stats();
+    assert_eq!(stats.endpoints_truncated, 3);
+    assert_eq!(stats.dropped_events, 0);
+    assert_eq!(stats.drop_rows_logged, 3);
+    assert_eq!(h.trigger.dropped_count(), 3);
+    assert!(stats.last_error.is_some());
+    let dropped: Vec<Value> = rows(&h, SP_WEBHOOK_DELIVERIES)
+        .await
+        .into_iter()
+        .filter(|r| r["status"] == "dropped")
+        .collect();
+    assert_eq!(dropped.len(), 3);
+    for row in dropped {
+        assert!(!row.to_string().contains("secretive"), "no payload: {row}");
+        assert_eq!(row["event"], "notes.created");
+        assert_eq!(row["tenant_id"], "t1");
+    }
+}
+
+#[tokio::test]
+async fn f74_a_client_supplied_id_is_refused_so_a_deleted_endpoints_feeds_cannot_be_taken_over() {
+    let h = h74(on(), true);
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    subscribe(&h, "t1", &ep, "notes", "created").await;
+    for (table, body) in [
+        (
+            SP_WEBHOOK_ENDPOINTS,
+            json!({"id": ep, "name": "n", "url": "https://hooks.example.com/x", "secret": SECRET}),
+        ),
+        (
+            SP_WEBHOOK_SUBSCRIPTIONS,
+            json!({"id": "11111111-1111-4111-8111-111111111111", "endpoint_id": ep, "table_name": "notes", "event": "*"}),
+        ),
+    ] {
+        let err = h
+            .service
+            .create(table, body, &opts("t1"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 422, "{table}");
+    }
+    // Deleting the endpoint removes its subscriptions (no orphans), deliveries stay.
+    h.service
+        .create("notes", json!({"title": "x"}), &opts("t1"))
+        .await
+        .unwrap();
+    settle().await;
+    let deliveries_before = rows(&h, SP_WEBHOOK_DELIVERIES).await.len();
+    assert_eq!(deliveries_before, 1);
+    h.service
+        .delete(SP_WEBHOOK_ENDPOINTS, &json!(ep), &opts("t1"), None)
+        .await
+        .unwrap();
+    assert!(rows(&h, SP_WEBHOOK_SUBSCRIPTIONS).await.is_empty());
+    assert_eq!(
+        rows(&h, SP_WEBHOOK_DELIVERIES).await.len(),
+        deliveries_before
+    );
+}
+
+#[tokio::test]
+async fn f74_endpoint_delete_cascades_only_to_its_own_subscriptions_and_tenant() {
+    let h = h74(on(), true);
+    let e1 = endpoint(&h, "t1", "https://hooks.example.com/1").await;
+    let e2 = endpoint(&h, "t1", "https://hooks.example.com/2").await;
+    let other = endpoint(&h, "t2", "https://hooks.example.com/3").await;
+    for e in [&e1, &e1, &e2] {
+        subscribe(&h, "t1", e, "notes", "created").await;
+    }
+    subscribe(&h, "t2", &other, "notes", "created").await;
+    h.service
+        .delete(SP_WEBHOOK_ENDPOINTS, &json!(e1), &opts("t1"), None)
+        .await
+        .unwrap();
+    let left = rows(&h, SP_WEBHOOK_SUBSCRIPTIONS).await;
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|s| s["endpoint_id"] != json!(e1)));
+}
+
+#[tokio::test]
+async fn f74_per_tenant_caps_apply_at_creation_and_do_not_cross_tenants() {
+    let h = h74(
+        WebhookSettings {
+            max_endpoints_per_tenant: 2,
+            max_subscriptions_per_tenant: 3,
+            ..on()
+        },
+        true,
+    );
+    let e1 = endpoint(&h, "t1", "https://hooks.example.com/1").await;
+    let _e2 = endpoint(&h, "t1", "https://hooks.example.com/2").await;
+    let err = h
+        .service
+        .create(
+            SP_WEBHOOK_ENDPOINTS,
+            json!({"name": "n", "url": "https://hooks.example.com/3", "secret": SECRET}),
+            &opts("t1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+    // Another tenant is unaffected.
+    let _ = endpoint(&h, "t2", "https://hooks.example.com/4").await;
+    for _ in 0..3 {
+        subscribe(&h, "t1", &e1, "notes", "created").await;
+    }
+    let err = h
+        .service
+        .create(
+            SP_WEBHOOK_SUBSCRIPTIONS,
+            json!({"endpoint_id": e1, "table_name": "notes", "event": "*"}),
+            &opts("t1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+    // Deleting frees room.
+    h.service
+        .delete(SP_WEBHOOK_ENDPOINTS, &json!(e1), &opts("t1"), None)
+        .await
+        .unwrap();
+    let _ = endpoint(&h, "t1", "https://hooks.example.com/5").await;
+}
+
+#[tokio::test]
+async fn f74_endpoint_url_longer_than_the_255_column_is_refused() {
+    let h = h74(on(), true);
+    let long = |n: usize| format!("https://hooks.example.com/{}", "a".repeat(n));
+    let fit = long(MAX_ENDPOINT_URL_LEN - "https://hooks.example.com/".len());
+    assert_eq!(fit.len(), MAX_ENDPOINT_URL_LEN);
+    let _ = endpoint(&h, "t1", &fit).await;
+    let err = h
+        .service
+        .create(
+            SP_WEBHOOK_ENDPOINTS,
+            json!({"name": "n", "url": format!("{fit}a"), "secret": SECRET}),
+            &opts("t1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+}
+
+#[laravel::test]
+async fn f74_put_or_patch_url_without_read_all_is_a_clear_403() {
+    let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
+    let ep = post(
+        &app,
+        "/api/v1/sp_webhook_endpoints",
+        Some("h1"),
+        "t1",
+        json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}),
+    )
+    .await
+    .json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let res = app
+        .put(format!("/api/v1/sp_webhook_endpoints/{ep}"))
+        .header("X-Tenant-ID", "t1")
+        .header("X-Test-Principal", "n1")
+        .json(json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}))
+        .await;
+    assert_eq!(res.status().as_u16(), 403);
+    let body = res.json();
+    assert_eq!(body["error_code"], 10008);
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("read access to every table"),
+        "{body}"
+    );
+    assert!(!body.to_string().contains("notes"), "no table names leak");
+    // A client id on create is a 422 over HTTP.
+    let res = post(
+        &app,
+        "/api/v1/sp_webhook_endpoints",
+        Some("h1"),
+        "t1",
+        json!({"id": ep, "name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}),
+    )
+    .await;
+    assert_eq!(res.status().as_u16(), 422);
+    assert_eq!(res.json()["error_code"], 10004);
+}
+
+#[laravel::test]
+async fn f74_delivery_rows_of_tables_the_caller_cannot_read_are_not_visible() {
+    let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
+    let ep = post(
+        &app,
+        "/api/v1/sp_webhook_endpoints",
+        Some("h1"),
+        "t1",
+        json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}),
+    )
+    .await
+    .json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let res = post(
+        &app,
+        "/api/v1/sp_webhook_subscriptions",
+        Some("h1"),
+        "t1",
+        json!({"endpoint_id": ep, "table_name": "notes", "event": "created"}),
+    )
+    .await;
+    assert_eq!(res.status().as_u16(), 201, "{}", res.json());
+    let res = post(
+        &app,
+        "/api/v1/notes",
+        Some("h1"),
+        "t1",
+        json!({"title": "private-title"}),
+    )
+    .await;
+    assert_eq!(res.status().as_u16(), 201, "{}", res.json());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let path = "/api/v1/sp_webhook_deliveries";
+    let seen = get(&app, path, Some("h1"), "t1").await.json();
+    let rows = seen["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{seen}");
+    assert!(rows[0]["payload"].to_string().contains("private-title"));
+    let id = rows[0]["id"].as_str().unwrap().to_owned();
+    // `viewer` / `nonote` hold view:webhook but cannot read notes; `ownonly` only own rows.
+    for who in ["v1", "n1", "o1", "p1"] {
+        let res = get(&app, path, Some(who), "t1").await;
+        if res.status().as_u16() == 403 {
+            continue;
+        }
+        let body = res.json();
+        assert_eq!(body["data"].as_array().unwrap().len(), 0, "{who}: {body}");
+        assert!(!body.to_string().contains("private-title"), "{who}");
+        let one = get(&app, &format!("{path}/{id}"), Some(who), "t1").await;
+        assert!(one.status().as_u16() >= 400, "{who}");
+        assert!(!one.json().to_string().contains("private-title"), "{who}");
+        // No probing through a payload filter either.
+        let probe = get(
+            &app,
+            &format!("{path}?payload=like.private"),
+            Some(who),
+            "t1",
+        )
+        .await;
+        assert!(!probe.json().to_string().contains("private-title"), "{who}");
+    }
+}
+
+#[tokio::test]
+async fn f74_purge_removes_old_deliveries_per_tenant_and_dry_run_removes_nothing() {
+    let h = harness_with(on());
+    for (tenant, created) in [
+        ("t1", "2020-01-01T00:00:00.000000Z"),
+        ("t2", "2020-01-02T00:00:00.000000Z"),
+        ("t1", "2999-01-01T00:00:00.000000Z"),
+    ] {
+        h.service
+            .create(
+                SP_WEBHOOK_DELIVERIES,
+                json!({"endpoint_id": "e", "event": "notes.created", "payload": "{}", "status": "success", "created_at": created}),
+                &WriteOptions {
+                    override_timestamps: true,
+                    ..opts(tenant)
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let now = laravel::time::Timestamp::now();
+    let dry = purge_deliveries(&h.service, 30, 1, true, now)
+        .await
+        .unwrap();
+    assert_eq!((dry.found, dry.deleted), (2, 0));
+    assert_eq!(rows(&h, SP_WEBHOOK_DELIVERIES).await.len(), 3);
+    let real = purge_deliveries(&h.service, 30, 1, false, now)
+        .await
+        .unwrap();
+    assert_eq!((real.found, real.deleted, real.failed), (2, 2, 0));
+    assert_eq!(rows(&h, SP_WEBHOOK_DELIVERIES).await.len(), 1);
+}
+
+#[laravel::test]
+async fn f74_clean_command_refuses_an_unacknowledged_in_memory_store() {
+    let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
+    for args in ["", "--dry-run", "--force", "--force --days 1"] {
+        app.command(&format!("sp-api-rust:clean-webhook-deliveries {args}"))
+            .await
+            .assert_failed()
+            .assert_error_output_contains("Refusing to run");
+    }
+    let acked = http_app_with(InMemoryWebhookQueue::new(), FakeWebhookSender::new(), true);
+    acked
+        .command("sp-api-rust:clean-webhook-deliveries")
+        .await
+        .assert_failed();
+    acked
+        .command("sp-api-rust:clean-webhook-deliveries --force --days 0")
+        .await
+        .assert_failed();
+    acked
+        .command("sp-api-rust:clean-webhook-deliveries --force --days 30")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No webhook deliveries found");
 }

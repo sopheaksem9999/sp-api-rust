@@ -5,7 +5,8 @@
 //! environment value, connection string, key or token.
 //!
 //! Registered by the provider: `setup`, `validate`, `list-tables`, `cache:status`,
-//! `enable-pgsql-rls` and (with the `audit` feature) `clean-audit-logs`. The
+//! `enable-pgsql-rls`, (with the `audit` feature) `clean-audit-logs` and (with `webhooks`)
+//! `clean-webhook-deliveries`. The
 //! `clean-temp-attachments` and `export-*` commands live next to their modules.
 //!
 //! Not ported (a Rust crate has nothing to generate or migrate): `make:*` code generators,
@@ -34,6 +35,8 @@ pub struct ConsoleSettings {
     pub audit: crate::config::SpAuditConfig,
     #[cfg(feature = "realtime")]
     pub realtime: crate::config::SpRealtimeConfig,
+    #[cfg(feature = "webhooks")]
+    pub webhooks: crate::config::SpWebhooksConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -819,3 +822,108 @@ mod audit_cleanup {
 
 #[cfg(feature = "audit")]
 pub(crate) use audit_cleanup::CleanAuditLogs;
+
+// ---------------------------------------------------------------------------
+// clean-webhook-deliveries
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "webhooks")]
+pub use webhook_cleanup::CleanWebhookDeliveries;
+
+#[cfg(feature = "webhooks")]
+mod webhook_cleanup {
+    use laravel::console::{Console, clap};
+    use laravel::container::Inject;
+
+    use super::ConsoleSettings;
+    use crate::crud::service::{InMemoryRecordStore, RecordService};
+    use crate::modules::webhooks::{SP_WEBHOOK_DELIVERIES, purge_deliveries};
+
+    /// Clean `sp_webhook_deliveries` rows older than the retention period.
+    #[derive(clap::Parser)]
+    #[command(name = "sp-api-rust:clean-webhook-deliveries")]
+    pub struct CleanWebhookDeliveries {
+        /// Show what would be deleted without deleting.
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete without a dry run (required: this command never prompts).
+        #[arg(long)]
+        force: bool,
+        /// Override the configured retention (days).
+        #[arg(long)]
+        days: Option<u32>,
+        /// Rows deleted per batch.
+        #[arg(long, default_value_t = 1000)]
+        batch_size: u32,
+    }
+
+    #[laravel::console::command]
+    impl CleanWebhookDeliveries {
+        async fn handle(
+            self,
+            console: &mut Console,
+            settings: Inject<ConsoleSettings>,
+            records: Inject<RecordService<InMemoryRecordStore>>,
+        ) -> laravel::Result<u8> {
+            // The record store this crate wires is in memory: against any other database the
+            // command would report "nothing to delete" and prune nothing. Refuse, never lie.
+            let table_known = records.registry().get(SP_WEBHOOK_DELIVERIES).is_ok();
+            if !settings.audit_store_acknowledged || !table_known {
+                console.error(
+                    "Refusing to run: the webhook delivery table is not backed by the record store this command operates on (the shipped store is in memory). Prune the table in your database, or declare the in-memory store with SpApiRegistry::acknowledge_in_memory_store().",
+                );
+                return Ok(1);
+            }
+            let days = self.days.unwrap_or(settings.webhooks.retention_days);
+            if days == 0 {
+                console.error(
+                    "No retention period configured. Set SP_WEBHOOKS_RETENTION_DAYS or use --days (greater than 0).",
+                );
+                return Ok(1);
+            }
+            if self.batch_size == 0 || self.batch_size > 10_000 {
+                console.error("Batch size must be between 1 and 10000.");
+                return Ok(1);
+            }
+            if !self.dry_run && !self.force {
+                console.error("Pass --dry-run to preview or --force to delete.");
+                return Ok(1);
+            }
+            let now = laravel::time::Timestamp::now();
+            console.info("Webhook Delivery Cleanup");
+            console.line(format!("Retention period: {days} days"));
+            if self.dry_run {
+                console.warn("DRY RUN MODE - No data will be deleted");
+            }
+            match purge_deliveries(&records, days, self.batch_size, self.dry_run, now).await {
+                Ok(report) if report.found == 0 => {
+                    console.info(format!(
+                        "No webhook deliveries found older than {days} days."
+                    ));
+                    Ok(0)
+                }
+                Ok(report) if self.dry_run => {
+                    console.info(format!(
+                        "DRY RUN: Would delete {} webhook deliveries.",
+                        report.found
+                    ));
+                    Ok(0)
+                }
+                Ok(report) => {
+                    console.info(format!(
+                        "Successfully deleted {} webhook deliveries.",
+                        report.deleted
+                    ));
+                    if report.failed > 0 {
+                        console.warn(format!("{} row(s) could not be deleted.", report.failed));
+                    }
+                    Ok(0)
+                }
+                Err(_) => {
+                    console.error("The cleanup failed.");
+                    Ok(1)
+                }
+            }
+        }
+    }
+}

@@ -965,6 +965,8 @@ mod wired {
             pgsql: pgsql(),
             audit: audit_cfg(),
             realtime: realtime_cfg(),
+            #[cfg(feature = "webhooks")]
+            webhooks: Default::default(),
         };
         let findings = validate(&reg, &settings);
         assert!(

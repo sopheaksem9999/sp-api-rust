@@ -141,6 +141,17 @@ pub struct WebhookSettings {
     /// `0` means no limit.
     pub max_endpoints_per_event: usize,
     pub max_concurrency: usize,
+    /// Batches one tenant may have in flight or waiting; `0` means no per-tenant limit.
+    pub max_pending_per_tenant: usize,
+    /// Batches one tenant may process at once (at least 1).
+    pub max_concurrency_per_tenant: usize,
+    /// `0` means no limit.
+    pub max_endpoints_per_tenant: usize,
+    /// `0` means no limit.
+    pub max_subscriptions_per_tenant: usize,
+    pub retention_days: u32,
+    /// Empty means every port.
+    pub allowed_ports: Vec<u16>,
 }
 
 impl Default for WebhookSettings {
@@ -163,8 +174,40 @@ impl WebhookSettings {
             max_endpoints_per_event: usize::try_from(config.max_endpoints_per_event)
                 .unwrap_or(usize::MAX),
             max_concurrency: usize::try_from(config.max_concurrency).unwrap_or(8).max(1),
+            max_pending_per_tenant: usize::try_from(config.max_pending_per_tenant)
+                .unwrap_or(usize::MAX),
+            max_concurrency_per_tenant: usize::try_from(config.max_concurrency_per_tenant)
+                .unwrap_or(2)
+                .max(1),
+            max_endpoints_per_tenant: usize::try_from(config.max_endpoints_per_tenant)
+                .unwrap_or(usize::MAX),
+            max_subscriptions_per_tenant: usize::try_from(config.max_subscriptions_per_tenant)
+                .unwrap_or(usize::MAX),
+            retention_days: config.retention_days,
+            allowed_ports: parse_ports(config.allowed_ports.as_deref()),
         }
     }
+}
+
+/// `"80, 443"` -> `[80, 443]`. Empty text means no restriction; text with no valid port in
+/// it fails closed (`[0]` matches no destination) instead of silently allowing every port.
+fn parse_ports(text: Option<&str>) -> Vec<u16> {
+    let text = text.unwrap_or_default().trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let ports: Vec<u16> = text
+        .split(',')
+        .filter_map(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .collect();
+    if ports.is_empty() { vec![0] } else { ports }
+}
+
+/// The validator the settings describe (SSRF guard with the configured port policy).
+pub fn validator_for(settings: &WebhookSettings) -> UrlSecurityValidator {
+    UrlSecurityValidator::new(settings.allow_private_ips)
+        .with_allowed_ports(&settings.allowed_ports)
 }
 
 /// The three built-in tables (PHP `config/sp-webhooks.php` `tables`). Ids are always UUIDs.
@@ -742,23 +785,80 @@ struct TriggerInner<S: RecordStore> {
     log: DeliveryLog<S>,
     reader: RecordService<S>,
     failures: AtomicUsize,
-    /// Deliveries not made because a bound was hit (endpoint cap, batch cap, backlog cap).
-    dropped: AtomicUsize,
+    /// Events of batches refused at the door (global or per-tenant backlog full).
+    dropped_events: AtomicUsize,
+    /// Deliveries not made because the batch cap was hit.
+    dropped_deliveries: AtomicUsize,
+    /// Endpoints beyond `max_endpoints_per_event`, skipped for an event.
+    endpoints_truncated: AtomicUsize,
+    /// Lookups that stopped at the subscription-row cap.
+    subscription_rows_truncated: AtomicUsize,
+    /// `dropped` delivery rows written for the above (bounded per batch).
+    drop_rows_logged: AtomicUsize,
+    /// Fixed text of the last failure or drop (never an id, URL, tenant or payload).
+    last_error: Mutex<Option<&'static str>>,
     /// Subscription lookups made (one per table / action / tenant group of a batch).
     lookups: AtomicUsize,
-    /// Fan-out batches in flight or waiting.
+    /// Fan-out batches in flight or waiting, all tenants.
+    pending: AtomicUsize,
+    /// Global permits: at most `max_concurrency` batches run at once.
+    permits: tokio::sync::Semaphore,
+    /// Per-tenant gates (pending count + permits), removed when a tenant goes idle.
+    tenants: Mutex<std::collections::HashMap<Option<String>, Arc<TenantGate>>>,
+}
+
+/// One tenant's share of the fan-out capacity: its own backlog counter and permits, so a
+/// slow queue or a flood of one tenant fills ITS gate, not the shared one.
+struct TenantGate {
     pending: AtomicUsize,
     permits: tokio::sync::Semaphore,
 }
 
-/// Batches (observer calls) that may wait for a permit; beyond it new ones are dropped and
-/// counted instead of piling up tasks.
+/// Counters of one [`WebhookTrigger`] (no payload data, no secrets, no tenant ids).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebhookStats {
+    /// Events whose fan-out failed (lookup, panic, queue, delivery-log write).
+    pub failures: usize,
+    /// Events dropped because the global or the tenant's backlog was full.
+    pub dropped_events: usize,
+    /// Deliveries dropped because one batch hit [`MAX_DELIVERIES_PER_BATCH`].
+    pub dropped_deliveries: usize,
+    /// Endpoints skipped because an event had more than `max_endpoints_per_event`.
+    pub endpoints_truncated: usize,
+    /// Subscription lookups cut at the row cap.
+    pub subscription_rows_truncated: usize,
+    /// `dropped` rows written to `sp_webhook_deliveries` (bounded per batch).
+    pub drop_rows_logged: usize,
+    /// Fixed text of the last failure or drop.
+    pub last_error: Option<String>,
+}
+
+const ERR_BACKLOG: &str = "Webhook backlog full: events dropped";
+const ERR_BATCH_CAP: &str = "Webhook batch limit reached: deliveries dropped";
+const ERR_ENDPOINT_CAP: &str = "Webhook endpoint limit per event reached: endpoints skipped";
+const ERR_ROW_CAP: &str = "Webhook subscription row limit reached: subscriptions skipped";
+const ERR_FAN_OUT: &str = "Webhook fan-out failed";
+/// Response text of a `dropped` delivery row.
+const DROPPED_TEXT: &str = "Delivery dropped: a webhook limit was reached";
+/// `dropped` rows one batch may write (the counters stay exact beyond it).
+const MAX_DROP_ROWS_PER_BATCH: usize = 100;
+
+/// Batches (observer calls) that may wait for a permit, all tenants together; beyond it new
+/// ones are dropped and counted instead of piling up tasks. Each tenant is further bound by
+/// `max_pending_per_tenant`, so one tenant cannot use up this shared allowance.
 const MAX_PENDING_BATCHES: usize = 1000;
 /// Deliveries one batch may create (a bulk write of N rows x M endpoints).
 const MAX_DELIVERIES_PER_BATCH: usize = 5000;
 /// Subscription rows read per event (paged); beyond it the rest is dropped and counted.
 const MAX_SUBSCRIPTION_ROWS: usize = 10_000;
 const SUBSCRIPTION_PAGE: &str = "500";
+
+/// What one batch (observer call) has used of its bounds.
+#[derive(Default)]
+struct BatchState {
+    deliveries: usize,
+    drop_rows: usize,
+}
 
 type GroupKey = (String, &'static str, Option<String>);
 type GroupCache = std::collections::BTreeMap<GroupKey, Option<Vec<String>>>;
@@ -802,10 +902,16 @@ impl<S: RecordStore + Clone + 'static> WebhookTrigger<S> {
                 queue,
                 reader,
                 failures: AtomicUsize::new(0),
-                dropped: AtomicUsize::new(0),
+                dropped_events: AtomicUsize::new(0),
+                dropped_deliveries: AtomicUsize::new(0),
+                endpoints_truncated: AtomicUsize::new(0),
+                subscription_rows_truncated: AtomicUsize::new(0),
+                drop_rows_logged: AtomicUsize::new(0),
+                last_error: Mutex::new(None),
                 lookups: AtomicUsize::new(0),
                 pending: AtomicUsize::new(0),
                 permits: tokio::sync::Semaphore::new(permits),
+                tenants: Mutex::new(std::collections::HashMap::new()),
             }),
         }
     }
@@ -815,9 +921,32 @@ impl<S: RecordStore + Clone + 'static> WebhookTrigger<S> {
         self.inner.failures.load(Ordering::SeqCst)
     }
 
-    /// Deliveries skipped because a bound was hit.
+    /// Everything skipped because a bound was hit, all kinds summed (see [`Self::stats`] for
+    /// the split: events, deliveries, endpoints and subscription rows are different units).
     pub fn dropped_count(&self) -> usize {
-        self.inner.dropped.load(Ordering::SeqCst)
+        let s = self.stats();
+        s.dropped_events
+            + s.dropped_deliveries
+            + s.endpoints_truncated
+            + s.subscription_rows_truncated
+    }
+
+    /// All counters and the fixed text of the last failure or drop.
+    pub fn stats(&self) -> WebhookStats {
+        let i = &self.inner;
+        WebhookStats {
+            failures: i.failures.load(Ordering::SeqCst),
+            dropped_events: i.dropped_events.load(Ordering::SeqCst),
+            dropped_deliveries: i.dropped_deliveries.load(Ordering::SeqCst),
+            endpoints_truncated: i.endpoints_truncated.load(Ordering::SeqCst),
+            subscription_rows_truncated: i.subscription_rows_truncated.load(Ordering::SeqCst),
+            drop_rows_logged: i.drop_rows_logged.load(Ordering::SeqCst),
+            last_error: i
+                .last_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .map(str::to_owned),
+        }
     }
 
     /// Subscription lookups made so far.
@@ -874,7 +1003,9 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
             rows.extend(page.rows);
             if rows.len() >= MAX_SUBSCRIPTION_ROWS {
                 rows.truncate(MAX_SUBSCRIPTION_ROWS);
-                self.dropped.fetch_add(1, Ordering::SeqCst);
+                self.subscription_rows_truncated
+                    .fetch_add(1, Ordering::SeqCst);
+                self.note(ERR_ROW_CAP);
                 break;
             }
             match page.meta.next_cursor {
@@ -887,12 +1018,54 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
         Some(rows)
     }
 
+    fn note(&self, text: &'static str) {
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(text);
+    }
+
+    fn fail_event(&self) {
+        self.failures.fetch_add(1, Ordering::SeqCst);
+        self.note(ERR_FAN_OUT);
+    }
+
+    /// Records a delivery that was not made as a `dropped` row (no payload, fixed text),
+    /// within the batch's row budget.
+    async fn log_drop(
+        &self,
+        endpoint_id: &str,
+        event: &str,
+        tenant: Option<&str>,
+        batch: &mut BatchState,
+    ) {
+        if batch.drop_rows >= MAX_DROP_ROWS_PER_BATCH {
+            return;
+        }
+        batch.drop_rows += 1;
+        if self
+            .log
+            .insert(
+                endpoint_id,
+                event,
+                &json!({}),
+                tenant,
+                "dropped",
+                Some((429, DROPPED_TEXT)),
+            )
+            .await
+            .is_ok()
+        {
+            self.drop_rows_logged.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     async fn handle_event(
         &self,
         event: &RecordEvent,
         ctx_tenant: Option<&str>,
         cache: &mut GroupCache,
-        batch_deliveries: &mut usize,
+        batch: &mut BatchState,
     ) {
         let (table, record, event_tenant, action) = match event {
             RecordEvent::RecordCreated {
@@ -941,7 +1114,7 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
             cache.insert(key.clone(), found);
         }
         let Some(Some(endpoints)) = cache.get(&key) else {
-            self.failures.fetch_add(1, Ordering::SeqCst);
+            self.fail_event();
             return;
         };
         if endpoints.is_empty() {
@@ -949,21 +1122,29 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
         }
         let cap = self.settings.max_endpoints_per_event;
         let mut endpoints = endpoints.clone();
+        let name = format!("{table}.{action}");
         if cap > 0 && endpoints.len() > cap {
-            self.dropped
-                .fetch_add(endpoints.len() - cap, Ordering::SeqCst);
-            endpoints.truncate(cap);
+            let skipped = endpoints.split_off(cap);
+            self.endpoints_truncated
+                .fetch_add(skipped.len(), Ordering::SeqCst);
+            self.note(ERR_ENDPOINT_CAP);
+            for endpoint_id in &skipped {
+                self.log_drop(endpoint_id, &name, tenant.as_deref(), batch)
+                    .await;
+            }
         }
         let payload = self.payload(record, schema);
-        let name = format!("{table}.{action}");
         let size = serde_json::to_vec(&payload).map_or(usize::MAX, |b| b.len());
         let max = self.settings.max_payload_bytes;
         for endpoint_id in endpoints {
-            if *batch_deliveries >= MAX_DELIVERIES_PER_BATCH {
-                self.dropped.fetch_add(1, Ordering::SeqCst);
+            if batch.deliveries >= MAX_DELIVERIES_PER_BATCH {
+                self.dropped_deliveries.fetch_add(1, Ordering::SeqCst);
+                self.note(ERR_BATCH_CAP);
+                self.log_drop(&endpoint_id, &name, tenant.as_deref(), batch)
+                    .await;
                 continue;
             }
-            *batch_deliveries += 1;
+            batch.deliveries += 1;
             if max > 0 && size > max {
                 let logged = self
                     .log
@@ -977,7 +1158,7 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
                     )
                     .await;
                 if logged.is_err() {
-                    self.failures.fetch_add(1, Ordering::SeqCst);
+                    self.fail_event();
                 }
                 continue;
             }
@@ -998,7 +1179,7 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
             .insert(endpoint_id, event, payload, tenant, "pending", None)
             .await
         else {
-            self.failures.fetch_add(1, Ordering::SeqCst);
+            self.fail_event();
             return;
         };
         let job = DispatchWebhookJob {
@@ -1027,7 +1208,7 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
         }))
         .await;
         if !matches!(outcome, Ok(Ok(()))) {
-            self.failures.fetch_add(1, Ordering::SeqCst);
+            self.fail_event();
             // Do not leave a `pending` row that will never be delivered.
             let _ = self
                 .log
@@ -1101,6 +1282,47 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
     }
 }
 
+impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
+    /// Takes a place in the backlog of `tenant`: `None` when the shared or the tenant's
+    /// allowance is full (the caller drops the batch).
+    fn admit(&self, tenant: &Option<String>) -> Option<Arc<TenantGate>> {
+        if self.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_BATCHES {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let per_tenant = self.settings.max_pending_per_tenant;
+        // Incremented under the map lock so an idle gate is never removed under a new user.
+        let mut map = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
+        let gate = map
+            .entry(tenant.clone())
+            .or_insert_with(|| {
+                Arc::new(TenantGate {
+                    pending: AtomicUsize::new(0),
+                    permits: tokio::sync::Semaphore::new(
+                        self.settings.max_concurrency_per_tenant.max(1),
+                    ),
+                })
+            })
+            .clone();
+        if per_tenant > 0 && gate.pending.load(Ordering::SeqCst) >= per_tenant {
+            drop(map);
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        gate.pending.fetch_add(1, Ordering::SeqCst);
+        Some(gate)
+    }
+
+    fn release(&self, tenant: &Option<String>, gate: &Arc<TenantGate>) {
+        let mut map = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
+        if gate.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            map.remove(tenant);
+        }
+        drop(map);
+        self.pending.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl<S: RecordStore + Clone + 'static> WebhookObserver for WebhookTrigger<S> {
     fn observe(&self, events: Vec<RecordEvent>, tenant: Option<String>) -> BoxFuture<'static, ()> {
         let inner = self.inner.clone();
@@ -1108,30 +1330,37 @@ impl<S: RecordStore + Clone + 'static> WebhookObserver for WebhookTrigger<S> {
             if !inner.settings.enabled {
                 return;
             }
-            // Bounded backlog: a flood of writes cannot pile up unbounded tasks.
-            if inner.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_BATCHES {
-                inner.pending.fetch_sub(1, Ordering::SeqCst);
-                inner.dropped.fetch_add(events.len(), Ordering::SeqCst);
+            // Bounded backlog, shared AND per tenant: a flood of writes of one tenant fills
+            // its own allowance, not everyone's.
+            let Some(gate) = inner.admit(&tenant) else {
+                inner
+                    .dropped_events
+                    .fetch_add(events.len(), Ordering::SeqCst);
+                inner.note(ERR_BACKLOG);
                 return;
-            }
+            };
+            // The tenant's own permit first, then a global one: batches waiting behind a
+            // slow tenant hold no global permit, so other tenants keep flowing.
+            let tenant_permit = gate.permits.acquire().await;
             let permit = inner.permits.acquire().await;
             let mut cache = GroupCache::new();
-            let mut deliveries = 0usize;
+            let mut batch = BatchState::default();
             for event in events {
                 let worker = inner.clone();
-                let tenant = tenant.clone();
+                let ctx_tenant = tenant.clone();
                 let outcome = CatchUnwind(Box::pin(async {
                     worker
-                        .handle_event(&event, tenant.as_deref(), &mut cache, &mut deliveries)
+                        .handle_event(&event, ctx_tenant.as_deref(), &mut cache, &mut batch)
                         .await;
                 }))
                 .await;
                 if outcome.is_err() {
-                    inner.failures.fetch_add(1, Ordering::SeqCst);
+                    inner.fail_event();
                 }
             }
             drop(permit);
-            inner.pending.fetch_sub(1, Ordering::SeqCst);
+            drop(tenant_permit);
+            inner.release(&tenant, &gate);
         })
     }
 }
@@ -1324,6 +1553,107 @@ impl<S: RecordStore + Clone + 'static> WebhookDeliveryService<S> {
 }
 
 // ---------------------------------------------------------------------------
+// Retention
+// ---------------------------------------------------------------------------
+
+/// What [`purge_deliveries`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// Rows older than the cutoff (dry run: counted, not removed).
+    pub found: usize,
+    pub deleted: usize,
+    pub failed: usize,
+}
+
+/// Removes `sp_webhook_deliveries` rows created before `now - days` in every tenant, `batch_size`
+/// at a time (same semantics as `clean_audit_logs`: a row is deleted under its own tenant,
+/// failures are counted and left for the next run). PHP never prunes; this is the Rust
+/// retention. Run it only against the store the application really uses: the console command
+/// refuses the shipped in-memory store unless it is acknowledged.
+pub async fn purge_deliveries<S: RecordStore + Clone + 'static>(
+    records: &RecordService<S>,
+    days: u32,
+    batch_size: u32,
+    dry_run: bool,
+    now: laravel::time::Timestamp,
+) -> Result<PurgeReport, SpApiError> {
+    const MAX_BATCHES: usize = 100_000;
+    let seconds = i64::from(days).saturating_mul(86_400);
+    let cutoff = laravel::time::Timestamp::from_second(now.as_second().saturating_sub(seconds))
+        .unwrap_or(now);
+    let filter = format!("lt.{}", crate::query::datetime::format_instant(cutoff));
+    let per_page = batch_size.to_string();
+    let tenant_column = records
+        .registry()
+        .get(SP_WEBHOOK_DELIVERIES)?
+        .tenant_column
+        .clone();
+    let global = WriteOptions::trusted();
+    let mut report = PurgeReport::default();
+    let mut cursor = String::new();
+    for _ in 0..MAX_BATCHES {
+        let mut params = vec![
+            ("created_at", filter.as_str()),
+            ("per_page", per_page.as_str()),
+            ("skip_total", "true"),
+        ];
+        // A dry run walks the pages; a real run re-reads the first page (the last is gone).
+        if dry_run && !cursor.is_empty() {
+            params.push(("cursor", cursor.as_str()));
+        }
+        let page = records
+            .list(
+                SP_WEBHOOK_DELIVERIES,
+                &params,
+                &global,
+                &ListOptions::default(),
+            )
+            .await?;
+        if page.rows.is_empty() {
+            break;
+        }
+        if dry_run {
+            report.found += page.rows.len();
+            if page.x_cursor.is_empty() {
+                break;
+            }
+            cursor = page.x_cursor.clone();
+            continue;
+        }
+        let mut batch_deleted = 0;
+        for row in &page.rows {
+            let Some(id) = row.get("id") else { continue };
+            let scoped = match tenant_column
+                .as_deref()
+                .and_then(|c| row.get(c).and_then(Value::as_str))
+            {
+                Some(tenant) => WriteOptions {
+                    tenant_enabled: true,
+                    tenant_id: Some(tenant.to_owned()),
+                    ..WriteOptions::trusted()
+                },
+                None => WriteOptions::trusted(),
+            };
+            report.found += 1;
+            match records
+                .delete(SP_WEBHOOK_DELIVERIES, id, &scoped, None)
+                .await
+            {
+                Ok(_) => {
+                    report.deleted += 1;
+                    batch_deleted += 1;
+                }
+                Err(_) => report.failed += 1,
+            }
+        }
+        if batch_deleted == 0 {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
 // Write guard for the management tables
 // ---------------------------------------------------------------------------
 
@@ -1341,6 +1671,18 @@ pub struct GuardContext<'a> {
 /// Checked by [`RecordService`] after payload validation on every create / update / upsert.
 pub trait WebhookGuard: Send + Sync {
     fn check<'a>(&'a self, ctx: GuardContext<'a>) -> BoxFuture<'a, Result<(), SpApiError>>;
+
+    /// Per-tenant creation caps the service enforces inside the create's transaction.
+    fn limits(&self) -> WebhookLimits {
+        WebhookLimits::default()
+    }
+}
+
+/// Per-tenant creation caps; `0` means no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WebhookLimits {
+    pub max_endpoints_per_tenant: usize,
+    pub max_subscriptions_per_tenant: usize,
 }
 
 /// The guard of the `sp_webhook_*` tables: endpoint URL / secret validation and the
@@ -1348,12 +1690,59 @@ pub trait WebhookGuard: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct WebhookWriteGuard {
     validator: UrlSecurityValidator,
+    limits: WebhookLimits,
 }
+
+/// The `url` column is `varchar(255)` as in PHP; the SSRF validator accepts up to 2048 so a
+/// URL stored by another writer is still judged, but the API refuses to store more than the
+/// column holds.
+pub const MAX_ENDPOINT_URL_LEN: usize = 255;
 
 impl WebhookWriteGuard {
     pub fn new(validator: UrlSecurityValidator) -> Self {
-        Self { validator }
+        Self {
+            validator,
+            limits: WebhookLimits::default(),
+        }
     }
+
+    /// Enforces the per-tenant caps of `settings` at creation.
+    #[must_use]
+    pub fn with_settings(mut self, settings: &WebhookSettings) -> Self {
+        self.limits = WebhookLimits {
+            max_endpoints_per_tenant: settings.max_endpoints_per_tenant,
+            max_subscriptions_per_tenant: settings.max_subscriptions_per_tenant,
+        };
+        self
+    }
+}
+
+/// `403` / `10008` with a reason (fixed text, never a table or caller name).
+fn forbidden_because(message: &str) -> SpApiError {
+    SpApiError::new(403, HttpErrorCode::PermissionDenied, message)
+}
+
+/// Rewords the bare 403 of [`require_read_all`] so the caller learns what is needed.
+fn explain_read_all(error: SpApiError) -> SpApiError {
+    if error.status() == 403 {
+        forbidden_because(READ_ALL_REQUIRED)
+    } else {
+        error
+    }
+}
+
+const READ_ALL_REQUIRED: &str = "Changing a webhook endpoint url or an existing subscription requires read access to every table (a subscription or endpoint edit can redirect other feeds).";
+
+/// Ids are generated by the server: a client-chosen id would let a new endpoint take over
+/// the subscriptions a deleted one left behind (or collide with another tenant's row).
+fn refuse_client_id(ctx: &GuardContext<'_>) -> Result<(), SpApiError> {
+    if ctx.action == WriteAction::Create && ctx.data.contains_key(&ctx.schema.primary_key) {
+        return Err(field_error(
+            &ctx.schema.primary_key,
+            "The id is generated by the server and cannot be set.",
+        ));
+    }
+    Ok(())
 }
 
 fn field_error(field: &str, message: &str) -> SpApiError {
@@ -1363,6 +1752,10 @@ fn field_error(field: &str, message: &str) -> SpApiError {
 }
 
 impl WebhookGuard for WebhookWriteGuard {
+    fn limits(&self) -> WebhookLimits {
+        self.limits
+    }
+
     fn check<'a>(&'a self, ctx: GuardContext<'a>) -> BoxFuture<'a, Result<(), SpApiError>> {
         Box::pin(async move {
             match ctx.schema.name.as_str() {
@@ -1379,18 +1772,25 @@ impl WebhookWriteGuard {
         if ctx.action == WriteAction::Upsert {
             return Err(crate::auth::resource_not_available());
         }
+        refuse_client_id(&ctx)?;
         // Re-pointing an endpoint redirects every feed subscribed to it: only a caller who
-        // could read every table may do that.
+        // could read every table may do that. (A full PUT always carries the url.)
         if matches!(ctx.action, WriteAction::Update | WriteAction::Patch)
             && ctx.data.contains_key("url")
             && ctx.opts.enforce_access
         {
-            require_read_all(&ctx).await?;
+            require_read_all(&ctx).await.map_err(explain_read_all)?;
         }
         if let Some(url) = ctx.data.get("url") {
             let url = url
                 .as_str()
                 .ok_or_else(|| field_error("url", "The url must be a string."))?;
+            if url.len() > MAX_ENDPOINT_URL_LEN {
+                return Err(field_error(
+                    "url",
+                    "The url may not be greater than 255 characters.",
+                ));
+            }
             self.validator.check_static(url).map_err(|rejection| {
                 field_error("url", &format!("The url is not allowed: {rejection}."))
             })?;
@@ -1415,12 +1815,13 @@ impl WebhookWriteGuard {
         if ctx.action == WriteAction::Upsert {
             return Err(crate::auth::resource_not_available());
         }
+        refuse_client_id(&ctx)?;
         // Editing an existing subscription (event, table or endpoint) changes what some
         // endpoint receives and the guard cannot see the stored row: it needs read access
         // to every table, like `*`.
         if matches!(ctx.action, WriteAction::Update | WriteAction::Patch) && ctx.opts.enforce_access
         {
-            require_read_all(&ctx).await?;
+            require_read_all(&ctx).await.map_err(explain_read_all)?;
         }
         if let Some(event) = ctx.data.get("event")
             && !event
@@ -1492,6 +1893,36 @@ async fn require_read_all(ctx: &GuardContext<'_>) -> Result<(), SpApiError> {
         require_read(ctx, schema).await?;
     }
     Ok(())
+}
+
+/// The `{table}.{action}` event names (and the `*` wildcard form is never a stored event) a
+/// caller may see in `sp_webhook_deliveries`: those of tables they can read in full.
+pub async fn readable_event_names(
+    access: &AccessControl,
+    registry: &TableRegistry,
+    principal: Option<&AuthenticatedPrincipal>,
+    tenant: Option<&str>,
+) -> Result<BTreeSet<String>, SpApiError> {
+    let mut events = BTreeSet::new();
+    for schema in registry.tables() {
+        if is_webhook_table(&schema.name) || !schema.can_read {
+            continue;
+        }
+        let readable = access
+            .authorize_action(schema, Action::Read, principal, tenant)
+            .await
+            .is_ok()
+            && access
+                .own_records_scope(schema, principal, tenant)
+                .await?
+                .is_none();
+        if readable {
+            for action in EVENTS {
+                events.insert(format!("{}.{action}", schema.name));
+            }
+        }
+    }
+    Ok(events)
 }
 
 /// Strips the hidden columns (the endpoint secret) from the record of an event about an

@@ -1200,6 +1200,19 @@ impl<S: RecordStore> RecordService<S> {
                 })
             })
         });
+        #[cfg(feature = "webhooks")]
+        let delivery_events = self.webhook_delivery_scope(&schema, opts).await?;
+        #[cfg(feature = "webhooks")]
+        let found = found.map(|row| {
+            row.filter(|record| {
+                delivery_events.as_ref().is_none_or(|allowed| {
+                    record
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .is_some_and(|event| allowed.contains(event))
+                })
+            })
+        });
         match found? {
             Some(record) if scope.as_ref().is_none_or(|s| s.matches(&record)) => Ok(record),
             // A row the caller does not own is answered as missing (PHP applies the owner
@@ -1259,25 +1272,31 @@ impl<S: RecordStore> RecordService<S> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
         reject_unsupported_list_params(params)?;
+        // Row scopes of the built-in tables (audit trail, webhook deliveries): ANDed with
+        // whatever filter the client sent.
+        #[allow(unused_mut)]
+        let mut scope_filters: Vec<(&'static str, String)> = Vec::new();
         #[cfg(feature = "audit")]
-        let audit_filter = self
-            .audit_read_scope(&schema, opts)
-            .await?
-            .map(|allowed| crate::modules::audit::entity_type_filter(&allowed));
-        #[cfg(feature = "audit")]
+        if let Some(allowed) = self.audit_read_scope(&schema, opts).await? {
+            scope_filters.push((
+                "entity_type",
+                crate::modules::audit::entity_type_filter(&allowed),
+            ));
+        }
+        #[cfg(feature = "webhooks")]
+        if let Some(filter) = self.webhook_delivery_filter(&schema, opts).await? {
+            scope_filters.push(("event", filter));
+        }
         let guarded_params: Vec<(&str, &str)>;
-        // The guard is ANDed with whatever filter the client sent.
-        #[cfg(feature = "audit")]
-        let params: &[(&str, &str)] = match &audit_filter {
-            Some(filter) => {
-                guarded_params = params
-                    .iter()
-                    .copied()
-                    .chain(std::iter::once(("entity_type", filter.as_str())))
-                    .collect();
-                &guarded_params
-            }
-            None => params,
+        let params: &[(&str, &str)] = if scope_filters.is_empty() {
+            params
+        } else {
+            guarded_params = params
+                .iter()
+                .copied()
+                .chain(scope_filters.iter().map(|(k, v)| (*k, v.as_str())))
+                .collect();
+            &guarded_params
         };
 
         let tenant_id = opts.tenant_id.as_deref();
@@ -1882,6 +1901,9 @@ impl<S: RecordStore> RecordService<S> {
             .await?
             .ok_or_else(|| not_found_error(&schema.name, id))?;
 
+        #[cfg(feature = "webhooks")]
+        self.cascade_webhook_endpoint_delete(tx, schema, id, opts, pending_events)
+            .await?;
         for trigger in self.triggers.for_table(&schema.name) {
             trigger.after_delete(&schema.name, &deleted, force).await?;
         }
@@ -2344,6 +2366,8 @@ impl<S: RecordStore> RecordService<S> {
                 .validate(&data, schema, WriteAction::Create)?;
             self.run_webhook_guard(schema, WriteAction::Create, &mut data, opts)
                 .await?;
+            #[cfg(feature = "webhooks")]
+            self.enforce_webhook_caps(tx, schema, opts).await?;
             self.apply_role_create_rules(tx, schema, &mut data).await?;
 
             for trigger in self.triggers.for_table(&schema.name) {
@@ -2801,6 +2825,184 @@ impl<S: RecordStore> RecordService<S> {
         )
         .await
         .map(Some)
+    }
+
+    /// With the webhook guard installed, HTTP callers see a `sp_webhook_deliveries` row only
+    /// when they can read, in full, the table the event is about (its payload is a copy of a
+    /// row of that table): the `{table}.{action}` names they may see. `None` for every other
+    /// read and for trusted calls.
+    #[cfg(feature = "webhooks")]
+    async fn webhook_delivery_scope(
+        &self,
+        schema: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, SpApiError> {
+        if self.webhook_guard.is_none()
+            || !opts.enforce_access
+            || schema.name != crate::modules::webhooks::SP_WEBHOOK_DELIVERIES
+        {
+            return Ok(None);
+        }
+        let principal = Self::access_principal(opts);
+        crate::modules::webhooks::readable_event_names(
+            &self.access,
+            &self.registry,
+            principal.as_ref(),
+            opts.tenant_id.as_deref(),
+        )
+        .await
+        .map(Some)
+    }
+
+    /// [`Self::webhook_delivery_scope`] as the `event` filter ANDed into a list.
+    #[cfg(feature = "webhooks")]
+    async fn webhook_delivery_filter(
+        &self,
+        schema: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<Option<String>, SpApiError> {
+        Ok(self
+            .webhook_delivery_scope(schema, opts)
+            .await?
+            .map(|events| {
+                if events.is_empty() {
+                    "eq.__no_readable_event__".to_owned()
+                } else {
+                    format!("in.({})", events.into_iter().collect::<Vec<_>>().join(","))
+                }
+            }))
+    }
+
+    /// One read of `schema` inside the open transaction (no cursor handling): the page
+    /// `params` select, with `total` when asked for.
+    #[cfg(feature = "webhooks")]
+    async fn webhook_page_in_tx(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+    ) -> Result<StoreListPage, SpApiError> {
+        let plan = paginate_query_scoped(
+            params,
+            schema,
+            Some(&self.registry),
+            DbDialect::Postgres,
+            ListOptions::default().max_depth,
+            opts.tenant_enabled,
+            opts.tenant_id.as_deref(),
+            &ListOptions::default().cursor,
+            None,
+        )?;
+        self.store
+            .list(tx, schema, &plan, opts.tenant_id.as_deref())
+            .await
+    }
+
+    /// Per-tenant caps on endpoints and subscriptions, checked inside the create's
+    /// transaction (which serializes concurrent creates on the in-memory store; a SQL store
+    /// must take a per-tenant lock, see the SPAPI-74 rulings).
+    #[cfg(feature = "webhooks")]
+    async fn enforce_webhook_caps(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        use crate::modules::webhooks::{SP_WEBHOOK_ENDPOINTS, SP_WEBHOOK_SUBSCRIPTIONS};
+        let Some(guard) = &self.webhook_guard else {
+            return Ok(());
+        };
+        let limits = guard.limits();
+        let (cap, what) = match schema.name.as_str() {
+            SP_WEBHOOK_ENDPOINTS => (limits.max_endpoints_per_tenant, "endpoints"),
+            SP_WEBHOOK_SUBSCRIPTIONS => (limits.max_subscriptions_per_tenant, "subscriptions"),
+            _ => return Ok(()),
+        };
+        if cap == 0 {
+            return Ok(());
+        }
+        let page = self
+            .webhook_page_in_tx(tx, schema, &[("per_page", "1"), ("total", "true")], opts)
+            .await?;
+        let existing = usize::try_from(page.total.unwrap_or(0)).unwrap_or(usize::MAX);
+        if existing >= cap {
+            let mut errors = std::collections::BTreeMap::new();
+            errors.insert(
+                "base".to_owned(),
+                vec![format!(
+                    "The limit of {cap} webhook {what} per tenant is reached."
+                )],
+            );
+            return Err(SpApiError::validation("Validation failed", errors));
+        }
+        Ok(())
+    }
+
+    /// Deleting a webhook endpoint removes its subscriptions (they would match nothing and
+    /// could be taken over by a later endpoint with the same id). Delivery rows stay as
+    /// history until the retention sweep.
+    #[cfg(feature = "webhooks")]
+    async fn cascade_webhook_endpoint_delete(
+        &self,
+        tx: &mut S::Tx,
+        endpoint: &TableSchema,
+        endpoint_id: &Value,
+        opts: &WriteOptions,
+        pending_events: &mut Vec<RecordEvent>,
+    ) -> Result<(), SpApiError> {
+        use crate::modules::webhooks::{SP_WEBHOOK_ENDPOINTS, SP_WEBHOOK_SUBSCRIPTIONS};
+        if self.webhook_guard.is_none() || endpoint.name != SP_WEBHOOK_ENDPOINTS {
+            return Ok(());
+        }
+        let subs = self.registry.get(SP_WEBHOOK_SUBSCRIPTIONS)?.clone();
+        let Some(id) = endpoint_id.as_str() else {
+            return Ok(());
+        };
+        let filter = format!("eq.{id}");
+        for _ in 0..1000 {
+            let page = self
+                .webhook_page_in_tx(
+                    tx,
+                    &subs,
+                    &[
+                        ("endpoint_id", filter.as_str()),
+                        ("per_page", "200"),
+                        ("total", "false"),
+                    ],
+                    opts,
+                )
+                .await?;
+            let mut removed = 0usize;
+            for row in page.rows.iter().take(200) {
+                let Some(sub_id) = row.get(&subs.primary_key) else {
+                    continue;
+                };
+                if let Some(deleted) = self
+                    .store
+                    .soft_delete(
+                        tx,
+                        &subs,
+                        sub_id,
+                        opts.actor_id.as_deref(),
+                        opts.tenant_id.as_deref(),
+                    )
+                    .await?
+                {
+                    removed += 1;
+                    pending_events.push(RecordEvent::RecordForceDeleted {
+                        table: subs.name.clone(),
+                        id: sub_id.clone(),
+                        record: deleted,
+                        tenant_id: opts.tenant_id.clone(),
+                    });
+                }
+            }
+            if removed == 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// For HTTP callers: every included relation's table (at every depth) must allow `read`

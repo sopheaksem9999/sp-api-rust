@@ -16,7 +16,8 @@
 //!   address and hands back the validated addresses ([`ValidatedTarget`]); the sender must
 //!   connect to those (pinned), never re-resolve (DNS rebinding).
 //!
-//! Ports are not restricted (PHP does not either).
+//! Ports are not restricted by default (PHP does not either); [`UrlSecurityValidator::with_allowed_ports`]
+//! restricts them (`80,443`) for deployments that want it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -43,6 +44,8 @@ pub enum UrlRejection {
     PrivateAddress,
     #[error("the host could not be resolved")]
     Unresolvable,
+    #[error("the port is not allowed")]
+    Port,
 }
 
 /// A URL that passed validation together with the addresses it may be connected to.
@@ -126,6 +129,8 @@ impl HostResolver for StaticResolver {
 pub struct UrlSecurityValidator {
     allow_private: bool,
     resolver: Arc<dyn HostResolver>,
+    /// Empty: every port (PHP). Otherwise only these.
+    allowed_ports: Arc<[u16]>,
 }
 
 impl std::fmt::Debug for UrlSecurityValidator {
@@ -164,7 +169,15 @@ impl UrlSecurityValidator {
         Self {
             allow_private,
             resolver: Arc::new(SystemResolver),
+            allowed_ports: Arc::from([]),
         }
+    }
+
+    /// Restricts destination ports to `ports` (an empty list allows every port, as PHP does).
+    #[must_use]
+    pub fn with_allowed_ports(mut self, ports: &[u16]) -> Self {
+        self.allowed_ports = Arc::from(ports);
+        self
     }
 
     #[must_use]
@@ -197,6 +210,9 @@ impl UrlSecurityValidator {
             return Err(UrlRejection::UserInfo);
         }
         let port = url.port_or_known_default().ok_or(UrlRejection::Malformed)?;
+        if !self.allowed_ports.is_empty() && !self.allowed_ports.contains(&port) {
+            return Err(UrlRejection::Port);
+        }
         match url.host().ok_or(UrlRejection::Malformed)? {
             Host::Ipv4(ip) => {
                 self.check_ip(IpAddr::V4(ip))?;
@@ -293,6 +309,10 @@ fn ipv4_public(ip: Ipv4Addr) -> bool {
         || (a == 172 && (b & 0xF0) == 16)
         || (a == 192 && b == 0 && c == 0)
         || (a == 192 && b == 0 && c == 2)
+        // AS112 (RFC 7535 / RFC 7534): 192.31.196.0/24, 192.52.193.0/24, 192.175.48.0/24.
+        || (a == 192 && b == 31 && c == 196)
+        || (a == 192 && b == 52 && c == 193)
+        || (a == 192 && b == 175 && c == 48)
         || (a == 192 && b == 88 && c == 99)
         || (a == 192 && b == 168)
         || (a == 198 && (b & 0xFE) == 18)
@@ -327,6 +347,10 @@ fn ipv6_public(ip: Ipv6Addr) -> bool {
     // Only global unicast 2000::/3 is public; everything else (ULA fc00::/7, link-local
     // fe80::/10, site-local, multicast ff00::/8, ...) is not.
     if (s[0] & 0xE000) != 0x2000 {
+        return false;
+    }
+    // 2620:4f:8000::/48 AS112 direct delegation (RFC 7534).
+    if s[0] == 0x2620 && s[1] == 0x004f && s[2] == 0x8000 {
         return false;
     }
     // 2001::/23 protocol assignments (Teredo, ORCHID, ...), 2001:db8::/32 and 3fff::/20

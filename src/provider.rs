@@ -487,7 +487,12 @@ fn with_attachment_tables(mut tables: TableRegistry, config: &Config) -> TableRe
 /// same name wins.
 #[cfg(feature = "webhooks")]
 fn with_webhook_tables(mut tables: TableRegistry, config: &Config) -> TableRegistry {
-    if !config.section::<crate::config::SpWebhooksConfig>().enabled {
+    if !config
+        .section::<crate::config::SpWebhooksConfig>()
+        .clone()
+        .effective()
+        .enabled
+    {
         return tables;
     }
     let record = config.section::<SpRecordConfig>();
@@ -615,11 +620,11 @@ impl ServiceProvider for SpApiRustServiceProvider {
             let config = app
                 .config()
                 .section::<crate::config::SpWebhooksConfig>()
-                .clone();
+                .clone()
+                .effective();
             if config.enabled {
                 let settings = WebhookSettings::from_config(&config);
-                let mut validator =
-                    crate::security::UrlSecurityValidator::new(settings.allow_private_ips);
+                let mut validator = crate::modules::webhooks::validator_for(&settings);
                 if let Some(resolver) = &self.registry.webhook_resolver {
                     validator = validator.with_resolver(resolver.0.clone());
                 }
@@ -642,6 +647,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
                     settings.clone(),
                     queue,
                 );
+                let guard = WebhookWriteGuard::new(validator.clone()).with_settings(&settings);
                 app.instance(WebhookDeliveryService::new(
                     record_store.clone(),
                     tables.clone(),
@@ -651,7 +657,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 ));
                 records = records
                     .with_webhook_observer(std::sync::Arc::new(trigger))
-                    .with_webhook_guard(std::sync::Arc::new(WebhookWriteGuard::new(validator)));
+                    .with_webhook_guard(std::sync::Arc::new(guard));
             }
         }
         #[cfg(feature = "realtime")]
@@ -818,6 +824,12 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 .config()
                 .section::<crate::config::SpRealtimeConfig>()
                 .clone(),
+            #[cfg(feature = "webhooks")]
+            webhooks: app
+                .config()
+                .section::<crate::config::SpWebhooksConfig>()
+                .clone()
+                .effective(),
         });
         app.commands()
             .add::<crate::console::Setup>()
@@ -832,6 +844,17 @@ impl ServiceProvider for SpApiRustServiceProvider {
             .enabled
         {
             app.commands().add::<crate::console::CleanAuditLogs>();
+        }
+        #[cfg(feature = "webhooks")]
+        if app
+            .config()
+            .section::<crate::config::SpWebhooksConfig>()
+            .clone()
+            .effective()
+            .enabled
+        {
+            app.commands()
+                .add::<crate::console::CleanWebhookDeliveries>();
         }
         app.instance(rpc);
         app.instance(records);
