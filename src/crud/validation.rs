@@ -20,7 +20,15 @@ pub struct WriteOptions {
     pub override_timestamps: bool,
     pub tenant_enabled: bool,
     pub tenant_id: Option<String>,
+    /// The authenticated caller (the HTTP principal id), used for userstamps and, with
+    /// [`Self::enforce_access`], for authorization.
     pub actor_id: Option<String>,
+    /// `true` for HTTP callers: [`crate::crud::service::RecordService`] runs the
+    /// [`crate::auth::AccessControl`] checks on what it actually writes and reads (nested
+    /// children, included relations) for [`Self::actor_id`] (`None` = anonymous).
+    /// `false` (the default) is a trusted internal call (seeders, RPC handlers), like PHP
+    /// `NestedWriteAuthorizer::trusted`.
+    pub enforce_access: bool,
 }
 
 const TIMESTAMP_FIELDS: [&str; 3] = ["created_at", "updated_at", "deleted_at"];

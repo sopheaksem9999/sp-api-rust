@@ -36,9 +36,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use laravel::str::Str;
 use serde_json::Value;
 
 use crate::error::{HttpErrorCode, SpApiError};
@@ -231,6 +233,14 @@ pub trait PermissionStore: Send + Sync {
         principal_id: &'a str,
         tenant: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>>;
+
+    /// Change counter, bumped on every role, permission or assignment change. The
+    /// [`PermissionService`] cache drops everything when it moves (PHP
+    /// `forgetAllCachedPermissions` on role / permission / assignment changes). Stores that
+    /// return a constant must have [`PermissionService::flush`] called on changes instead.
+    fn version(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -245,6 +255,7 @@ struct InMemoryPermissionState {
 #[derive(Debug, Default)]
 pub struct InMemoryPermissionStore {
     state: RwLock<InMemoryPermissionState>,
+    version: AtomicU64,
 }
 
 impl InMemoryPermissionStore {
@@ -252,8 +263,11 @@ impl InMemoryPermissionStore {
         Self::default()
     }
 
+    /// Write access; every mutation bumps [`PermissionStore::version`].
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, InMemoryPermissionState> {
-        self.state.write().unwrap_or_else(PoisonError::into_inner)
+        let guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        guard
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, InMemoryPermissionState> {
@@ -336,6 +350,10 @@ impl PermissionStore for InMemoryPermissionStore {
             .unwrap_or_default();
         Box::pin(async move { Ok(perms) })
     }
+
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::SeqCst)
+    }
 }
 
 impl<T: PermissionStore + ?Sized> PermissionStore for Arc<T> {
@@ -358,6 +376,10 @@ impl<T: PermissionStore + ?Sized> PermissionStore for Arc<T> {
     ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>> {
         (**self).principal_permissions(principal_id, tenant)
     }
+
+    fn version(&self) -> u64 {
+        (**self).version()
+    }
 }
 
 /// Bound on cached principals; expired entries are pruned when it is reached.
@@ -367,6 +389,8 @@ type PrincipalKey = (String, Option<String>);
 
 #[derive(Default)]
 struct PermissionCache {
+    /// Store version the entries were loaded at.
+    version: u64,
     roles: Option<(Instant, Arc<RolePermissionMap>)>,
     principals: HashMap<PrincipalKey, (Instant, Arc<BTreeSet<String>>)>,
 }
@@ -375,8 +399,8 @@ struct PermissionCache {
 /// `PermissionRegistrar`): its direct permissions plus those of its roles.
 ///
 /// The role => permission map and each principal's resolved set are cached for the TTL
-/// (default one hour, PHP `permissions.cache_ttl`); [`Self::flush`] drops both, and must be
-/// called when roles or permissions change.
+/// (default one hour, PHP `permissions.cache_ttl`). Both are dropped when the store's
+/// [`PermissionStore::version`] changes, or on [`Self::flush`].
 #[derive(Clone)]
 pub struct PermissionService {
     store: Arc<dyn PermissionStore>,
@@ -410,6 +434,17 @@ impl PermissionService {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The cache, emptied first if the store changed since it was filled.
+    fn current_cache(&self, version: u64) -> std::sync::MutexGuard<'_, PermissionCache> {
+        let mut cache = self.cache();
+        if cache.version != version {
+            cache.version = version;
+            cache.roles = None;
+            cache.principals.clear();
+        }
+        cache
+    }
+
     fn fresh(&self, at: Instant) -> bool {
         at.elapsed() < self.ttl
     }
@@ -423,13 +458,17 @@ impl PermissionService {
 
     /// The cached role => permissions map.
     pub async fn role_permission_map(&self) -> Result<Arc<RolePermissionMap>, SpApiError> {
-        if let Some((at, map)) = &self.cache().roles
+        let version = self.store.version();
+        if let Some((at, map)) = &self.current_cache(version).roles
             && self.fresh(*at)
         {
             return Ok(Arc::clone(map));
         }
         let map = Arc::new(self.store.role_permissions().await?);
-        self.cache().roles = Some((Instant::now(), Arc::clone(&map)));
+        // Cache only what is still current: a change during the load must not be hidden.
+        if self.store.version() == version {
+            self.current_cache(version).roles = Some((Instant::now(), Arc::clone(&map)));
+        }
         Ok(map)
     }
 
@@ -440,7 +479,8 @@ impl PermissionService {
         tenant: Option<&str>,
     ) -> Result<Arc<BTreeSet<String>>, SpApiError> {
         let key = (principal_id.to_owned(), tenant.map(str::to_owned));
-        if let Some((at, set)) = self.cache().principals.get(&key)
+        let version = self.store.version();
+        if let Some((at, set)) = self.current_cache(version).principals.get(&key)
             && self.fresh(*at)
         {
             return Ok(Arc::clone(set));
@@ -460,7 +500,10 @@ impl PermissionService {
         }
         let perms = Arc::new(perms);
 
-        let mut cache = self.cache();
+        if self.store.version() != version {
+            return Ok(perms);
+        }
+        let mut cache = self.current_cache(version);
         if cache.principals.len() >= MAX_CACHED_PRINCIPALS {
             let ttl = self.ttl;
             cache.principals.retain(|_, (at, _)| at.elapsed() < ttl);
@@ -603,7 +646,13 @@ impl AccessControl {
             .filter(|r| !r.is_empty())
             .collect();
         if resources.is_empty() {
-            return None;
+            if schema.pms_name.is_empty() {
+                return None;
+            }
+            // Every entry is blank: like PHP `normalizeResources`, fall back to the table
+            // name (singular snake case) instead of asking for nothing.
+            let fallback = schema.name.as_str().singular().snake();
+            return Some(vec![format!("{}{separator}{fallback}", action.verb())]);
         }
         let mut perms: Vec<String> = Vec::with_capacity(resources.len());
         for resource in resources {

@@ -55,7 +55,7 @@ use laravel::routing::Params;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::auth::{Action, forbidden};
+use crate::auth::Action;
 use crate::config::SpRecordConfig;
 use crate::crud::sanitize;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
@@ -182,6 +182,8 @@ impl RpcContext {
             tenant_enabled: self.tenant_enabled,
             tenant_id: self.tenant.0.clone(),
             actor_id: self.user.as_ref().map(|user| user.id.clone()),
+            // Handlers are trusted code (PHP `NestedWriteAuthorizer::trusted`).
+            enforce_access: false,
         }
     }
 
@@ -667,7 +669,13 @@ async fn dispatch(
                 .await
                 .map_err(|e| e.with_request_id(request_id.clone()))?;
         if !granted {
-            return Err(forbidden().with_request_id(request_id));
+            // PHP RecordService RPC dispatch: missing permission message.
+            return Err(SpApiError::new(
+                403,
+                HttpErrorCode::PermissionDenied,
+                "Insufficient permissions",
+            )
+            .with_request_id(request_id));
         }
     }
 
@@ -714,6 +722,7 @@ async fn dispatch(
                 tenant_enabled,
                 tenant_id: tenant.0.clone(),
                 actor_id: None,
+                enforce_access: false,
             };
             let row = service
                 .show(table, &id, &opts, false)

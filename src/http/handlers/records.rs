@@ -72,35 +72,6 @@ pub(crate) async fn authorize(
     Ok(())
 }
 
-/// Authorizes the nested relation writes of `payload` (one row, or an array of rows).
-pub(crate) async fn authorize_nested(
-    service: &RecordService<InMemoryRecordStore>,
-    schema: &TableSchema,
-    payload: &Value,
-    principal: Option<&AuthenticatedPrincipal>,
-    opts: &WriteOptions,
-    request_id: &str,
-) -> Result<(), SpApiError> {
-    let rows: &[Value] = match payload {
-        Value::Array(rows) => rows,
-        other => std::slice::from_ref(other),
-    };
-    for row in rows {
-        service
-            .access()
-            .authorize_nested(
-                schema,
-                row,
-                service.registry(),
-                principal,
-                opts.tenant_id.as_deref(),
-            )
-            .await
-            .map_err(|e| e.with_request_id(request_id.to_owned()))?;
-    }
-    Ok(())
-}
-
 pub(crate) fn write_options_from_headers(
     headers: &HeaderMap,
     config: &SpRecordConfig,
@@ -112,6 +83,8 @@ pub(crate) fn write_options_from_headers(
         tenant_enabled: config.enable_tenant_id || tenant_id.is_some(),
         tenant_id,
         actor_id,
+        // HTTP callers: the service authorizes nested children and includes it touches.
+        enforce_access: true,
     }
 }
 
@@ -185,7 +158,7 @@ pub(crate) async fn index(
         .get(table)
         .map_err(|e| e.with_request_id(request_id.clone()))?
         .clone();
-    let opts = write_options_from_headers(headers, config, None);
+    let opts = write_options_from_headers(headers, config, actor_of(principal));
     authorize(
         service,
         &schema,
@@ -254,7 +227,7 @@ pub async fn show(
         .clone();
     let id = parse_path_id(&raw_id, &schema);
     let principal = principal_from_ext(principal);
-    let opts = write_options_from_headers(&headers, config, None);
+    let opts = write_options_from_headers(&headers, config, actor_of(principal.as_ref()));
     authorize(
         &service,
         &schema,
@@ -309,15 +282,6 @@ pub async fn create(
     )
     .await?;
     let payload = json_payload(body, &request_id)?;
-    authorize_nested(
-        &service,
-        &schema,
-        &payload,
-        principal.as_ref(),
-        &opts,
-        &request_id,
-    )
-    .await?;
 
     let created = service
         .create(&table, payload, &opts)
@@ -363,15 +327,6 @@ pub async fn update(
     )
     .await?;
     let payload = json_payload(body, &request_id)?;
-    authorize_nested(
-        &service,
-        &schema,
-        &payload,
-        principal.as_ref(),
-        &opts,
-        &request_id,
-    )
-    .await?;
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -418,15 +373,6 @@ pub async fn patch(
     )
     .await?;
     let payload = json_payload(body, &request_id)?;
-    authorize_nested(
-        &service,
-        &schema,
-        &payload,
-        principal.as_ref(),
-        &opts,
-        &request_id,
-    )
-    .await?;
     let if_match = header_str(&headers, "if-match");
 
     let updated = service
@@ -624,15 +570,6 @@ pub async fn upsert(
         }
         other => (other, Vec::new()),
     };
-    authorize_nested(
-        &service,
-        &schema,
-        &records_payload,
-        principal.as_ref(),
-        &opts,
-        &request_id,
-    )
-    .await?;
 
     let result = service
         .upsert(&table, records_payload, &conflict_keys, &opts)

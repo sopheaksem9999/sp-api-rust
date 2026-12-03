@@ -9,7 +9,7 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
-use crate::auth::AccessControl;
+use crate::auth::{AccessControl, Action, AuthenticatedPrincipal};
 use crate::config::SpRecordConfig;
 use crate::crud::nested::{NestedChildOp, NestedWriteAuthorizer, NestedWritePlan, WriteAuthorizer};
 use crate::crud::sanitize::{sanitize_record, sanitize_row};
@@ -1038,6 +1038,8 @@ impl<S: RecordStore> RecordService<S> {
             validate_filter(expr, &schema)?;
         }
         self.validate_includes(&plan.list_query.select, &schema)?;
+        self.authorize_access_includes(&plan.list_query.select, &schema, opts)
+            .await?;
 
         let mut tx = self.store.begin_tx().await?;
         let read = async {
@@ -1182,6 +1184,8 @@ impl<S: RecordStore> RecordService<S> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
         self.check_table_write_auth(&schema, opts)?;
+        self.authorize_access_nested(&schema, &payload, opts)
+            .await?;
         NestedWriteAuthorizer::authorize(
             &schema,
             &payload,
@@ -1291,6 +1295,8 @@ impl<S: RecordStore> RecordService<S> {
             for (index, op) in ops.into_iter().enumerate() {
                 let outcome = match op {
                     BatchOp::Create(payload) => {
+                        self.authorize_access_nested(&schema, &payload, opts)
+                            .await?;
                         NestedWriteAuthorizer::authorize(
                             &schema,
                             &payload,
@@ -1761,6 +1767,7 @@ impl<S: RecordStore> RecordService<S> {
         if_match: Option<&str>,
         pending_events: &mut Vec<RecordEvent>,
     ) -> Result<Option<Value>, SpApiError> {
+        self.authorize_access_nested(schema, &payload, opts).await?;
         NestedWriteAuthorizer::authorize(
             schema,
             &payload,
@@ -1979,6 +1986,71 @@ impl<S: RecordStore> RecordService<S> {
                 HttpErrorCode::InvalidTenantId,
                 "Tenant ID is required for tenant-scoped operation",
             ));
+        }
+        Ok(())
+    }
+
+    /// The caller of an [`WriteOptions::enforce_access`] call (`None` = anonymous).
+    fn access_principal(opts: &WriteOptions) -> Option<AuthenticatedPrincipal> {
+        opts.actor_id
+            .as_ref()
+            .map(|id| AuthenticatedPrincipal { id: id.clone() })
+    }
+
+    /// For HTTP callers ([`WriteOptions::enforce_access`]): the nested relation writes of
+    /// `payload`, exactly as this service will write them, pass
+    /// [`AccessControl::authorize_nested`] (child `can_create`, then `create` on each child
+    /// table, at every depth). Trusted calls skip it.
+    async fn authorize_access_nested(
+        &self,
+        schema: &TableSchema,
+        payload: &Value,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        if !opts.enforce_access {
+            return Ok(());
+        }
+        let principal = Self::access_principal(opts);
+        self.access
+            .authorize_nested(
+                schema,
+                payload,
+                &self.registry,
+                principal.as_ref(),
+                opts.tenant_id.as_deref(),
+            )
+            .await
+    }
+
+    /// For HTTP callers: every included relation's table (at every depth) must allow `read`
+    /// for the caller (`401` / `403`). Stricter than PHP, which never authorizes includes.
+    async fn authorize_access_includes(
+        &self,
+        tree: &SelectTree,
+        schema: &TableSchema,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        if !opts.enforce_access {
+            return Ok(());
+        }
+        let principal = Self::access_principal(opts);
+        let mut pending: Vec<(&SelectTree, &TableSchema)> = vec![(tree, schema)];
+        while let Some((tree, schema)) = pending.pop() {
+            for (name, child) in &tree.relations {
+                let Some(relation) = schema.relations.get(name) else {
+                    continue;
+                };
+                let target = self.registry.get(&relation.target_table)?;
+                self.access
+                    .authorize_action(
+                        target,
+                        Action::Read,
+                        principal.as_ref(),
+                        opts.tenant_id.as_deref(),
+                    )
+                    .await?;
+                pending.push((child, target));
+            }
         }
         Ok(())
     }

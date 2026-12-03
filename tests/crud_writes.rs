@@ -36,6 +36,7 @@ fn extractor_strips_timestamps_read_only_and_version_fields_and_applies_userstam
         tenant_enabled: true,
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("user-42".to_owned()),
+        enforce_access: false,
     };
 
     let payload = json!({
@@ -254,6 +255,7 @@ fn extractor_strips_tenant_column_on_update_and_patch() {
         tenant_enabled: true,
         tenant_id: Some("t-1".to_owned()),
         actor_id: Some("user-42".to_owned()),
+        enforce_access: false,
     };
 
     let updated = RecordPayloadExtractor::extract(

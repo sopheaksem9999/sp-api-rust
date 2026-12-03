@@ -315,20 +315,45 @@ async fn permission_service_unions_roles_and_direct_permissions_and_caches_the_r
             .unwrap()
     );
 
-    // Cached: a store change is invisible until the cache is flushed.
+    // I2: every store change invalidates the cache (PHP `forgetAllCachedPermissions`).
     store.grant("accountant", "delete:invoice");
     let map = service.role_permission_map().await.unwrap();
-    assert!(!map["accountant"].contains("delete:invoice"));
+    assert!(map["accountant"].contains("delete:invoice"));
     assert!(
-        !service
+        service
             .has_any("u-1", None, &["delete:invoice".into()])
             .await
             .unwrap()
     );
+    store.revoke("accountant", "delete:invoice");
+    assert!(
+        !service
+            .has_any("u-1", None, &["delete:invoice".into()])
+            .await
+            .unwrap(),
+        "a revoked role permission is gone at once"
+    );
+    store.give_permission("u-2", "view:invoice");
+    assert!(
+        service
+            .has_any("u-2", None, &["view:invoice".into()])
+            .await
+            .unwrap(),
+        "a direct grant is visible at once"
+    );
+    store.assign_role("u-2", "accountant");
+    assert!(
+        service
+            .has_any("u-2", None, &["create:invoice".into()])
+            .await
+            .unwrap(),
+        "a role assignment is visible at once"
+    );
+    // flush() still works for stores that cannot version themselves.
     service.flush();
     assert!(
         service
-            .has_any("u-1", None, &["delete:invoice".into()])
+            .has_any("u-1", None, &["view:invoice".into()])
             .await
             .unwrap()
     );
@@ -501,6 +526,30 @@ async fn pipeline_steps_in_php_order() {
     assert!(Decision::Allowed.into_result().is_ok());
 }
 
+/// M1: a blank `pms_name` falls back to the singular snake table name (PHP
+/// `PermissionUtils::normalizeResources`), it never fails open.
+#[laravel::test]
+async fn blank_pms_name_falls_back_to_the_table_name() {
+    let blank = TableSchema::new("invoices").pms_name("  ");
+    assert_eq!(
+        AccessControl::permissions_for_action(&blank, Action::Read, ":"),
+        Some(vec!["view:invoice".to_owned()])
+    );
+    let blanks = TableSchema::new("categories").pms_names(["", " "]);
+    assert_eq!(
+        AccessControl::permissions_for_action(&blanks, Action::Create, ":"),
+        Some(vec!["create:category".to_owned()])
+    );
+    let user = principal("u-1");
+    assert_eq!(
+        AccessControl::new()
+            .decide(&blank, Action::Read, Some(&user), None)
+            .await
+            .unwrap(),
+        Decision::Forbidden
+    );
+}
+
 // ---------------------------------------------------------------------------
 // HTTP level
 // ---------------------------------------------------------------------------
@@ -538,6 +587,30 @@ fn notes() -> TableSchema {
             "note_id",
             "id",
         ))
+        // C1: a relation named like a bulk envelope key.
+        .relation(RelationDef::new(
+            "items",
+            RelationKind::HasMany,
+            "secrets",
+            "note_id",
+            "id",
+        ))
+        .relation(RelationDef::new(
+            "attachments",
+            RelationKind::HasMany,
+            "frozen",
+            "note_id",
+            "id",
+        ))
+}
+
+/// A child table nobody may create rows in.
+fn frozen() -> TableSchema {
+    TableSchema::new("frozen")
+        .can_create(false)
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("note_id", ColumnType::Integer).nullable(true))
+        .column(ColumnDef::new("body", ColumnType::String).nullable(true))
 }
 
 fn secrets() -> TableSchema {
@@ -567,6 +640,7 @@ fn app(access: AccessControl) -> Application {
             providers.add(SpApiRustServiceProvider::new(move |reg| {
                 reg.register_table(notes());
                 reg.register_table(secrets());
+                reg.register_table(frozen());
                 reg.register_table(bulletins());
                 reg.register_table(
                     invoices()
@@ -843,12 +917,17 @@ async fn rpc_functions_with_pms_name_need_the_permission() {
     let app = app(AccessControl::new().with_permission_service(PermissionService::new(store)));
 
     assert_error(&app.get("/api/v1/invoices/rpc/export").await, 401, 10002);
-    assert_error(
-        &app.get("/api/v1/invoices/rpc/export")
-            .header("X-Test-Principal", "u-1")
-            .await,
-        403,
-        10008,
+    let denied = app
+        .get("/api/v1/invoices/rpc/export")
+        .header("X-Test-Principal", "u-1")
+        .await;
+    assert_error(&denied, 403, 10008);
+    // PHP RecordService RPC dispatch: `Insufficient permissions`.
+    assert_eq!(
+        denied.json()["message"],
+        "Insufficient permissions",
+        "{}",
+        denied.json()
     );
     let res = app
         .get("/api/v1/invoices/rpc/export")
@@ -952,4 +1031,157 @@ async fn provider_registers_builtin_permission_tables_with_the_permissions_featu
             .expect("registered")
             .can_create
     );
+}
+
+async fn row_count(app: &Application, table: &str) -> usize {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    service.store().count(table).await
+}
+
+/// C1 (review): a relation named `items` / `data` must not let bulk bodies skip the nested
+/// authorization. The check runs on exactly the rows the service writes.
+#[cfg(feature = "bulk")]
+#[laravel::test]
+async fn bulk_nested_children_are_authorized_whatever_the_relation_is_named() {
+    let app = app(AccessControl::new());
+    let as_user = |req: laravel::testing::TestRequest| req.header("X-Test-Principal", "u-1");
+
+    // Single create: the reference behaviour.
+    assert_error(
+        &as_user(app.post("/api/v1/notes"))
+            .json(json!({"title": "n", "items": [{"body": "s"}]}))
+            .await,
+        403,
+        10008,
+    );
+    // bulk/create with an object body that holds a relation called `items`.
+    assert_error(
+        &as_user(app.post("/api/v1/notes/bulk/create"))
+            .json(json!({"title": "n", "items": [{"body": "s"}]}))
+            .await,
+        403,
+        10008,
+    );
+    // ... and as an array row.
+    assert_error(
+        &as_user(app.post("/api/v1/notes/bulk/create"))
+            .json(json!([{"title": "n", "items": [{"body": "s"}]}]))
+            .await,
+        403,
+        10008,
+    );
+    // Mixed bulk: a top-level `items` list is always the item list (PHP `bulkRecord`), so
+    // its rows are notes (here an unknown `body` column, 422); never secrets.
+    assert_error(
+        &as_user(app.post("/api/v1/notes/bulk"))
+            .json(json!({"title": "n", "items": [{"body": "s"}]}))
+            .await,
+        422,
+        10004,
+    );
+    // ... and a note row inside the envelope carrying the `items` relation is checked.
+    assert_error(
+        &as_user(app.post("/api/v1/notes/bulk"))
+            .json(json!({"items": [{"title": "n", "items": [{"body": "s"}]}]}))
+            .await,
+        403,
+        10008,
+    );
+    // `data` envelope (notes has no `data` column).
+    assert_error(
+        &as_user(app.post("/api/v1/notes/bulk"))
+            .json(json!({"data": [{"title": "n", "items": [{"body": "s"}]}]}))
+            .await,
+        403,
+        10008,
+    );
+    // can_create = false on the child is refused (422), not skipped.
+    let res = as_user(app.post("/api/v1/notes/bulk/create"))
+        .json(json!({"title": "n", "attachments": [{"body": "s"}]}))
+        .await;
+    assert_error(&res, 422, 10004);
+
+    // bulk/update and bulk/upsert on an existing note.
+    as_user(app.post("/api/v1/notes"))
+        .json(json!({"title": "base"}))
+        .await
+        .assert_status(201);
+    assert_error(
+        &as_user(app.post("/api/v1/notes/bulk/update"))
+            .json(json!({"id": 1, "title": "x", "items": [{"body": "s"}]}))
+            .await,
+        403,
+        10008,
+    );
+    let upsert = as_user(app.post("/api/v1/notes/bulk/upsert"))
+        .json(json!({"id": 1, "title": "x", "items": [{"body": "s"}]}))
+        .await;
+    assert!(
+        upsert.status().as_u16() >= 400 || row_count(&app, "secrets").await == 0,
+        "upsert never writes unauthorized children: {}",
+        upsert.json()
+    );
+
+    assert_eq!(row_count(&app, "secrets").await, 0, "no secret was written");
+    assert_eq!(
+        row_count(&app, "frozen").await,
+        0,
+        "no frozen row was written"
+    );
+}
+
+/// I1: an included relation needs `read` on its own table (stricter than PHP, which never
+/// checks includes).
+#[laravel::test]
+async fn included_relations_need_read_on_their_table() {
+    async fn seeded(access: AccessControl) -> Application {
+        use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+        use sp_api_rust::crud::validation::WriteOptions;
+        let app = app(access);
+        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        service
+            .create(
+                "notes",
+                json!({"title": "n", "secrets": [{"body": "classified"}]}),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        app
+    }
+
+    let app = seeded(AccessControl::new()).await;
+    assert_error(
+        &app.get("/api/v1/secrets")
+            .header("X-Test-Principal", "u-1")
+            .await,
+        403,
+        10008,
+    );
+    for url in [
+        "/api/v1/notes?select=*,items(*)",
+        "/api/v1/notes?select=*,secrets(*)",
+        "/api/v1/notes?with=secrets",
+    ] {
+        let res = app.get(url).header("X-Test-Principal", "u-1").await;
+        assert_error(&res, 403, 10008);
+        assert!(!res.text().contains("classified"), "{url}");
+    }
+    // Without the include, the note itself is readable.
+    app.get("/api/v1/notes")
+        .header("X-Test-Principal", "u-1")
+        .await
+        .assert_ok();
+
+    // A caller who may read secrets gets them through the include.
+    let app =
+        seeded(AccessControl::new().with_super_admin(|p: &AuthenticatedPrincipal| p.id == "root"))
+            .await;
+    let res = app
+        .get("/api/v1/notes?select=*,secrets(*)")
+        .header("X-Test-Principal", "root")
+        .await;
+    res.assert_ok();
+    assert!(res.text().contains("classified"));
 }
