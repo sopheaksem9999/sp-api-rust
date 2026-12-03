@@ -335,3 +335,47 @@ pub struct SpCacheConfig {
     /// Admission rules (PHP `record.cache.admission`).
     pub admission: CacheAdmission,
 }
+
+/// Where `RecordMutated` broadcasts are published (Reverb / Pusher HTTP API; PHP reads the
+/// same `REVERB_*` variables through the host's `config/broadcasting.php`). With no app id, key
+/// and secret no publisher is installed and the host supplies its own
+/// [`crate::modules::realtime::Broadcaster`].
+#[derive(Clone, Section)]
+pub struct SpRealtimeConfig {
+    /// PHP `record.broadcast_tables`: tables that broadcast (empty = all).
+    #[env("SP_BROADCAST_TABLES", separator = ",", default = Vec::<String>::new())]
+    pub tables: Vec<String>,
+    #[env("REVERB_APP_ID")]
+    pub app_id: Option<String>,
+    #[env("REVERB_APP_KEY")]
+    pub app_key: Option<String>,
+    #[env("REVERB_APP_SECRET")]
+    pub app_secret: Option<String>,
+    #[env("REVERB_HOST", default = "127.0.0.1")]
+    pub host: String,
+    #[env("REVERB_PORT", default = 8080)]
+    pub port: u16,
+    /// `http` | `https`.
+    #[env("REVERB_SCHEME", default = "http")]
+    pub scheme: String,
+    /// Seconds one publish may take before it counts as a failure.
+    #[env("SP_BROADCAST_TIMEOUT", default = 5)]
+    pub timeout_seconds: u64,
+}
+
+impl std::fmt::Debug for SpRealtimeConfig {
+    /// Never prints the key or the secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpRealtimeConfig")
+            .field("app_id", &self.app_id.as_ref().map(|_| "[set]"))
+            .field("app_key", &self.app_key.as_ref().map(|_| "[set]"))
+            .field(
+                "app_secret",
+                &self.app_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
+}

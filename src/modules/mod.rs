@@ -10,6 +10,8 @@ pub mod bulk;
 pub mod exporters;
 #[cfg(feature = "openapi")]
 pub mod openapi;
+#[cfg(feature = "realtime")]
+pub mod realtime;
 pub mod rpc;
 #[cfg(feature = "webhooks")]
 pub mod webhooks;

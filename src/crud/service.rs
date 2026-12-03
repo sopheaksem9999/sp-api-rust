@@ -992,6 +992,8 @@ pub struct RecordService<S: RecordStore = InMemoryRecordStore> {
     webhook: Option<Arc<dyn crate::modules::webhooks::WebhookObserver>>,
     #[cfg(feature = "webhooks")]
     webhook_guard: Option<Arc<dyn crate::modules::webhooks::WebhookGuard>>,
+    #[cfg(feature = "realtime")]
+    realtime: Option<Arc<dyn crate::modules::realtime::RealtimeObserver>>,
 }
 
 impl<S: RecordStore> RecordService<S> {
@@ -1012,6 +1014,8 @@ impl<S: RecordStore> RecordService<S> {
             webhook: None,
             #[cfg(feature = "webhooks")]
             webhook_guard: None,
+            #[cfg(feature = "realtime")]
+            realtime: None,
         }
     }
 
@@ -1073,6 +1077,18 @@ impl<S: RecordStore> RecordService<S> {
         observer: Arc<dyn crate::modules::webhooks::WebhookObserver>,
     ) -> Self {
         self.webhook = Some(observer);
+        self
+    }
+
+    /// Hangs the `RecordMutated` broadcast off the post-commit event path (PHP
+    /// `fireBroadcastEvent`). The observer runs detached: a slow, failing or panicking
+    /// broadcaster never touches the write.
+    #[cfg(feature = "realtime")]
+    pub fn with_realtime_observer(
+        mut self,
+        observer: Arc<dyn crate::modules::realtime::RealtimeObserver>,
+    ) -> Self {
+        self.realtime = Some(observer);
         self
     }
 
@@ -2690,6 +2706,11 @@ impl<S: RecordStore> RecordService<S> {
             .webhook
             .clone()
             .map(|observer| (observer, events.clone(), opts.tenant_id.clone()));
+        #[cfg(feature = "realtime")]
+        let realtime = self
+            .realtime
+            .clone()
+            .map(|observer| (observer, events.clone(), opts.tenant_id.clone()));
         self.emit_to_cache_and_sink(events).await;
         // The write is committed: whatever the audit trail does (a failing queue, a
         // panicking filter) can no longer change its outcome, so it runs detached and its
@@ -2699,6 +2720,12 @@ impl<S: RecordStore> RecordService<S> {
         #[cfg(feature = "audit")]
         if let Some((observer, events, context)) = audit {
             crate::cache::spawn_detached(async move { observer.observe(events, context).await })
+                .await;
+        }
+        // Same contract for the realtime broadcast.
+        #[cfg(feature = "realtime")]
+        if let Some((observer, events, tenant)) = realtime {
+            crate::cache::spawn_detached(async move { observer.observe(events, tenant).await })
                 .await;
         }
         // Same contract for webhooks: committed, detached, result ignored.

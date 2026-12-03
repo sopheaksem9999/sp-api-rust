@@ -1,0 +1,743 @@
+//! SPAPI-37 part A: realtime `RecordMutated` broadcasting and the console commands.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sp_api_rust::config::SpRealtimeConfig;
+use sp_api_rust::crud::service::{BatchOp, InMemoryRecordStore, RecordService};
+use sp_api_rust::crud::validation::WriteOptions;
+use sp_api_rust::modules::realtime::{
+    BroadcastMessage, Broadcaster, MAX_MESSAGES_PER_BATCH, PusherBroadcaster, RealtimeObserver,
+    RealtimeSettings, RecordMutatedBroadcaster, RecordingBroadcaster, authorize_subscription,
+    authorize_tenant_channel, channel_name,
+};
+use sp_api_rust::schema::{
+    ColumnDef, ColumnType, RelationDef, RelationKind, TableRegistry, TableSchema,
+};
+use sp_api_rust::triggers::RecordEvent;
+
+fn notes() -> TableSchema {
+    TableSchema::new("notes")
+        .tenant("tenant_id")
+        .hidden(["secret"])
+        .soft_deletes(true)
+        .relation(RelationDef::new(
+            "items",
+            RelationKind::HasMany,
+            "note_items",
+            "note_id",
+            "id",
+        ))
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("title", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("secret", ColumnType::String).nullable(true))
+        .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true))
+}
+
+fn registry() -> TableRegistry {
+    let mut r = TableRegistry::default();
+    r.register_table(notes());
+    r.register_table(
+        TableSchema::new("note_items")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("note_id", ColumnType::Integer).nullable(true))
+            .column(ColumnDef::new("body", ColumnType::String).nullable(true)),
+    );
+    r.register_table(
+        TableSchema::new("quiet")
+            .disable_broadcast(true)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true)),
+    );
+    r.register_table(
+        TableSchema::new("tasks")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true)),
+    );
+    r
+}
+
+struct H {
+    service: RecordService<InMemoryRecordStore>,
+    bc: RecordingBroadcaster,
+    observer: RecordMutatedBroadcaster,
+}
+
+fn harness(enabled: bool, tables: &[&str]) -> H {
+    let bc = RecordingBroadcaster::new();
+    let observer = RecordMutatedBroadcaster::new(
+        registry(),
+        RealtimeSettings {
+            enabled,
+            tables: tables.iter().map(|t| (*t).to_owned()).collect(),
+        },
+        Arc::new(bc.clone()),
+    );
+    let service = RecordService::new(InMemoryRecordStore::new(), registry())
+        .with_realtime_observer(Arc::new(observer.clone()));
+    H {
+        service,
+        bc,
+        observer,
+    }
+}
+
+fn opts(tenant: &str) -> WriteOptions {
+    WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some(tenant.to_owned()),
+        ..WriteOptions::trusted()
+    }
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(120)).await;
+}
+
+#[tokio::test]
+async fn create_update_delete_restore_broadcast_the_php_shape() {
+    let h = harness(true, &[]);
+    let o = opts("acme");
+    let note = h
+        .service
+        .create("notes", json!({"title": "a", "secret": "s3"}), &o)
+        .await
+        .unwrap();
+    let id = note["id"].clone();
+    h.service
+        .patch("notes", &id, json!({"title": "b"}), &o, None)
+        .await
+        .unwrap();
+    h.service.delete("notes", &id, &o, None).await.unwrap();
+    h.service.restore("notes", &id, &o).await.unwrap();
+    settle().await;
+    let m = h.bc.messages();
+    let events: Vec<&str> = m.iter().map(|m| m.event.as_str()).collect();
+    assert_eq!(
+        events,
+        [
+            "notes.created",
+            "notes.updated",
+            "notes.deleted",
+            "notes.restored"
+        ]
+    );
+    for msg in &m {
+        assert_eq!(msg.channel, "private-tenant.acme");
+        assert_eq!(msg.payload["table"], "notes");
+        assert_eq!(msg.payload["tenant_id"], "acme");
+        assert!(msg.payload["timestamp"].as_str().unwrap().ends_with('Z'));
+    }
+    assert_eq!(m[0].payload["action"], "created");
+    assert_eq!(m[0].payload["record"]["title"], "a");
+    assert_eq!(m[0].payload["record"]["id"], id);
+    // PHP: delete / restore carry only the counter and the id.
+    assert_eq!(m[2].payload["record"], json!({"deleted": 1, "id": id}));
+    assert_eq!(m[3].payload["record"], json!({"restored": 1, "id": id}));
+    assert_eq!(h.observer.sent_count(), 4);
+}
+
+#[tokio::test]
+async fn hidden_columns_never_reach_the_payload() {
+    let h = harness(true, &[]);
+    let o = opts("acme");
+    h.service
+        .create("notes", json!({"title": "a", "secret": "TOPSECRET"}), &o)
+        .await
+        .unwrap();
+    settle().await;
+    let text = serde_json::to_string(&h.bc.messages()).unwrap();
+    assert!(
+        !text.contains("TOPSECRET") && !text.contains("\"secret\""),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn toggle_table_filter_and_per_table_opt_out() {
+    let off = harness(false, &[]);
+    off.service
+        .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    assert!(off.bc.messages().is_empty());
+
+    let only = harness(true, &["tasks"]);
+    only.service
+        .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    only.service
+        .create("notes", json!({"title": "n"}), &opts("a"))
+        .await
+        .unwrap();
+    settle().await;
+    let m = only.bc.messages();
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].channel, "private-tenant.global");
+    assert_eq!(m[0].payload["tenant_id"], Value::Null);
+
+    let quiet = harness(true, &[]);
+    quiet
+        .service
+        .create("quiet", json!({"name": "x"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    assert!(quiet.bc.messages().is_empty());
+}
+
+#[tokio::test]
+async fn tenants_never_share_a_channel() {
+    let h = harness(true, &[]);
+    h.service
+        .create("notes", json!({"title": "A"}), &opts("t1"))
+        .await
+        .unwrap();
+    h.service
+        .create("notes", json!({"title": "B"}), &opts("t2"))
+        .await
+        .unwrap();
+    settle().await;
+    for msg in h.bc.messages() {
+        let expected = format!(
+            "private-tenant.{}",
+            msg.payload["tenant_id"].as_str().unwrap()
+        );
+        assert_eq!(msg.channel, expected);
+    }
+}
+
+#[test]
+fn channel_names_follow_php_and_refuse_unsafe_tenants() {
+    assert_eq!(
+        channel_name(Some("acme")).as_deref(),
+        Some("private-tenant.acme")
+    );
+    for none in [None, Some(""), Some("0")] {
+        assert_eq!(channel_name(none).as_deref(), Some("private-tenant.global"));
+    }
+    // Reserved word, separators, wildcards, control characters, oversize: nothing published.
+    for bad in [
+        "global",
+        "a b",
+        "a:b",
+        "a*",
+        "a\nb",
+        "x/y",
+        &"z".repeat(300),
+    ] {
+        assert_eq!(channel_name(Some(bad)), None, "{bad}");
+    }
+}
+
+#[test]
+fn subscription_is_authorized_only_for_the_callers_own_channel() {
+    assert!(authorize_tenant_channel(
+        "private-tenant.acme",
+        Some("acme")
+    ));
+    assert!(!authorize_tenant_channel(
+        "private-tenant.other",
+        Some("acme")
+    ));
+    assert!(!authorize_tenant_channel(
+        "private-tenant.global",
+        Some("acme")
+    ));
+    assert!(!authorize_tenant_channel("private-tenant.acme", None));
+    assert!(authorize_tenant_channel("private-tenant.global", None));
+    assert!(!authorize_tenant_channel("tenant.acme", Some("acme")));
+
+    let ok = authorize_subscription("k", "sec", "1234.5678", "private-tenant.acme", Some("acme"))
+        .unwrap();
+    assert_eq!(
+        ok["auth"],
+        "k:50adbc6e8c0b931a71622d1705e4371c3f407d78dcd08d3c7e86aca4820f28d1"
+    );
+    assert!(
+        authorize_subscription("k", "sec", "bad", "private-tenant.acme", Some("acme")).is_none()
+    );
+    assert!(authorize_subscription("k", "sec", "1.2", "private-tenant.x", Some("acme")).is_none());
+}
+
+#[tokio::test]
+async fn broadcast_failures_never_fail_or_slow_the_write() {
+    let h = harness(true, &[]);
+    h.bc.delay_send(Duration::from_secs(3));
+    let start = Instant::now();
+    h.service
+        .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(800),
+        "write waited for the broadcast"
+    );
+
+    let failing = harness(true, &[]);
+    failing.bc.fail(true);
+    failing
+        .service
+        .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(failing.observer.failure_count(), 1);
+    assert_eq!(failing.observer.sent_count(), 0);
+
+    let panicking = harness(true, &[]);
+    panicking.bc.panic_on_send(true);
+    panicking
+        .service
+        .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(panicking.observer.failure_count(), 1);
+    // The next write still works.
+    panicking.bc.panic_on_send(false);
+    panicking
+        .service
+        .create("tasks", json!({"name": "y"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(panicking.observer.sent_count(), 1);
+}
+
+#[tokio::test]
+async fn bulk_writes_broadcast_per_record_and_nested_children_are_not_broadcast() {
+    let h = harness(true, &[]);
+    let ops = (0..20)
+        .map(|i| BatchOp::Create(json!({"name": format!("n{i}")})))
+        .collect();
+    h.service
+        .batch("tasks", ops, &WriteOptions::trusted(), |_, _| None)
+        .await
+        .unwrap();
+    h.service
+        .create(
+            "notes",
+            json!({"title": "p", "items": [{"body": "c1"}, {"body": "c2"}]}),
+            &opts("acme"),
+        )
+        .await
+        .unwrap();
+    settle().await;
+    let m = h.bc.messages();
+    assert_eq!(m.iter().filter(|m| m.event == "tasks.created").count(), 20);
+    assert_eq!(m.iter().filter(|m| m.event == "notes.created").count(), 1);
+    assert!(m.iter().all(|m| m.event != "note_items.created"));
+}
+
+#[tokio::test]
+async fn a_huge_batch_is_capped_and_the_rest_counted() {
+    let bc = RecordingBroadcaster::new();
+    let observer = RecordMutatedBroadcaster::new(
+        registry(),
+        RealtimeSettings {
+            enabled: true,
+            tables: vec![],
+        },
+        Arc::new(bc.clone()),
+    );
+    let events: Vec<RecordEvent> = (0..MAX_MESSAGES_PER_BATCH + 25)
+        .map(|i| RecordEvent::RecordUpdated {
+            table: "tasks".into(),
+            id: json!(i),
+            record: json!({"id": i}),
+            tenant_id: None,
+            previous: None,
+        })
+        .collect();
+    observer.observe(events, None).await;
+    assert_eq!(bc.messages().len(), MAX_MESSAGES_PER_BATCH);
+    assert_eq!(observer.dropped_count(), 25);
+}
+
+#[tokio::test]
+async fn unsafe_tenant_or_unknown_table_is_dropped_not_misrouted() {
+    let bc = RecordingBroadcaster::new();
+    let observer = RecordMutatedBroadcaster::new(
+        registry(),
+        RealtimeSettings {
+            enabled: true,
+            tables: vec![],
+        },
+        Arc::new(bc.clone()),
+    );
+    let ev = |table: &str, tenant: &str| RecordEvent::RecordCreated {
+        table: table.into(),
+        id: json!(1),
+        record: json!({"id": 1, "name": "x"}),
+        tenant_id: Some(tenant.into()),
+        nested: false,
+    };
+    observer
+        .observe(
+            vec![ev("tasks", "global"), ev("tasks", "a b"), ev("ghost", "t1")],
+            None,
+        )
+        .await;
+    assert!(bc.messages().is_empty());
+    assert_eq!(observer.dropped_count(), 3);
+}
+
+#[test]
+fn pusher_request_is_signed_per_the_protocol() {
+    let cfg = SpRealtimeConfig {
+        tables: vec![],
+        app_id: Some("42".into()),
+        app_key: Some("k".into()),
+        app_secret: Some("sec".into()),
+        host: "reverb.internal".into(),
+        port: 8080,
+        scheme: "http".into(),
+        timeout_seconds: 5,
+    };
+    let p = PusherBroadcaster::from_config(&cfg).unwrap();
+    let req = p.build_request(
+        &BroadcastMessage {
+            channel: "private-tenant.acme".into(),
+            event: "notes.created".into(),
+            payload: json!({"a": 1}),
+        },
+        1_700_000_000,
+    );
+    assert_eq!(
+        req.body,
+        r#"{"name":"notes.created","channels":["private-tenant.acme"],"data":"{\"a\":1}"}"#
+    );
+    assert_eq!(
+        req.url,
+        "http://reverb.internal:8080/apps/42/events?auth_key=k&auth_timestamp=1700000000&auth_version=1.0&body_md5=467be5a8c4485afd56a627c43a6035b1&auth_signature=bf5032d46ab8fa17fc6ec1122e6512d81833d4b601c65e8713dc6a55f08cb38b"
+    );
+    // Incomplete credentials or a bad scheme: no publisher, and the secret is never printed.
+    let mut missing = cfg.clone();
+    missing.app_secret = None;
+    assert!(PusherBroadcaster::from_config(&missing).is_none());
+    let mut bad = cfg.clone();
+    bad.scheme = "ftp".into();
+    assert!(PusherBroadcaster::from_config(&bad).is_none());
+    assert!(!format!("{cfg:?}{p:?}").contains("sec\""));
+    assert!(!format!("{cfg:?}").contains("\"sec\""));
+}
+
+#[allow(dead_code)]
+fn _assert_trait_object(_: &dyn Broadcaster) {}
+
+// ---------------------------------------------------------------------------
+// Provider wiring and console commands
+// ---------------------------------------------------------------------------
+
+mod wired {
+    use super::*;
+    use laravel::foundation::Application;
+    use laravel::testing::prelude::*;
+    use sp_api_rust::console::{
+        ConsoleSettings, ENV_KEYS, Level, list_table_rows, rls_plan, validate,
+    };
+    use sp_api_rust::modules::audit::AUDIT_LOGS_TABLE;
+    use sp_api_rust::{SpApiRustServiceProvider, SpAuditConfig, SpRealtimeConfig, SpRecordConfig};
+
+    fn app_with(
+        bc: Option<RecordingBroadcaster>,
+        config: impl FnOnce(&mut laravel::config::Config) + 'static,
+    ) -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(move |providers| {
+                providers.add(SpApiRustServiceProvider::new(move |reg| {
+                    reg.register_table(notes());
+                    reg.register_table(
+                        TableSchema::new("note_items")
+                            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false)),
+                    );
+                    reg.register_table(
+                        TableSchema::new("tasks")
+                            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+                            .column(ColumnDef::new("name", ColumnType::String).nullable(true)),
+                    );
+                    if let Some(bc) = bc {
+                        reg.broadcaster(bc);
+                    }
+                }));
+            })
+            .with_config(move |cfg, _| config(cfg))
+            .create()
+    }
+
+    #[laravel::test]
+    async fn the_provider_installs_the_observer_only_when_broadcast_events_is_on() {
+        let bc = RecordingBroadcaster::new();
+        let app = app_with(Some(bc.clone()), |c| {
+            c.section_mut::<SpRecordConfig>().broadcast_events = true;
+        });
+        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        records
+            .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(bc.messages().len(), 1);
+        assert_eq!(bc.messages()[0].event, "tasks.created");
+
+        let quiet = RecordingBroadcaster::new();
+        let app = app_with(Some(quiet.clone()), |_| {});
+        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        records
+            .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+            .await
+            .unwrap();
+        settle().await;
+        assert!(quiet.messages().is_empty());
+    }
+
+    #[laravel::test]
+    async fn list_tables_setup_and_cache_status_run() {
+        let app = app_with(None, |_| {});
+        app.command("sp-api-rust:list-tables")
+            .await
+            .assert_successful()
+            .assert_output_contains("notes")
+            .assert_output_contains("Total:");
+        app.command("sp-api-rust:setup")
+            .await
+            .assert_successful()
+            .assert_output_contains("needs no publish step");
+        app.command("sp-api-rust:cache:status")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("disabled");
+        let rows = list_table_rows(&registry());
+        assert!(rows.iter().any(|r| r[0] == "notes" && r[5] == "yes"));
+        for key in ENV_KEYS {
+            assert!(key.starts_with("SP_") || key.starts_with("REVERB_"));
+        }
+    }
+
+    #[laravel::test]
+    async fn validate_reports_problems_without_leaking_values() {
+        let app = app_with(None, |c| {
+            let r = c.section_mut::<SpRecordConfig>();
+            r.default_per_page = 50;
+            r.per_page_max = 10;
+            r.broadcast_events = true;
+            let rt = c.section_mut::<SpRealtimeConfig>();
+            rt.app_secret = Some("SUPER-SECRET-VALUE".into());
+            rt.tables = vec!["ghost".into()];
+        });
+        app.command("sp-api-rust:validate")
+            .await
+            .assert_failed()
+            .assert_error_output_contains("default_per_page")
+            .assert_output_missing("SUPER-SECRET-VALUE")
+            .assert_error_output_missing("SUPER-SECRET-VALUE");
+        let healthy = app_with(None, |_| {});
+        healthy
+            .command("sp-api-rust:validate")
+            .await
+            .assert_successful();
+    }
+
+    #[test]
+    fn validate_flags_bad_relations_and_redacts_nothing_it_should_not_print() {
+        let mut reg = registry();
+        reg.register_table(
+            TableSchema::new("orphans")
+                .relation(RelationDef::new(
+                    "owner",
+                    RelationKind::BelongsTo,
+                    "missing",
+                    "owner_id",
+                    "id",
+                ))
+                .column(ColumnDef::new("id", ColumnType::Integer).nullable(false)),
+        );
+        let settings = ConsoleSettings {
+            record: serde_record(),
+            pgsql: pgsql(),
+            audit: audit_cfg(),
+            realtime: realtime_cfg(),
+        };
+        let findings = validate(&reg, &settings);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.level == Level::Error && f.message.contains("missing"))
+        );
+    }
+
+    fn serde_record() -> SpRecordConfig {
+        let app = app_with(None, |_| {});
+        app.config().section::<SpRecordConfig>().clone()
+    }
+    fn pgsql() -> sp_api_rust::SpPgsqlConfig {
+        app_with(None, |_| {})
+            .config()
+            .section::<sp_api_rust::SpPgsqlConfig>()
+            .clone()
+    }
+    fn audit_cfg() -> SpAuditConfig {
+        app_with(None, |_| {})
+            .config()
+            .section::<SpAuditConfig>()
+            .clone()
+    }
+    fn realtime_cfg() -> SpRealtimeConfig {
+        app_with(None, |_| {})
+            .config()
+            .section::<SpRealtimeConfig>()
+            .clone()
+    }
+
+    #[test]
+    fn rls_plan_is_parameter_safe_idempotent_and_refuses_bad_identifiers() {
+        let plan = rls_plan(&registry(), "uuid", &[]).unwrap();
+        assert_eq!(plan.statements.len(), 1, "only `notes` is tenant scoped");
+        let (table, sql) = &plan.statements[0];
+        assert_eq!(table, "notes");
+        assert!(sql[0].starts_with("ALTER TABLE notes ENABLE ROW LEVEL SECURITY"));
+        assert!(sql[1].starts_with("DROP POLICY IF EXISTS tenant_isolation ON notes"));
+        assert!(sql[2].contains("::uuid"));
+        let only = rls_plan(&registry(), "string", &["tasks".into(), "nope".into()]).unwrap();
+        assert!(only.statements.is_empty());
+        assert_eq!(only.unknown, ["tasks", "nope"]);
+
+        let mut evil = TableRegistry::default();
+        evil.register_table(
+            TableSchema::new("x; DROP TABLE users")
+                .tenant("tenant_id")
+                .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true)),
+        );
+        assert!(rls_plan(&evil, "string", &[]).is_err());
+        let mut evil_col = TableRegistry::default();
+        evil_col.register_table(
+            TableSchema::new("ok")
+                .tenant("t\"; DROP")
+                .column(ColumnDef::new("id", ColumnType::Integer).nullable(false)),
+        );
+        assert!(rls_plan(&evil_col, "string", &[]).is_err());
+    }
+
+    #[test]
+    fn rls_refuses_every_non_postgres_driver() {
+        use laravel::db::Driver;
+        assert!(sp_api_rust::console::refuse_unless_postgres(Driver::Postgres).is_ok());
+        for d in [Driver::MySql, Driver::MariaDb, Driver::Sqlite] {
+            assert_eq!(
+                sp_api_rust::console::refuse_unless_postgres(d),
+                Err("This command only supports PostgreSQL.")
+            );
+        }
+    }
+
+    #[laravel::test]
+    async fn enable_pgsql_rls_executes_nothing_without_a_postgres_connection() {
+        let app = app_with(None, |_| {});
+        // No database is configured in the test app: the command fails closed.
+        app.command("sp-api-rust:enable-pgsql-rls --dry-run")
+            .await
+            .assert_failed();
+    }
+
+    async fn audit_row(
+        records: &RecordService<InMemoryRecordStore>,
+        tenant: &str,
+        created_at: &str,
+    ) {
+        records
+            .create(
+                AUDIT_LOGS_TABLE,
+                json!({"entity_name": "n", "event": "created", "created_at": created_at}),
+                &WriteOptions {
+                    override_timestamps: true,
+                    ..opts(tenant)
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn audit_count(records: &RecordService<InMemoryRecordStore>) -> usize {
+        records
+            .list(
+                AUDIT_LOGS_TABLE,
+                &[("per_page", "500"), ("skip_total", "true")],
+                &WriteOptions::trusted(),
+                &Default::default(),
+            )
+            .await
+            .unwrap()
+            .rows
+            .len()
+    }
+
+    #[laravel::test]
+    async fn clean_audit_logs_follows_the_retention_and_is_tenant_safe() {
+        let app = app_with(None, |c| {
+            let r = c.section_mut::<SpRecordConfig>();
+            r.enable_tenant_id = true;
+            c.section_mut::<SpAuditConfig>().retention_days = 30;
+        });
+        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        for tenant in ["t1", "t2"] {
+            for i in 0..3 {
+                audit_row(
+                    &records,
+                    tenant,
+                    &format!("2020-01-0{}T00:00:00.000000Z", i + 1),
+                )
+                .await;
+            }
+            audit_row(&records, tenant, "2999-01-01T00:00:00.000000Z").await;
+        }
+        assert_eq!(audit_count(&records).await, 8);
+
+        // Never deletes without --force or --dry-run; bad options fail.
+        app.command("sp-api-rust:clean-audit-logs")
+            .await
+            .assert_failed();
+        app.command("sp-api-rust:clean-audit-logs --force --days 0")
+            .await
+            .assert_failed();
+        app.command("sp-api-rust:clean-audit-logs --force --batch-size 0")
+            .await
+            .assert_failed();
+        assert_eq!(audit_count(&records).await, 8);
+
+        app.command("sp-api-rust:clean-audit-logs --dry-run --batch-size 2")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Would delete 6");
+        assert_eq!(audit_count(&records).await, 8);
+
+        app.command("sp-api-rust:clean-audit-logs --force --batch-size 2")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Successfully deleted 6");
+        assert_eq!(
+            audit_count(&records).await,
+            2,
+            "only the recent rows of both tenants remain"
+        );
+        app.command("sp-api-rust:clean-audit-logs --force")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("No audit logs found");
+    }
+
+    #[laravel::test]
+    async fn clean_audit_logs_needs_a_retention() {
+        let app = app_with(None, |c| {
+            c.section_mut::<SpAuditConfig>().retention_days = 0;
+        });
+        app.command("sp-api-rust:clean-audit-logs --force")
+            .await
+            .assert_failed()
+            .assert_error_output_contains("No retention period");
+    }
+}

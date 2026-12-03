@@ -17,7 +17,7 @@ permissions = []
 audit = []
 webhooks = []
 attachments = ["dep:multer", "dep:uuid", "dep:subtle", "dep:infer"]
-realtime = []
+realtime = ["dep:md-5"]
 openapi = []
 mcp = []
 ai = ["mcp"]
@@ -58,6 +58,8 @@ multer = { version = "3", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 subtle = { version = "2", optional = true }
 infer = { version = "0.19", default-features = false, optional = true }
+# Optional, `realtime` only: the Pusher/Reverb publish request signs the body with MD5 (protocol requirement).
+md-5 = { version = "0.11", optional = true }
 
 [dev-dependencies]
 sp-api-rust = { path = ".", default-features = false, features = ["testing"] }
@@ -82,3 +84,7 @@ required-features = ["webhooks"]
 [[test]]
 name = "attachments"
 required-features = ["attachments"]
+
+[[test]]
+name = "realtime_mcp_cli"
+required-features = ["realtime", "audit"]

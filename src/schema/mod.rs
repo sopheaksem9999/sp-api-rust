@@ -192,6 +192,9 @@ pub struct TableSchema {
     /// `true`: writes to this table never reach the audit trail (PHP `disableAuditLog`,
     /// default `false`).
     pub disable_audit_log: bool,
+    /// `true`: writes to this table are never broadcast (PHP `disableBroadcast`, default
+    /// `false`).
+    pub disable_broadcast: bool,
     /// `true`: reads of this table are never cached, whatever `disable_cache` or the cache
     /// config say (the audit trail filters its reads per caller, which a cache key cannot).
     pub never_cached: bool,
@@ -225,6 +228,7 @@ impl TableSchema {
             owner_column: None,
             disable_cache: true,
             disable_audit_log: false,
+            disable_broadcast: false,
             never_cached: false,
         }
     }
@@ -387,6 +391,12 @@ impl TableSchema {
     /// PHP `disableAuditLog`: keeps this table's writes out of the audit trail.
     pub fn disable_audit_log(mut self, disabled: bool) -> Self {
         self.disable_audit_log = disabled;
+        self
+    }
+
+    /// PHP `disableBroadcast`: keeps this table's writes out of the realtime broadcast.
+    pub fn disable_broadcast(mut self, disabled: bool) -> Self {
+        self.disable_broadcast = disabled;
         self
     }
 

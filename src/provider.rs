@@ -29,6 +29,8 @@ pub struct SpApiRegistry {
     webhook_sender: Option<WebhookSenderHandle>,
     #[cfg(feature = "webhooks")]
     webhook_resolver: Option<WebhookResolverHandle>,
+    #[cfg(feature = "realtime")]
+    broadcaster: Option<BroadcasterHandle>,
     #[cfg(feature = "openapi")]
     openapi_contributions: crate::modules::openapi::OpenApiContributions,
     #[cfg(feature = "openapi")]
@@ -67,6 +69,17 @@ debug_openapi_handle!(
     DocsLoginSenderHandle,
     DocsLoginResolverHandle
 );
+
+#[cfg(feature = "realtime")]
+#[derive(Clone)]
+struct BroadcasterHandle(std::sync::Arc<dyn crate::modules::realtime::Broadcaster>);
+
+#[cfg(feature = "realtime")]
+impl std::fmt::Debug for BroadcasterHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Broadcaster")
+    }
+}
 
 #[cfg(feature = "webhooks")]
 #[derive(Clone)]
@@ -255,6 +268,17 @@ impl SpApiRegistry {
         resolver: impl crate::security::HostResolver + 'static,
     ) -> &mut Self {
         self.webhook_resolver = Some(WebhookResolverHandle(std::sync::Arc::new(resolver)));
+        self
+    }
+
+    /// The realtime transport `RecordMutated` is published through instead of the built-in
+    /// Reverb / Pusher HTTP publisher (tests, hosts with their own client).
+    #[cfg(feature = "realtime")]
+    pub fn broadcaster(
+        &mut self,
+        broadcaster: impl crate::modules::realtime::Broadcaster + 'static,
+    ) -> &mut Self {
+        self.broadcaster = Some(BroadcasterHandle(std::sync::Arc::new(broadcaster)));
         self
     }
 
@@ -611,6 +635,35 @@ impl ServiceProvider for SpApiRustServiceProvider {
                     .with_webhook_guard(std::sync::Arc::new(WebhookWriteGuard::new(validator)));
             }
         }
+        #[cfg(feature = "realtime")]
+        {
+            use crate::modules::realtime::{
+                Broadcaster, PusherBroadcaster, RealtimeSettings, RecordMutatedBroadcaster,
+            };
+            let record = app.config().section::<SpRecordConfig>().clone();
+            let realtime = app
+                .config()
+                .section::<crate::config::SpRealtimeConfig>()
+                .clone();
+            if record.broadcast_events {
+                let transport: Option<std::sync::Arc<dyn Broadcaster>> =
+                    match &self.registry.broadcaster {
+                        Some(handle) => Some(handle.0.clone()),
+                        None => PusherBroadcaster::from_config(&realtime)
+                            .map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn Broadcaster>),
+                    };
+                // Without a transport there is nothing to publish to: the toggle stays inert.
+                if let Some(transport) = transport {
+                    let observer = RecordMutatedBroadcaster::new(
+                        tables.clone(),
+                        RealtimeSettings::from_config(&record, &realtime),
+                        transport,
+                    );
+                    app.instance(observer.clone());
+                    records = records.with_realtime_observer(std::sync::Arc::new(observer));
+                }
+            }
+        }
         #[cfg(feature = "attachments")]
         {
             use crate::modules::attachments::{
@@ -714,6 +767,37 @@ impl ServiceProvider for SpApiRustServiceProvider {
             app.commands()
                 .add::<crate::modules::exporters::commands::ExportBruno>()
                 .add::<crate::modules::exporters::commands::ExportPostman>();
+        }
+        app.instance(crate::console::ConsoleSettings {
+            record: app.config().section::<SpRecordConfig>().clone(),
+            pgsql: app
+                .config()
+                .section::<crate::config::SpPgsqlConfig>()
+                .clone(),
+            #[cfg(feature = "audit")]
+            audit: app
+                .config()
+                .section::<crate::config::SpAuditConfig>()
+                .clone(),
+            #[cfg(feature = "realtime")]
+            realtime: app
+                .config()
+                .section::<crate::config::SpRealtimeConfig>()
+                .clone(),
+        });
+        app.commands()
+            .add::<crate::console::Setup>()
+            .add::<crate::console::Validate>()
+            .add::<crate::console::ListTables>()
+            .add::<crate::console::CacheStatus>()
+            .add::<crate::console::EnablePgsqlRls>();
+        #[cfg(feature = "audit")]
+        if app
+            .config()
+            .section::<crate::config::SpAuditConfig>()
+            .enabled
+        {
+            app.commands().add::<crate::console::CleanAuditLogs>();
         }
         app.instance(rpc);
         app.instance(records);
