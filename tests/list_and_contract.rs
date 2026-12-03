@@ -483,7 +483,7 @@ fn sort_ties_are_broken_by_primary_key_in_the_sort_direction() {
             column: "status".to_owned(),
             order: SortOrder::Asc,
         },
-        "id",
+        &customers_schema(),
     );
     assert_eq!(ids(&rows), vec![2, 5, 1, 3, 4, 6]);
 
@@ -493,7 +493,7 @@ fn sort_ties_are_broken_by_primary_key_in_the_sort_direction() {
             column: "status".to_owned(),
             order: SortOrder::Desc,
         },
-        "id",
+        &customers_schema(),
     );
     assert_eq!(ids(&rows), vec![6, 4, 3, 1, 5, 2]);
 }
@@ -507,7 +507,7 @@ fn null_sorts_last_ascending_and_first_descending() {
             column: "total".to_owned(),
             order: SortOrder::Asc,
         },
-        "id",
+        &customers_schema(),
     );
     assert_eq!(ids(&rows), vec![2, 3, 1, 5, 4, 6]);
 
@@ -517,7 +517,7 @@ fn null_sorts_last_ascending_and_first_descending() {
             column: "total".to_owned(),
             order: SortOrder::Desc,
         },
-        "id",
+        &customers_schema(),
     );
     assert_eq!(ids(&rows), vec![6, 4, 5, 1, 3, 2]);
 
@@ -528,7 +528,7 @@ fn null_sorts_last_ascending_and_first_descending() {
             column: "created_at".to_owned(),
             order: SortOrder::Asc,
         },
-        "id",
+        &customers_schema(),
     );
     assert_eq!(ids(&rows), vec![1, 2, 3, 4, 5, 6]);
 }
@@ -564,13 +564,8 @@ fn walk_pages(base: &[(&str, &str)], per_page: &str) -> Vec<Vec<i64>> {
         if let Some(ref f) = plan.list_query.filter {
             rows.retain(|r| row_matches(f, r, &schema).unwrap());
         }
-        let fetched = apply_keyset(
-            rows,
-            &plan.cursor_query,
-            &plan.list_query.sort,
-            &schema.primary_key,
-        )
-        .unwrap();
+        let fetched =
+            apply_keyset(rows, &plan.cursor_query, &plan.list_query.sort, &schema).unwrap();
         assert!(fetched.len() <= plan.cursor_query.per_page as usize + 1);
         let page =
             CursorPaginator::paginate_rows(fetched, Some(&[]), &plan.cursor_query, &schema, None)
@@ -643,7 +638,7 @@ fn keyset_prev_reads_backwards_from_the_cursor() {
         &CursorOptions::default(),
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, &schema).unwrap();
     // Reading backwards: the rows before id 5 in reverse, per_page + 1 of them.
     assert_eq!(ids(&fetched), vec![4, 3, 2]);
     let page =
@@ -671,7 +666,7 @@ fn keyset_prev_without_cursor_reads_forward() {
         &CursorOptions::default(),
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, &schema).unwrap();
     assert_eq!(ids(&fetched), vec![1, 2, 3]);
 }
 
@@ -701,7 +696,7 @@ fn keyset_pk_cursor_with_null_value_falls_back_to_the_token_id() {
         &CursorOptions::default(),
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, &schema).unwrap();
     assert_eq!(ids(&fetched), vec![4, 5, 6]);
 }
 
@@ -734,7 +729,7 @@ fn keyset_uses_the_explicit_cursor_column_with_pk_tie_break() {
         &opts,
     )
     .unwrap();
-    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
+    let fetched = apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, &schema).unwrap();
     assert_eq!(ids(&fetched), vec![3, 4, 5, 6]);
 }
 
@@ -765,7 +760,7 @@ fn last_boundary_mirrors_compile_last_boundary() {
     assert_eq!(ids(&boundary), vec![6, 5, 4]);
 
     let page = CursorPaginator::paginate_rows(
-        apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, "id").unwrap(),
+        apply_keyset(seed(), &plan.cursor_query, &plan.list_query.sort, &schema).unwrap(),
         Some(&boundary),
         &plan.cursor_query,
         &schema,
@@ -866,7 +861,7 @@ fn page_ids(rows: Vec<Value>, params: &[(&str, &str)]) -> Vec<i64> {
         &CursorOptions::default(),
     )
     .unwrap_or_else(|e| panic!("{params:?} should plan: {e}"));
-    let fetched = apply_keyset(rows, &plan.cursor_query, &plan.list_query.sort, "id").unwrap();
+    let fetched = apply_keyset(rows, &plan.cursor_query, &plan.list_query.sort, &schema).unwrap();
     let page =
         CursorPaginator::paginate_rows(fetched, Some(&[]), &plan.cursor_query, &schema, None)
             .unwrap();
@@ -909,7 +904,7 @@ fn forged_non_scalar_cursor_tokens_return_the_same_422_as_compile_keyset() {
             };
             let sql_err =
                 CursorPaginator::compile_keyset(&q, sort, &schema, DbDialect::Sqlite).unwrap_err();
-            let mem_err = apply_keyset(seed(), &q, sort, "id").unwrap_err();
+            let mem_err = apply_keyset(seed(), &q, sort, &schema).unwrap_err();
             assert_eq!(mem_err.status_code(), 422, "{col} {val} {id}");
             assert_eq!(mem_err.error_code(), sql_err.error_code());
             assert_eq!(mem_err.to_string(), sql_err.to_string());
@@ -931,7 +926,7 @@ fn forged_non_scalar_cursor_tokens_return_the_same_422_as_compile_keyset() {
     };
     let sql_err =
         CursorPaginator::compile_keyset(&q, &sort_total, &schema, DbDialect::Sqlite).unwrap_err();
-    let mem_err = apply_keyset(seed(), &q, &sort_total, "id").unwrap_err();
+    let mem_err = apply_keyset(seed(), &q, &sort_total, &schema).unwrap_err();
     assert_eq!(mem_err.to_string(), sql_err.to_string());
     assert_eq!(mem_err.status_code(), 422);
 }
@@ -1081,7 +1076,7 @@ fn last_boundary_on_a_nullable_non_pk_cursor_column_opens_the_last_page() {
                 rows.clone(),
                 &plan.cursor_query,
                 &plan.list_query.sort,
-                "id",
+                &schema,
             )
             .unwrap(),
             Some(&boundary),

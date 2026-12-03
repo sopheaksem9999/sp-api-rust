@@ -24,6 +24,10 @@
 //! - Ordering is a total order: `NULL` sorts after every value ascending and before every value
 //!   descending (PostgreSQL's default), ties broken by the primary key in the same direction.
 //!   The keyset predicate uses the same order, so pages never drop or repeat `NULL` rows.
+//! - `DateTime` columns compare, sort and page by instant, not by text (SPAPI-67): filter values
+//!   are bound as canonical UTC by `coerce_bind_value` (invalid ones are 422), row values and
+//!   cursor values are parsed by [`crate::query::datetime::parse_instant`], and `date_*` take the
+//!   UTC date of a row's instant.
 
 use std::cmp::Ordering;
 
@@ -35,8 +39,9 @@ use crate::query::compiler::{
     BindValue, coerce_bind_value, contains_pattern, ilike_pattern, validate_column,
 };
 use crate::query::cursor::{
-    CursorPaginator, CursorQuery, CursorToken, json_to_bind, reads_backwards,
+    CursorPaginator, CursorQuery, CursorToken, column_type, cursor_value_bind, reads_backwards,
 };
+use crate::query::datetime::parse_instant;
 use crate::query::parser::{FilterCondition, FilterExpr, Quantifier};
 use crate::query::select::{SortOrder, SortSpec};
 use crate::schema::{ColumnType, TableSchema};
@@ -213,11 +218,11 @@ fn eval_op(
 ) -> Result<Truth, SpApiError> {
     let eq_to = |raw: &str| -> Result<Truth, SpApiError> {
         let bind = coerce_bind_value(raw, col_type)?;
-        Ok(compare(value, &bind).map(|o| o == Ordering::Equal))
+        Ok(compare_typed(value, &bind, col_type).map(|o| o == Ordering::Equal))
     };
     let cmp_with = |raw: &str, accept: fn(Ordering) -> bool| -> Result<Truth, SpApiError> {
         let bind = coerce_bind_value(raw, col_type)?;
-        Ok(compare(value, &bind).map(accept))
+        Ok(compare_typed(value, &bind, col_type).map(accept))
     };
     let is_string_col = matches!(col_type, Some(ColumnType::String | ColumnType::Text));
 
@@ -265,24 +270,24 @@ fn eval_op(
         FilterOperator::Lte => cmp_with(first_value(values, op)?, |o| o != Ordering::Greater)?,
         FilterOperator::Between => eval_between(values, value, col_type)?,
         FilterOperator::NotBetween => kleene_not(eval_between(values, value, col_type)?),
-        FilterOperator::DateEq => {
-            eval_date(first_value(values, op)?, value, |o| o == Ordering::Equal)?
-        }
-        FilterOperator::DateNeq => {
-            eval_date(first_value(values, op)?, value, |o| o != Ordering::Equal)?
-        }
-        FilterOperator::DateGt => {
-            eval_date(first_value(values, op)?, value, |o| o == Ordering::Greater)?
-        }
-        FilterOperator::DateGte => {
-            eval_date(first_value(values, op)?, value, |o| o != Ordering::Less)?
-        }
-        FilterOperator::DateLt => {
-            eval_date(first_value(values, op)?, value, |o| o == Ordering::Less)?
-        }
-        FilterOperator::DateLte => {
-            eval_date(first_value(values, op)?, value, |o| o != Ordering::Greater)?
-        }
+        FilterOperator::DateEq => eval_date(first_value(values, op)?, value, col_type, |o| {
+            o == Ordering::Equal
+        })?,
+        FilterOperator::DateNeq => eval_date(first_value(values, op)?, value, col_type, |o| {
+            o != Ordering::Equal
+        })?,
+        FilterOperator::DateGt => eval_date(first_value(values, op)?, value, col_type, |o| {
+            o == Ordering::Greater
+        })?,
+        FilterOperator::DateGte => eval_date(first_value(values, op)?, value, col_type, |o| {
+            o != Ordering::Less
+        })?,
+        FilterOperator::DateLt => eval_date(first_value(values, op)?, value, col_type, |o| {
+            o == Ordering::Less
+        })?,
+        FilterOperator::DateLte => eval_date(first_value(values, op)?, value, col_type, |o| {
+            o != Ordering::Greater
+        })?,
         FilterOperator::Regex
         | FilterOperator::Match
         | FilterOperator::Imatch
@@ -321,7 +326,10 @@ fn eval_in(
         .collect::<Result<Vec<_>, _>>()?;
     let mut acc = Some(false);
     for bind in &binds {
-        acc = kleene_or(acc, compare(value, bind).map(|o| o == Ordering::Equal));
+        acc = kleene_or(
+            acc,
+            compare_typed(value, bind, col_type).map(|o| o == Ordering::Equal),
+        );
     }
     Ok(acc)
 }
@@ -341,8 +349,8 @@ fn eval_between(
     let low = coerce_bind_value(low, col_type)?;
     let high = coerce_bind_value(high, col_type)?;
     Ok(kleene_and(
-        compare(value, &low).map(|o| o != Ordering::Less),
-        compare(value, &high).map(|o| o != Ordering::Greater),
+        compare_typed(value, &low, col_type).map(|o| o != Ordering::Less),
+        compare_typed(value, &high, col_type).map(|o| o != Ordering::Greater),
     ))
 }
 
@@ -383,15 +391,29 @@ fn is_empty_value(value: &Value, is_string_col: bool) -> bool {
 }
 
 /// `DATE(col) <op> DATE(value)` on the `YYYY-MM-DD` prefix.
+///
+/// The value's date is its prefix (`DATE('...')` of a string ignores the time and offset). On a
+/// `DateTime` column the row's date is the UTC date of its instant, as `DATE()` of a stored
+/// timestamp is; text that is not a date-time falls back to its prefix.
 #[allow(clippy::result_large_err)]
-fn eval_date(raw: &str, value: &Value, accept: fn(Ordering) -> bool) -> Result<Truth, SpApiError> {
+fn eval_date(
+    raw: &str,
+    value: &Value,
+    col_type: Option<ColumnType>,
+    accept: fn(Ordering) -> bool,
+) -> Result<Truth, SpApiError> {
     let bind = date_part(raw.trim())
         .ok_or_else(|| invalid_request(format!("Invalid date filter value `{raw}`")))?;
     let row_date = match value {
-        Value::String(s) => date_part(s.trim()),
+        Value::String(s) => match col_type {
+            Some(ColumnType::DateTime) => parse_instant(s)
+                .map(|ts| ts.strftime("%Y-%m-%d").to_string())
+                .or_else(|| date_part(s.trim()).map(str::to_owned)),
+            _ => date_part(s.trim()).map(str::to_owned),
+        },
         _ => None,
     };
-    Ok(row_date.map(|d| accept(d.cmp(bind))))
+    Ok(row_date.map(|d| accept(d.as_str().cmp(bind))))
 }
 
 fn date_part(s: &str) -> Option<&str> {
@@ -403,6 +425,22 @@ fn date_part(s: &str) -> Option<&str> {
     });
     let rest_ok = s.len() == 10 || matches!(s.as_bytes()[10], b'T' | b't' | b' ');
     (shape_ok && rest_ok).then_some(date)
+}
+
+/// [`compare`] for a column of type `col_type`: on a `DateTime` column a string row value and
+/// the (canonical) bound string compare as instants; a row value that is not a date-time is
+/// unknown, as the database could not have stored it.
+fn compare_typed(
+    value: &Value,
+    bind: &BindValue,
+    col_type: Option<ColumnType>,
+) -> Option<Ordering> {
+    match (col_type, value, bind) {
+        (Some(ColumnType::DateTime), Value::String(s), BindValue::String(t)) => {
+            Some(parse_instant(s)?.cmp(&parse_instant(t)?))
+        }
+        _ => compare(value, bind),
+    }
 }
 
 /// Compare a row value with a typed filter value; `None` when either is `NULL` or the two
@@ -557,6 +595,23 @@ fn cmp_sort_values(a: &Value, b: &Value) -> Ordering {
     }
 }
 
+/// [`cmp_sort_values`] for a column of type `col_type`. On a `DateTime` column, strings order by
+/// instant (the same instant in two textual forms ties, then the primary key decides); a string
+/// that is not a date-time sorts after every date-time string, by text. The order stays total.
+fn cmp_column_values(a: &Value, b: &Value, col_type: Option<ColumnType>) -> Ordering {
+    if col_type == Some(ColumnType::DateTime)
+        && let (Value::String(x), Value::String(y)) = (a, b)
+    {
+        match (parse_instant(x), parse_instant(y)) {
+            (Some(p), Some(q)) => return p.cmp(&q),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => {}
+        }
+    }
+    cmp_sort_values(a, b)
+}
+
 const fn type_rank(v: &Value) -> u8 {
     match v {
         Value::Bool(_) => 0,
@@ -573,20 +628,27 @@ fn field<'a>(row: &'a Value, column: &str) -> &'a Value {
 }
 
 /// `(column, pk)` order of two rows, ascending.
-fn cmp_rows(a: &Value, b: &Value, column: &str, pk: &str) -> Ordering {
+fn cmp_rows(a: &Value, b: &Value, column: &str, schema: &TableSchema) -> Ordering {
+    let pk = schema.primary_key.as_str();
     let by_col = if column == pk {
         Ordering::Equal
     } else {
-        cmp_sort_values(field(a, column), field(b, column))
+        cmp_column_values(
+            field(a, column),
+            field(b, column),
+            column_type(schema, column),
+        )
     };
-    by_col.then_with(|| cmp_sort_values(field(a, pk), field(b, pk)))
+    by_col.then_with(|| cmp_column_values(field(a, pk), field(b, pk), column_type(schema, pk)))
 }
 
 /// Sort `rows` by `sort.column` then by `pk`, both in `sort.order` (the order
 /// `compile_keyset` emits: `col DIR, pk DIR`). `NULL` sorts last ascending, first descending.
-pub fn sort_rows(rows: &mut [Value], sort: &SortSpec, pk: &str) {
+///
+/// On a `DateTime` column values order by instant, not by text (see [`crate::query::datetime`]).
+pub fn sort_rows(rows: &mut [Value], sort: &SortSpec, schema: &TableSchema) {
     rows.sort_by(|a, b| {
-        let ord = cmp_rows(a, b, &sort.column, pk);
+        let ord = cmp_rows(a, b, &sort.column, schema);
         match sort.order {
             SortOrder::Asc => ord,
             SortOrder::Desc => ord.reverse(),
@@ -610,10 +672,10 @@ pub fn apply_keyset(
     rows: Vec<Value>,
     q: &CursorQuery,
     sort: &SortSpec,
-    pk: &str,
+    schema: &TableSchema,
 ) -> Result<Vec<Value>, SpApiError> {
     if let Some(token) = &q.cursor {
-        validate_keyset_token(token, &q.cursor_column, pk)?;
+        validate_keyset_token(token, &q.cursor_column, schema)?;
     }
 
     let effective_asc = (sort.order == SortOrder::Asc) != reads_backwards(q);
@@ -621,7 +683,7 @@ pub fn apply_keyset(
 
     if let Some(token) = &q.cursor {
         rows.retain(|row| {
-            let ord = cmp_row_to_token(row, token, &q.cursor_column, pk);
+            let ord = cmp_row_to_token(row, token, &q.cursor_column, schema);
             if effective_asc {
                 ord == Ordering::Greater
             } else {
@@ -638,7 +700,7 @@ pub fn apply_keyset(
             SortOrder::Desc
         },
     };
-    sort_rows(&mut rows, &order, pk);
+    sort_rows(&mut rows, &order, schema);
     rows.truncate((q.per_page as usize).saturating_add(1));
     Ok(rows)
 }
@@ -648,8 +710,9 @@ pub fn apply_keyset(
 fn validate_keyset_token(
     token: &CursorToken,
     cursor_column: &str,
-    pk: &str,
+    schema: &TableSchema,
 ) -> Result<(), SpApiError> {
+    let pk = schema.primary_key.as_str();
     if token.col != cursor_column {
         return Err(invalid_request(format!(
             "Cursor token column `{}` does not match active cursor column `{cursor_column}`",
@@ -662,25 +725,36 @@ fn validate_keyset_token(
         } else {
             &token.val
         };
-        json_to_bind(pk_val)?;
+        cursor_value_bind(pk_val, column_type(schema, pk))?;
     } else {
-        json_to_bind(&token.val)?;
-        json_to_bind(&token.id)?;
+        cursor_value_bind(&token.val, column_type(schema, cursor_column))?;
+        cursor_value_bind(&token.id, column_type(schema, pk))?;
     }
     Ok(())
 }
 
-fn cmp_row_to_token(row: &Value, token: &CursorToken, cursor_column: &str, pk: &str) -> Ordering {
+fn cmp_row_to_token(
+    row: &Value,
+    token: &CursorToken,
+    cursor_column: &str,
+    schema: &TableSchema,
+) -> Ordering {
+    let pk = schema.primary_key.as_str();
+    let pk_type = column_type(schema, pk);
     if cursor_column == pk {
         let pivot = if token.val.is_null() {
             &token.id
         } else {
             &token.val
         };
-        return cmp_sort_values(field(row, pk), pivot);
+        return cmp_column_values(field(row, pk), pivot, pk_type);
     }
-    cmp_sort_values(field(row, cursor_column), &token.val)
-        .then_with(|| cmp_sort_values(field(row, pk), &token.id))
+    cmp_column_values(
+        field(row, cursor_column),
+        &token.val,
+        column_type(schema, cursor_column),
+    )
+    .then_with(|| cmp_column_values(field(row, pk), &token.id, pk_type))
 }
 
 /// In-memory equivalent of the [`CursorPaginator::compile_last_boundary`] read over `rows`
@@ -707,7 +781,7 @@ pub fn apply_last_boundary(
         },
     };
     let mut out = rows.to_vec();
-    sort_rows(&mut out, &order, &schema.primary_key);
+    sort_rows(&mut out, &order, schema);
     out.truncate(plan.limit as usize);
     Ok(Some(out))
 }
@@ -880,7 +954,7 @@ mod tests {
             column: "v".to_owned(),
             order: SortOrder::Asc,
         };
-        sort_rows(&mut rows, &sort, "id");
+        sort_rows(&mut rows, &sort, &TableSchema::new("t"));
         let ids: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
         assert_eq!(ids, vec![4, 5, 2, 6, 1, 7, 3]);
     }
@@ -909,7 +983,7 @@ mod tests {
             order: SortOrder::Desc,
         };
         // desc order: (null,3), (null,2), (2,4), (1,1); after (null,3) come the rest.
-        let out = apply_keyset(rows, &q, &sort, "id").unwrap();
+        let out = apply_keyset(rows, &q, &sort, &TableSchema::new("t")).unwrap();
         let ids: Vec<i64> = out.iter().map(|r| r["id"].as_i64().unwrap()).collect();
         assert_eq!(ids, vec![2, 4, 1]);
     }

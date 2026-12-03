@@ -5,7 +5,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
@@ -463,8 +462,9 @@ fn is_soft_deleted(row: &Map<String, Value>, schema: &TableSchema) -> bool {
     schema.soft_deletes && row.get("deleted_at").is_some_and(|v| !v.is_null())
 }
 
+/// Fixed-precision UTC (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), so stamps are canonical text.
 fn now_iso() -> String {
-    Timestamp::now().to_string()
+    crate::query::datetime::now_utc()
 }
 
 impl RecordStore for InMemoryRecordStore {
@@ -843,7 +843,7 @@ impl RecordStore for InMemoryRecordStore {
 
             let total = cursor.include_total.then_some(base.len() as u64);
             let boundary_rows = apply_last_boundary(&base, cursor, &query.sort, schema, total)?;
-            let rows = apply_keyset(base, cursor, &query.sort, &schema.primary_key)?;
+            let rows = apply_keyset(base, cursor, &query.sort, schema)?;
             Ok(StoreListPage {
                 rows,
                 total,

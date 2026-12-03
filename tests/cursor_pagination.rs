@@ -535,8 +535,9 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
     assert_eq!(
         wc2.binds,
         vec![
-            BindValue::String("2026-02-01T12:00:00Z".to_owned()),
-            BindValue::String("2026-02-01T12:00:00Z".to_owned()),
+            // A `DateTime` cursor value binds as canonical UTC (SPAPI-67).
+            BindValue::String("2026-02-01T12:00:00.000000Z".to_owned()),
+            BindValue::String("2026-02-01T12:00:00.000000Z".to_owned()),
             BindValue::Int(4),
         ]
     );
@@ -697,8 +698,9 @@ fn paginate_query_combines_filters_and_keyset_with_postgres_reindexing() {
         wc.binds,
         vec![
             BindValue::Float(100.0),
-            BindValue::String("2026-02-01T12:00:00Z".to_owned()),
-            BindValue::String("2026-02-01T12:00:00Z".to_owned()),
+            // A `DateTime` cursor value binds as canonical UTC (SPAPI-67).
+            BindValue::String("2026-02-01T12:00:00.000000Z".to_owned()),
+            BindValue::String("2026-02-01T12:00:00.000000Z".to_owned()),
             BindValue::Int(15),
         ]
     );

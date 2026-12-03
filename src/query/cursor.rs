@@ -5,8 +5,9 @@ use crate::config::SpRecordConfig;
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::DbDialect;
 use crate::query::compiler::{BindValue, CompiledWhere};
+use crate::query::datetime;
 use crate::query::select::{SortOrder, SortSpec};
-use crate::schema::TableSchema;
+use crate::schema::{ColumnType, TableSchema};
 
 const BASE64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -181,15 +182,15 @@ impl CursorPaginator {
                 }
                 if cursor_col == pk {
                     let pk_val = if tok.val.is_null() { &tok.id } else { &tok.val };
-                    let bind = json_to_bind(pk_val)?;
+                    let bind = cursor_value_bind(pk_val, column_type(schema, pk))?;
                     let p1 = placeholder(dialect, 1);
                     Some(CompiledWhere {
                         sql: format!("{pk} {op} {p1}"),
                         binds: vec![bind],
                     })
                 } else {
-                    let col_bind = json_to_bind(&tok.val)?;
-                    let pk_bind = json_to_bind(&tok.id)?;
+                    let col_bind = cursor_value_bind(&tok.val, column_type(schema, cursor_col))?;
+                    let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk))?;
                     let p1 = placeholder(dialect, 1);
                     let p2 = placeholder(dialect, 2);
                     let p3 = placeholder(dialect, 3);
@@ -371,6 +372,28 @@ pub(crate) fn json_to_bind(value: &Value) -> Result<BindValue, SpApiError> {
         Value::Array(_) | Value::Object(_) => Err(invalid_request(
             "Invalid cursor token: cursor value must be a scalar",
         )),
+    }
+}
+
+pub(crate) fn column_type(schema: &TableSchema, column: &str) -> Option<ColumnType> {
+    schema.columns.get(column).map(|c| c.col_type)
+}
+
+/// [`json_to_bind`] for a cursor token value of a column of type `col_type`: a `DateTime`
+/// string must be a date-time and binds as canonical UTC text (the token itself keeps the row's
+/// text, so paging stays lossless). A forged one is a 422.
+#[allow(clippy::result_large_err)]
+pub(crate) fn cursor_value_bind(
+    value: &Value,
+    col_type: Option<ColumnType>,
+) -> Result<BindValue, SpApiError> {
+    match (value, col_type) {
+        (Value::String(s), Some(ColumnType::DateTime)) => datetime::normalize(s)
+            .map(BindValue::String)
+            .ok_or_else(|| {
+                invalid_request("Invalid cursor token: cursor value is not a valid datetime")
+            }),
+        _ => json_to_bind(value),
     }
 }
 

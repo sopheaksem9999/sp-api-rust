@@ -1,6 +1,7 @@
 use crate::auth::own_records::OwnRecordsScopes;
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::{DbDialect, FilterOperator};
+use crate::query::datetime;
 use crate::query::parser::{FilterCondition, FilterExpr, Quantifier};
 use crate::schema::{ColumnType, RelationKind, TableRegistry, TableSchema};
 
@@ -615,6 +616,11 @@ pub(crate) fn coerce_bind_value(
                 "Invalid boolean filter value `{raw}`"
             ))),
         },
+        // Bound as an instant in canonical UTC text, the way the database casts the string:
+        // offsets apply, no offset is UTC, a bare date is midnight (SPAPI-67).
+        Some(ColumnType::DateTime) => datetime::normalize(raw)
+            .map(BindValue::String)
+            .ok_or_else(|| invalid_request(format!("Invalid datetime filter value `{raw}`"))),
         _ => Ok(BindValue::String(raw.to_owned())),
     }
 }
