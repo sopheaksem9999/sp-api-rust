@@ -8,7 +8,9 @@
 //! indexed tenant column (`SP_TENANT_COLUMN`) to all three.
 //!
 //! Additions over PHP: `sp_attachments.created_by` (the uploader, which the file ACL uses)
-//! and a unique `(disk, path)` index. Like PHP the tables are created whether or not
+//! a unique `(disk, path)` index and a unique `(attachment_id, record_type, record_id,
+//! collection_name)` index on the links (SPAPI-76; bounded column lengths keep it within MySQL's
+//! key size). Like PHP the tables are created whether or not
 //! `SP_ATTACHMENTS_ENABLED` is on; without the crate's `attachments` feature this is a no-op.
 
 use laravel::db::AnyTransaction;
@@ -73,12 +75,20 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             if let Some(tenant) = &tenant {
                 table.string(tenant.as_str()).length(191).nullable().index();
             }
-            table.string("attachment_id").index();
-            table.string("record_id");
-            table.string("record_type");
-            table.string("collection_name").nullable();
+            // Bounded lengths keep the composite unique key within MySQL's 3072-byte limit.
+            table.string("attachment_id").length(64).index();
+            table.string("record_id").length(128);
+            table.string("record_type").length(128);
+            table.string("collection_name").length(128).nullable();
             table.timestamps();
             table.index(["record_type", "record_id", "collection_name"]);
+            // One link per (attachment, record, collection): SPAPI-76.
+            table.unique([
+                "attachment_id",
+                "record_type",
+                "record_id",
+                "collection_name",
+            ]);
         })
         .await
 }

@@ -193,6 +193,16 @@ pub struct SpAttachmentsConfig {
     /// more is refused before any decode (decompression-bomb guard; Rust-only).
     #[env("SP_ATTACHMENTS_MAX_IMAGE_PIXELS", default = 50_000_000)]
     pub max_image_pixels: u64,
+    /// Largest animation (frames x width x height) the module will hand to a resizer, so a
+    /// many-frame GIF / WebP cannot exhaust the host's decoder (Rust-only).
+    #[env("SP_ATTACHMENTS_MAX_ANIMATION_PIXELS", default = 250_000_000)]
+    pub max_animation_pixels: u64,
+    /// Opt-in explicit capability gate on the upload / link functions: when on, creating
+    /// functions (`upload`, `clone-temp`, the direct and multipart flows, linking) need
+    /// `create:attachment` and unlinking needs `delete:attachment`, through the permission
+    /// pipeline. Off (default) is PHP parity: authentication only (Rust-only).
+    #[env("SP_ATTACHMENTS_REQUIRE_PERMISSION", default = false)]
+    pub require_permission: bool,
 }
 
 /// Audit trail (PHP `config/sp-audit.php`). See [`crate::modules::audit`].

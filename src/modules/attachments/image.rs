@@ -163,3 +163,93 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 pub fn within_pixel_cap(width: u32, height: u32, max_pixels: u64) -> bool {
     width > 0 && height > 0 && u64::from(width) * u64::from(height) <= max_pixels
 }
+
+/// The number of frames of a GIF or animated WebP, read from the container structure (no
+/// pixel data is decoded); `1` for every other input, for a still image and for data that
+/// cannot be parsed. Walking is bounded by the data length.
+pub fn count_frames(data: &[u8]) -> u64 {
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return gif_frames(data).max(1);
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return webp_frames(data).max(1);
+    }
+    1
+}
+
+fn skip_sub_blocks(data: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*data.get(i)?);
+        i += 1;
+        if len == 0 {
+            return Some(i);
+        }
+        i = i.checked_add(len)?;
+    }
+}
+
+fn gif_frames(data: &[u8]) -> u64 {
+    let Some(&flags) = data.get(10) else {
+        return 0;
+    };
+    // Header (6) + logical screen descriptor (7) + optional global color table.
+    let mut i = 13;
+    if flags & 0x80 != 0 {
+        i += 3 * (1usize << ((flags & 0x07) + 1));
+    }
+    let mut frames = 0;
+    while let Some(&block) = data.get(i) {
+        match block {
+            0x21 => match skip_sub_blocks(data, i + 2) {
+                Some(next) => i = next,
+                None => break,
+            },
+            0x2c => {
+                frames += 1;
+                let Some(&local) = data.get(i + 9) else {
+                    break;
+                };
+                i += 10;
+                if local & 0x80 != 0 {
+                    i += 3 * (1usize << ((local & 0x07) + 1));
+                }
+                // LZW minimum code size, then the data sub-blocks.
+                match skip_sub_blocks(data, i + 1) {
+                    Some(next) => i = next,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    frames
+}
+
+fn webp_frames(data: &[u8]) -> u64 {
+    let mut frames = 0;
+    let mut i = 12;
+    while i + 8 <= data.len() {
+        let size = u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]);
+        if &data[i..i + 4] == b"ANMF" {
+            frames += 1;
+        }
+        // Chunks are padded to an even size.
+        let advance = usize::try_from(size)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+            & !1;
+        i = match i.checked_add(8).and_then(|n| n.checked_add(advance)) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    frames
+}
+
+/// Whether `frames` canvases of `width` x `height` stay within `max_pixels` in total.
+pub fn within_animation_cap(width: u32, height: u32, frames: u64, max_pixels: u64) -> bool {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|per_frame| per_frame.checked_mul(frames.max(1)))
+        .is_some_and(|total| total <= max_pixels)
+}

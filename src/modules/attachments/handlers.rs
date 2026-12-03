@@ -5,7 +5,10 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value, json};
 
 use super::form::{Input, UploadedFile, Validator};
-use super::image::{Fit, ImageFormat, ResizeSpec, probe_dimensions, within_pixel_cap};
+use super::image::{
+    Fit, ImageFormat, ResizeSpec, count_frames, probe_dimensions, within_animation_cap,
+    within_pixel_cap,
+};
 use super::multipart::PartEtag;
 use super::security::{
     UploadReject, UploadTokenClaims, classify_upload, file_headers, is_active_mime,
@@ -180,7 +183,14 @@ fn eq(value: &str) -> String {
     format!("eq.{value}")
 }
 
-fn attachment_json(rt: &Rt, ctx: &RpcContext, row: Value) -> Value {
+/// The attachment as the API shows it. `created_by` (the uploader's user id) is only for the
+/// uploader and for callers who may read every attachment (`view:attachment`); a reader who
+/// reached the file through a linked record gets the file's metadata without it.
+fn attachment_json(rt: &Rt, ctx: &RpcContext, row: Value, reads_all: bool) -> Value {
+    let reveal_creator = reads_all
+        || ctx.user.as_ref().is_some_and(|user| {
+            row.get("created_by").and_then(Value::as_str) == Some(user.id.as_str())
+        });
     let id = row
         .get("id")
         .and_then(Value::as_str)
@@ -201,6 +211,9 @@ fn attachment_json(rt: &Rt, ctx: &RpcContext, row: Value) -> Value {
         // The coordinates of the file in storage never leave the server.
         map.remove("disk");
         map.remove("path");
+        if !reveal_creator {
+            map.remove("created_by");
+        }
         map.insert(
             "download_url".to_owned(),
             Value::String(rt.settings.attachment_url(&id, "download")),
@@ -345,11 +358,35 @@ async fn can_read_attachment(rt: &Rt, ctx: &RpcContext, row: &Value) -> Res<bool
         &tenant_opts(ctx),
     )
     .await?;
+    // The table-level permission is decided once per table, not once per link; only the
+    // record itself (and the host hook) is looked at per link.
+    let mut tables: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for link in links {
         let (table, record_id) = (s(&link, "record_type"), s(&link, "record_id"));
-        if authorize_target(rt, ctx, TargetAction::Read, &table, &record_id)
-            .await
-            .is_ok()
+        if !seen.insert((table.clone(), record_id.clone())) {
+            continue;
+        }
+        let readable = match tables.get(&table) {
+            Some(readable) => *readable,
+            None => {
+                let readable = match registry.get(&table) {
+                    Ok(schema) => ctx
+                        .records()
+                        .access()
+                        .authorize_action(schema, Action::Read, Some(&principal), tenant)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                };
+                tables.insert(table.clone(), readable);
+                readable
+            }
+        };
+        if readable
+            && authorize_target(rt, ctx, TargetAction::Read, &table, &record_id)
+                .await
+                .is_ok()
         {
             return Ok(true);
         }
@@ -555,6 +592,23 @@ async fn create_link(
     record_id: &str,
     collection: &str,
 ) -> Res<Value> {
+    // The unique `(attachment, record, collection)` index is the real guard; checking first
+    // keeps the in-memory store (and a racing request) from creating a twin.
+    let existing = list_rows(
+        ctx,
+        SP_ATTACHMENT_LINKS,
+        &[
+            ("attachment_id", eq(attachment_id)),
+            ("record_type", eq(table)),
+            ("record_id", eq(record_id)),
+            ("collection_name", eq(collection)),
+        ],
+        &tenant_opts(ctx),
+    )
+    .await?;
+    if let Some(first) = existing.into_iter().next() {
+        return Ok(first);
+    }
     ctx.records()
         .create(
             SP_ATTACHMENT_LINKS,
@@ -567,6 +621,32 @@ async fn create_link(
             &tenant_opts(ctx),
         )
         .await
+}
+
+/// Puts a removed link back exactly as it was: same id, same timestamps.
+async fn restore_link(ctx: &RpcContext, link: &Value) -> Res<()> {
+    let mut payload = json!({
+        "id": link.get("id"),
+        "attachment_id": link.get("attachment_id"),
+        "record_id": link.get("record_id"),
+        "record_type": link.get("record_type"),
+        "collection_name": link.get("collection_name"),
+    });
+    if let Some(map) = payload.as_object_mut() {
+        for stamp in ["created_at", "updated_at"] {
+            if let Some(value) = link.get(stamp).filter(|v| !v.is_null()) {
+                map.insert(stamp.to_owned(), value.clone());
+            }
+        }
+    }
+    let opts = WriteOptions {
+        override_timestamps: true,
+        ..tenant_opts(ctx)
+    };
+    ctx.records()
+        .create(SP_ATTACHMENT_LINKS, payload, &opts)
+        .await
+        .map(|_| ())
 }
 
 /// Links a new attachment to the requested record and, with `replace_old`, then removes the
@@ -619,17 +699,23 @@ async fn link_if_requested(ctx: &RpcContext, common: &Common, attachment_id: &st
             .delete(SP_ATTACHMENT_LINKS, old_id, &opts, None)
             .await
         {
+            let mut lost = 0usize;
             for gone in removed {
-                let _ = create_link(
-                    ctx,
-                    &s(gone, "attachment_id"),
-                    &s(gone, "record_type"),
-                    &s(gone, "record_id"),
-                    &s(gone, "collection_name"),
-                )
-                .await;
+                if restore_link(ctx, gone).await.is_err() {
+                    lost += 1;
+                }
             }
             roll_back_new(ctx, attachment_id, new_link_id.as_ref()).await;
+            // A link that cannot be put back is a data loss the caller must hear about.
+            if lost > 0 {
+                return Err(SpApiError::new(
+                    500,
+                    HttpErrorCode::InternalServerError,
+                    format!(
+                        "The replacement failed and {lost} previous link(s) could not be restored."
+                    ),
+                ));
+            }
             return Err(e);
         }
         removed.push(old);
@@ -707,7 +793,8 @@ async fn finish_new_attachment(
 ) -> Res<Value> {
     let id = row_id(&row)?;
     link_if_requested(ctx, common, &id).await?;
-    Ok(attachment_json(rt, ctx, row))
+    // The caller just uploaded it.
+    Ok(attachment_json(rt, ctx, row, true))
 }
 
 // ---------------------------------------------------------------------------
@@ -736,6 +823,7 @@ fn require_file<'a>(rt: &Rt, v: &mut Validator<'_>, input: &'a Input) -> Option<
 }
 
 pub(super) async fn upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     let input = Input::from_ctx(&ctx, rt.settings.max_upload_bytes).await?;
     let mut v = Validator::new(&input);
     let file = require_file(rt, &mut v, &input);
@@ -850,6 +938,10 @@ pub(super) async fn resize_checked(
     if !within_pixel_cap(w, h, rt.settings.max_image_pixels) {
         return Err(rejected("The image dimensions exceed the allowed maximum"));
     }
+    // An animation decodes every frame: frames x width x height is what the host pays.
+    if !within_animation_cap(w, h, count_frames(&bytes), rt.settings.max_animation_pixels) {
+        return Err(rejected("The animation exceeds the allowed maximum"));
+    }
     let resizer = rt
         .resizer
         .clone()
@@ -878,6 +970,7 @@ pub(super) async fn resize_checked(
 }
 
 pub(super) async fn clone_temp(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
     let source_id = v.required_string("attachment_id", 255);
@@ -1081,6 +1174,7 @@ fn check_name(rt: &Rt, filename: &str) -> Res<()> {
 }
 
 pub(super) async fn create_upload_url(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     direct_enabled(rt)?;
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
@@ -1190,6 +1284,7 @@ async fn path_in_use(ctx: &RpcContext, disk: &str, path: &str) -> Res<bool> {
 }
 
 pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     direct_enabled(rt)?;
     let input = Input::from_ctx(&ctx, rt.settings.max_upload_bytes).await?;
     let mut v = Validator::new(&input);
@@ -1255,13 +1350,14 @@ pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
         .or_else(|| file.and_then(|f| f.content_type.as_deref()));
     // One completion per token: the token (and so the key inside it) is claimed in a short
     // in-memory step, and every storage / database call runs outside any shared lock.
-    if !rt.consume_token(&token, expires) {
+    let Some(claim) = rt.claim_token(&token, expires) else {
         return Err(rejected("This upload has already been completed"));
-    }
+    };
     let row = match complete_single(
         rt,
         &ctx,
         &common,
+        &claim,
         &Single {
             disk: &disk,
             path: &path,
@@ -1274,10 +1370,8 @@ pub(super) async fn complete_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     .await
     {
         Ok(row) => row,
-        Err(e) => {
-            rt.release_token(&token);
-            return Err(e);
-        }
+        // The claim is released on drop (here, or when the request is cancelled earlier).
+        Err(e) => return Err(e),
     };
     match finish_new_attachment(rt, &ctx, &common, row).await {
         Ok(json) => Ok(json),
@@ -1309,6 +1403,7 @@ async fn complete_single(
     rt: &Rt,
     ctx: &RpcContext,
     common: &Common,
+    claim: &super::TokenClaim<'_>,
     single: &Single<'_>,
 ) -> Res<Value> {
     let Single {
@@ -1322,6 +1417,9 @@ async fn complete_single(
     if path_in_use(ctx, disk, path).await? {
         return Err(rejected("File already exists at key"));
     }
+    // The presigned object that was copied; removed only once the row exists, so a failed or
+    // cancelled completion leaves it for the retry.
+    let mut original: Option<&str> = None;
     let (final_path, mime, size) = if let Some(file) = file {
         // Local / non-presigned disks: the client posts the bytes here.
         if rt
@@ -1382,7 +1480,7 @@ async fn complete_single(
             .put(disk, &fresh, data, Some(&mime))
             .await
             .map_err(|e| storage_error(&e))?;
-        let _ = rt.storage.delete(disk, path).await;
+        original = Some(path);
         (fresh, mime, size)
     };
     match insert_attachment(
@@ -1400,7 +1498,13 @@ async fn complete_single(
     )
     .await
     {
-        Ok(row) => Ok(row),
+        Ok(row) => {
+            claim.commit();
+            if let Some(original) = original {
+                let _ = rt.storage.delete(disk, original).await;
+            }
+            Ok(row)
+        }
         Err(e) => {
             // The token was claimed by this request alone and the key is fresh or was free.
             let _ = rt.storage.delete(disk, &final_path).await;
@@ -1452,6 +1556,7 @@ fn driver_for<'a>(
 }
 
 pub(super) async fn create_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     direct_enabled(rt)?;
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
@@ -1521,6 +1626,7 @@ fn read_multipart_ref(v: &mut Validator<'_>, input: &Input) -> Option<MultipartR
 }
 
 pub(super) async fn sign_multipart_part(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     direct_enabled(rt)?;
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
@@ -1576,6 +1682,7 @@ pub(super) async fn sign_multipart_part(rt: &Rt, ctx: RpcContext) -> Res<Value> 
 }
 
 pub(super) async fn abort_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     direct_enabled(rt)?;
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
@@ -1617,6 +1724,7 @@ pub(super) async fn abort_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Valu
 }
 
 pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Create).await?;
     direct_enabled(rt)?;
     let input = Input::from_ctx(&ctx, 0).await?;
     let mut v = Validator::new(&input);
@@ -1662,13 +1770,14 @@ pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<V
         &filename.unwrap_or_else(|| path.rsplit('/').next().unwrap_or("file").to_owned()),
     );
     // Same rule as `complete-upload`: the token is claimed in memory, the I/O is lock free.
-    if !rt.consume_token(&reference.token, reference.expires) {
+    let Some(claim) = rt.claim_token(&reference.token, reference.expires) else {
         return Err(rejected("This upload has already been completed"));
-    }
+    };
     let row = match complete_multipart_locked(
         rt,
         &ctx,
         &common,
+        &claim,
         &disk,
         &path,
         &reference.upload_id,
@@ -1680,6 +1789,8 @@ pub(super) async fn complete_multipart_upload(rt: &Rt, ctx: RpcContext) -> Res<V
     {
         Ok(row) => row,
         Err(e) => {
+            // A refusal (not a cancellation) gives the token back even after the claim was
+            // committed, as before: the retry gets the real error.
             rt.release_token(&reference.token);
             return Err(e);
         }
@@ -1699,6 +1810,7 @@ async fn complete_multipart_locked(
     rt: &Rt,
     ctx: &RpcContext,
     common: &Common,
+    claim: &super::TokenClaim<'_>,
     disk: &str,
     path: &str,
     upload_id: &str,
@@ -1713,6 +1825,9 @@ async fn complete_multipart_locked(
         .complete_multipart(disk, path, upload_id, parts)
         .await
         .map_err(|e| rejected(e.0))?;
+    // The store has closed the upload id: nothing can be retried with this token any more,
+    // so a cancellation from here on must not hand it back.
+    claim.commit();
     if done.content_length > rt.settings.max_multipart_bytes {
         let _ = rt.storage.delete(disk, path).await;
         return Err(rejected("File exceeds the maximum allowed size"));
@@ -1795,6 +1910,16 @@ async fn authorize_table(ctx: &RpcContext, table: &str, action: Action) -> Res<(
         .access()
         .authorize_action(&schema, action, Some(&principal), ctx.tenant.as_deref())
         .await
+}
+
+/// The opt-in `SP_ATTACHMENTS_REQUIRE_PERMISSION` gate: with it on, the caller needs the
+/// attachment permission of `action` (`create:attachment`, `delete:attachment`) before the
+/// request body is read or anything is stored. Off, authentication alone is enough (PHP).
+async fn gate(rt: &Rt, ctx: &RpcContext, action: Action) -> Res<()> {
+    if rt.settings.require_permission {
+        authorize_table(ctx, SP_ATTACHMENTS, action).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn folders(rt: &Rt, ctx: RpcContext) -> Res<JsonReply> {
@@ -2001,8 +2126,12 @@ pub(super) async fn record(rt: &Rt, ctx: RpcContext) -> Res<Value> {
     if ctx.method == laravel::axum::http::Method::GET {
         return get_for_record(rt, &ctx, &table, &record_id).await;
     }
+    gate(rt, &ctx, Action::Create).await?;
     link_to_record(rt, &ctx, &table, &record_id).await
 }
+
+/// Attachment ids fetched per query when listing the attachments of a record.
+const ATTACHMENT_BATCH: usize = 100;
 
 async fn get_for_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str) -> Res<Value> {
     authorize_target(rt, ctx, TargetAction::Read, table, record_id).await?;
@@ -2012,14 +2141,31 @@ async fn get_for_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str)
     }
     let opts = tenant_opts(ctx);
     let links = list_rows(ctx, SP_ATTACHMENT_LINKS, &filters, &opts).await?;
+    // One query per batch of attachment ids instead of one per link.
+    let mut attachments: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    let mut wanted: Vec<String> = links
+        .iter()
+        .filter_map(|link| opt_s(link, "attachment_id"))
+        .filter(|id| valid_uuid(id))
+        .map(|id| canon(&id))
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    for batch in wanted.chunks(ATTACHMENT_BATCH) {
+        let filter = format!("in.({})", batch.join(","));
+        for row in list_rows(ctx, SP_ATTACHMENTS, &[("id", filter)], &opts).await? {
+            attachments.insert(canon(&s(&row, "id")), row);
+        }
+    }
+    let reads_all = authorize_table(ctx, SP_ATTACHMENTS, Action::Read)
+        .await
+        .is_ok();
     let mut out = Vec::with_capacity(links.len());
     for link in links {
-        let attachment = match opt_s(&link, "attachment_id") {
-            Some(id) if valid_uuid(&id) => find_row(ctx, SP_ATTACHMENTS, json!(id), &opts)
-                .await?
-                .map(|row| attachment_json(rt, ctx, row)),
-            _ => None,
-        };
+        let attachment = opt_s(&link, "attachment_id")
+            .and_then(|id| attachments.get(&canon(&id)).cloned())
+            .map(|row| attachment_json(rt, ctx, row, reads_all));
         let mut link = sanitize_row(ctx, SP_ATTACHMENT_LINKS, link);
         if let Some(map) = link.as_object_mut() {
             map.insert("attachment".to_owned(), attachment.unwrap_or(Value::Null));
@@ -2143,6 +2289,7 @@ async fn link_attachment(
 }
 
 pub(super) async fn unlink_from_record(rt: &Rt, ctx: RpcContext) -> Res<Value> {
+    gate(rt, &ctx, Action::Delete).await?;
     let (table, record_id) = path_params(&ctx)?;
     let attachment_id = ctx
         .params
@@ -2320,6 +2467,18 @@ async fn serve_row(rt: &Rt, ctx: &RpcContext, row: &Value, inline: bool) -> Res<
     } else {
         None
     };
+    // A single byte range of an untransformed file: the answer is bounded by the serve cap,
+    // so even an object far above it can be read piece by piece. Only reached after the
+    // caller's access to this exact attachment was decided.
+    if resize.is_none()
+        && let Some(range) = ctx
+            .headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_range)
+    {
+        return serve_range(rt, (&disk, &path), &mime, &filename, inline, range).await;
+    }
     let data = rt
         .storage
         .get(&disk, &path, rt.settings.max_serve_bytes)
@@ -2336,13 +2495,147 @@ async fn serve_row(rt: &Rt, ctx: &RpcContext, row: &Value, inline: bool) -> Res<
         let resized = resize_checked(rt, data.clone(), &resize.spec).await?;
         return Ok(RawReply {
             status: 200,
-            headers: file_headers(true, &resized.mime, &filename, resized.bytes.len()),
+            headers: file_headers(
+                true,
+                &resized.mime,
+                &resized_filename(&filename, &resize.spec, &resized.mime),
+                resized.bytes.len(),
+            ),
             body: Bytes::from(resized.bytes),
         });
     }
+    let mut headers = file_headers(inline, &mime, &filename, data.len());
+    headers.push(("Accept-Ranges".to_owned(), "bytes".to_owned()));
     Ok(RawReply {
         status: 200,
-        headers: file_headers(inline, &mime, &filename, data.len()),
+        headers,
         body: data,
     })
+}
+
+/// A parsed single `Range: bytes=...` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    /// `start-` or `start-end` (inclusive).
+    From(u64, Option<u64>),
+    /// `-n`: the last `n` bytes.
+    Suffix(u64),
+}
+
+/// `None` (serve the whole object, RFC 9110 lets a server ignore `Range`) for another unit,
+/// a syntax error, a reversed range or a multi-range set: a set would need a
+/// `multipart/byteranges` body, which is not offered.
+fn parse_range(header: &str) -> Option<ByteRange> {
+    let spec = header.trim().strip_prefix("bytes=")?.trim();
+    if spec.is_empty() || spec.contains(',') {
+        return None;
+    }
+    let (first, last) = spec.split_once('-')?;
+    let number = |raw: &str| {
+        (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| raw.parse::<u64>().ok())
+            .flatten()
+    };
+    match (first.trim(), last.trim()) {
+        ("", n) => number(n).map(ByteRange::Suffix),
+        (a, "") => number(a).map(|a| ByteRange::From(a, None)),
+        (a, b) => {
+            let (a, b) = (number(a)?, number(b)?);
+            (a <= b).then_some(ByteRange::From(a, Some(b)))
+        }
+    }
+}
+
+/// Answers a byte range: `206` with `Content-Range`, or `416` with `bytes */size`. The size
+/// comes from the store, the length is capped at `max_serve_bytes`, and nothing larger than
+/// that is ever read into memory.
+async fn serve_range(
+    rt: &Rt,
+    (disk, path): (&str, &str),
+    mime: &str,
+    filename: &str,
+    inline: bool,
+    range: ByteRange,
+) -> Res<RawReply> {
+    let size = rt
+        .storage
+        .head(disk, path)
+        .await
+        .map_err(|e| storage_error(&e))?
+        .ok_or_else(|| not_found("File not found on disk"))?
+        .size;
+    let unsatisfiable = || RawReply {
+        status: 416,
+        headers: vec![
+            ("Content-Range".to_owned(), format!("bytes */{size}")),
+            ("Content-Length".to_owned(), "0".to_owned()),
+            ("Accept-Ranges".to_owned(), "bytes".to_owned()),
+            ("Cache-Control".to_owned(), "private, no-store".to_owned()),
+            ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        ],
+        body: Bytes::new(),
+    };
+    let (start, end) = match range {
+        ByteRange::From(start, end) => (
+            start,
+            end.map_or(size.saturating_sub(1), |e| e.min(size.saturating_sub(1))),
+        ),
+        ByteRange::Suffix(0) => return Ok(unsatisfiable()),
+        ByteRange::Suffix(n) => (size.saturating_sub(n), size.saturating_sub(1)),
+    };
+    if size == 0 || start >= size {
+        return Ok(unsatisfiable());
+    }
+    // A longer range than the cap is shortened (a server may answer less than asked).
+    let len = (end - start + 1).min(rt.settings.max_serve_bytes.max(1));
+    let body = rt
+        .storage
+        .get_range(disk, path, start, len)
+        .await
+        .map_err(|e| storage_error(&e))?;
+    if body.is_empty() {
+        return Ok(unsatisfiable());
+    }
+    // `get_range` never returns more than asked; anything else is a store bug, not a leak.
+    let body = if body.len() as u64 > len {
+        body.slice(..usize::try_from(len).unwrap_or(0))
+    } else {
+        body
+    };
+    let last = start + body.len() as u64 - 1;
+    let mut headers = file_headers(inline, mime, filename, body.len());
+    headers.push((
+        "Content-Range".to_owned(),
+        format!("bytes {start}-{last}/{size}"),
+    ));
+    headers.push(("Accept-Ranges".to_owned(), "bytes".to_owned()));
+    Ok(RawReply {
+        status: 206,
+        headers,
+        body,
+    })
+}
+
+/// `photo.png` resized to 100x80 as jpeg is named `photo-100x80.jpg`.
+fn resized_filename(filename: &str, spec: &ResizeSpec, mime: &str) -> String {
+    let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    let stem = if stem.is_empty() { "image" } else { stem };
+    let size = match (spec.width, spec.height) {
+        (Some(w), Some(h)) => format!("{w}x{h}"),
+        (Some(w), None) => format!("w{w}"),
+        (None, Some(h)) => format!("h{h}"),
+        (None, None) => String::new(),
+    };
+    let ext = match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => return filename.to_owned(),
+    };
+    if size.is_empty() {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem}-{size}.{ext}")
+    }
 }

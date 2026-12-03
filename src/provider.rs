@@ -737,7 +737,9 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 register_rpc(&mut rpc, &std::sync::Arc::new(runtime.clone()));
                 records.register_trigger(
                     crate::modules::attachments::SP_ATTACHMENTS,
-                    std::sync::Arc::new(AttachmentTrigger::new(storage)),
+                    std::sync::Arc::new(
+                        AttachmentTrigger::new(storage).with_runtime(runtime.clone()),
+                    ),
                 );
                 for (table, trigger) in &hooks.triggers {
                     records.register_trigger(table.clone(), trigger.clone());

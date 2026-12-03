@@ -34,6 +34,9 @@ pub struct ObjectMeta {
     pub content_type: Option<String>,
 }
 
+/// Largest `start + len` the default [`AttachmentStorage::get_range`] will buffer.
+pub const RANGE_FALLBACK_LIMIT: u64 = 64 * 1024 * 1024;
+
 pub trait AttachmentStorage: Send + Sync {
     fn put<'a>(
         &'a self,
@@ -50,6 +53,28 @@ pub trait AttachmentStorage: Send + Sync {
     -> StorageFuture<'a, Bytes>;
     /// `None` when the object does not exist.
     fn head<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, Option<ObjectMeta>>;
+    /// The bytes `start..start + len` of the object (fewer when it is shorter), without
+    /// reading more than `len` bytes into memory. The default reads a prefix, which is only
+    /// acceptable for a small `start + len` ([`RANGE_FALLBACK_LIMIT`]); an implementation
+    /// over a store that can seek or stream overrides it.
+    fn get_range<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        start: u64,
+        len: u64,
+    ) -> StorageFuture<'a, Bytes> {
+        Box::pin(async move {
+            let end = start.saturating_add(len);
+            if end > RANGE_FALLBACK_LIMIT {
+                return Err(StorageError::Failed);
+            }
+            let end = usize::try_from(end).map_err(|_| StorageError::Failed)?;
+            let prefix = self.read_prefix(disk, key, end).await?;
+            let start = usize::try_from(start).map_err(|_| StorageError::Failed)?;
+            Ok(prefix.slice(start.min(prefix.len())..))
+        })
+    }
     /// Deleting a missing object succeeds.
     fn delete<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, ()>;
 }
@@ -214,6 +239,22 @@ impl AttachmentStorage for InMemoryStorage {
         })
     }
 
+    fn get_range<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        start: u64,
+        len: u64,
+    ) -> StorageFuture<'a, Bytes> {
+        Box::pin(async move {
+            let data = self.bytes(disk, key).ok_or(StorageError::NotFound)?;
+            let size = data.len() as u64;
+            let from = usize::try_from(start.min(size)).unwrap_or(data.len());
+            let to = usize::try_from(start.saturating_add(len).min(size)).unwrap_or(data.len());
+            Ok(data.slice(from..to.max(from)))
+        })
+    }
+
     fn head<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, Option<ObjectMeta>> {
         Box::pin(async move {
             Ok(self
@@ -300,6 +341,49 @@ impl AttachmentStorage for LaravelDiskStorage {
                 }
             }
             out.truncate(n);
+            Ok(Bytes::from(out))
+        })
+    }
+
+    /// Streams the object, discarding the first `start` bytes chunk by chunk and keeping at
+    /// most `len`: memory stays bounded by `len` however large the object is, and the
+    /// stream is dropped as soon as the range is complete.
+    fn get_range<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        start: u64,
+        len: u64,
+    ) -> StorageFuture<'a, Bytes> {
+        Box::pin(async move {
+            use futures_util::StreamExt as _;
+            let capacity = usize::try_from(len.min(1024 * 1024)).unwrap_or(0);
+            let want = usize::try_from(len).map_err(|_| StorageError::Failed)?;
+            let disk = laravel::storage::disk(disk).map_err(|_| StorageError::Failed)?;
+            let mut read = disk.read_stream(key).await.map_err(|e| {
+                if e.is::<laravel::storage::NotFound>() {
+                    StorageError::NotFound
+                } else {
+                    StorageError::Failed
+                }
+            })?;
+            let mut skip = start;
+            let mut out = Vec::with_capacity(capacity);
+            while out.len() < want {
+                let Some(chunk) = read.stream.next().await else {
+                    break;
+                };
+                let chunk = chunk.map_err(|_| StorageError::Failed)?;
+                let chunk_len = chunk.len() as u64;
+                if skip >= chunk_len {
+                    skip -= chunk_len;
+                    continue;
+                }
+                let from = usize::try_from(skip).unwrap_or(chunk.len());
+                skip = 0;
+                let take = (want - out.len()).min(chunk.len() - from);
+                out.extend_from_slice(&chunk[from..from + take]);
+            }
             Ok(Bytes::from(out))
         })
     }

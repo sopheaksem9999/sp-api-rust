@@ -73,6 +73,9 @@ pub const SP_ATTACHMENTS: &str = "sp_attachments";
 pub const SP_ATTACHMENT_FOLDERS: &str = "sp_attachment_folders";
 pub const SP_ATTACHMENT_LINKS: &str = "sp_attachment_links";
 
+/// Hard ceiling of `read_resizing_max` (pixels per side).
+pub const MAX_READ_RESIZING: u32 = 10_000;
+
 pub const VISIBILITIES: [&str; 4] = ["private", "public", "temp_private", "temp_public"];
 
 pub fn is_temp_visibility(visibility: &str) -> bool {
@@ -134,6 +137,10 @@ pub struct AttachmentSettings {
     pub blocked_extensions: Vec<String>,
     pub allowed_extensions: Vec<String>,
     pub max_image_pixels: u64,
+    /// Frames x width x height ceiling for animated images.
+    pub max_animation_pixels: u64,
+    /// Opt-in `create:attachment` / `delete:attachment` gate on the upload and link functions.
+    pub require_permission: bool,
     pub image_sizes: BTreeMap<String, ImageSize>,
     pub api_prefix: String,
     pub rpc_prefix: String,
@@ -174,6 +181,8 @@ impl Default for AttachmentSettings {
                 .to_vec(),
             allowed_extensions: Vec::new(),
             max_image_pixels: 50_000_000,
+            max_animation_pixels: 250_000_000,
+            require_permission: false,
             image_sizes: BTreeMap::new(),
             api_prefix: "api/v1".to_owned(),
             rpc_prefix: "rpc".to_owned(),
@@ -216,8 +225,12 @@ impl AttachmentSettings {
             preview_url_enabled: config.preview_url_enabled,
             preview_url_ttl_seconds: config.preview_url_ttl_seconds.max(1),
             read_resizing: config.read_resizing,
-            read_resizing_min: config.read_resizing_min,
-            read_resizing_max: config.read_resizing_max,
+            // A zero floor would admit `w=0`, a huge ceiling a transform the host cannot run.
+            read_resizing_min: config.read_resizing_min.clamp(1, MAX_READ_RESIZING),
+            read_resizing_max: config.read_resizing_max.clamp(
+                config.read_resizing_min.clamp(1, MAX_READ_RESIZING),
+                MAX_READ_RESIZING,
+            ),
             read_resizing_formats: lower(&config.read_resizing_formats),
             restrict_folder_delete: config
                 .folder_delete_strategy
@@ -241,6 +254,8 @@ impl AttachmentSettings {
             blocked_extensions: lower(&config.blocked_extensions),
             allowed_extensions: lower(&config.allowed_extensions),
             max_image_pixels: config.max_image_pixels,
+            max_animation_pixels: config.max_animation_pixels,
+            require_permission: config.require_permission,
             image_sizes: BTreeMap::new(),
             api_prefix: record.api_prefix.trim_matches('/').to_owned(),
             rpc_prefix: record.rpc_prefix.trim_matches('/').to_owned(),
@@ -378,6 +393,31 @@ impl ConsumedTokens {
     }
 }
 
+/// A claimed upload token that is given back if the request is cancelled before it is
+/// committed. A completion future is dropped when the client disconnects or times out;
+/// without this the token would stay consumed with nothing created and the retry would be
+/// refused. [`TokenClaim::commit`] ends the guard (the row exists, or the point of no return
+/// was passed), after which the token stays consumed.
+pub(crate) struct TokenClaim<'a> {
+    runtime: &'a AttachmentRuntime,
+    token: String,
+    live: std::sync::atomic::AtomicBool,
+}
+
+impl TokenClaim<'_> {
+    pub(crate) fn commit(&self) {
+        self.live.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for TokenClaim<'_> {
+    fn drop(&mut self) {
+        if self.live.load(std::sync::atomic::Ordering::SeqCst) {
+            self.runtime.release_token(&self.token);
+        }
+    }
+}
+
 impl std::fmt::Debug for AttachmentRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AttachmentRuntime")
@@ -429,6 +469,16 @@ impl AttachmentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .consume(token, expires, now)
+    }
+
+    /// Claims `token` for one completion; `None` when it was already used. The claim is
+    /// released on drop until [`TokenClaim::commit`].
+    pub(crate) fn claim_token(&self, token: &str, expires: i64) -> Option<TokenClaim<'_>> {
+        self.consume_token(token, expires).then(|| TokenClaim {
+            runtime: self,
+            token: token.to_owned(),
+            live: std::sync::atomic::AtomicBool::new(true),
+        })
     }
 
     /// Frees a token whose completion created nothing.
@@ -562,11 +612,22 @@ pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
 /// keeps storage coordinates out of updates.
 pub struct AttachmentTrigger {
     storage: Arc<dyn AttachmentStorage>,
+    /// Bounds of a CRUD `temp_timeout` change (the runtime's clock and maximum).
+    runtime: Option<AttachmentRuntime>,
 }
 
 impl AttachmentTrigger {
     pub fn new(storage: Arc<dyn AttachmentStorage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            runtime: None,
+        }
+    }
+
+    /// Also refuses a `temp_timeout` set over CRUD beyond `max_temp_timeout_minutes` from now.
+    pub fn with_runtime(mut self, runtime: AttachmentRuntime) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 }
 
@@ -580,6 +641,26 @@ impl RecordTrigger for AttachmentTrigger {
         Box::pin(async move {
             for key in ["disk", "path", "size", "mime_type", "created_by"] {
                 data.remove(key);
+            }
+            // The upload functions cap a temporary timeout at `max_temp_timeout_minutes`;
+            // a CRUD PATCH must not be a way to keep a temporary file past that bound.
+            // (Making a row permanent through `visibility` stays allowed, as in PHP.)
+            if let (Some(runtime), Some(Value::String(raw))) =
+                (&self.runtime, data.get("temp_timeout"))
+                && let Some(at) = crate::query::datetime::parse_instant(raw)
+            {
+                let limit = runtime.now().saturating_add(
+                    i64::try_from(runtime.settings.max_temp_timeout_minutes)
+                        .unwrap_or(i64::MAX / 120)
+                        .saturating_mul(60),
+                );
+                if at.as_second() > limit {
+                    return Err(crate::error::SpApiError::new(
+                        422,
+                        crate::error::HttpErrorCode::InvalidRequest,
+                        "Temporary timeout exceeds maximum allowed minutes",
+                    ));
+                }
             }
             Ok(())
         })

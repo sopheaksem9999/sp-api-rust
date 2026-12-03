@@ -189,6 +189,7 @@ impl sp_api_rust::modules::attachments::AttachmentStorage for GateStorage {
 struct Env {
     gate: Arc<Gate>,
     fail_links: FailLinkDelete,
+    fail_restore: FailRestore,
     app: Application,
     storage: InMemoryStorage,
     driver: FakeDirectDriver,
@@ -235,6 +236,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     let resizer = Arc::new(FakeResizer::default());
     let offset = Arc::new(AtomicI64::new(0));
     let fail_links = FailLinkDelete::default();
+    let fail_restore = FailRestore::default();
     let gate = Arc::new(Gate::default());
 
     let mut builder = Application::configure()
@@ -245,16 +247,18 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     }
     let app = builder
         .with_providers({
-            let (storage, driver, resizer, offset, fail_links, gate) = (
+            let (storage, driver, resizer, offset, fail_links, fail_restore, gate) = (
                 storage.clone(),
                 driver.clone(),
                 resizer.clone(),
                 offset.clone(),
                 fail_links.clone(),
+                fail_restore.clone(),
                 gate.clone(),
             );
             move |providers| {
                 let fail_links = fail_links.clone();
+                let fail_restore = fail_restore.clone();
                 let gate = gate.clone();
                 let (storage, driver, resizer, offset) = (
                     storage.clone(),
@@ -274,6 +278,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
                     reg.attachment_authorizer(Deny);
                     reg.attachment_signing_key(signing_key.to_vec());
                     reg.attachment_trigger("sp_attachment_links", fail_links.clone());
+                    reg.attachment_trigger("sp_attachment_links", fail_restore.clone());
                     reg.attachment_image_size(
                         "thumb",
                         ImageSize {
@@ -306,6 +311,7 @@ fn env_keyed(vars: &[(&str, &str)], signing_key: &'static [u8]) -> Env {
     Env {
         gate,
         fail_links,
+        fail_restore,
         app,
         storage,
         driver,
@@ -3530,5 +3536,848 @@ async fn resize_waiters_are_bounded_and_answer_503() {
         statuses.iter().filter(|s| **s == 503).count(),
         2,
         "{statuses:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SPAPI-76 follow-ups
+// ---------------------------------------------------------------------------
+
+impl Env {
+    async fn get_range(&self, path: &str, who: &str, tenant: &str, range: &str) -> TestResponse {
+        self.app
+            .get(path)
+            .header("X-Test-Principal", who)
+            .header("X-Tenant-ID", tenant)
+            .header("Range", range)
+            .await
+    }
+
+    /// A private text row of `size` bytes seeded straight into storage, owned by `u1`.
+    async fn seed_big(&self, tenant: &str, size: usize) -> String {
+        let key = sp_api_rust::modules::attachments::storage::generate_key(
+            "attachments",
+            false,
+            Some(tenant),
+            (2026, 1, 1),
+            Some("txt"),
+        );
+        let body: Vec<u8> = (0..size).map(|i| b'a' + (i % 26) as u8).collect();
+        self.storage.seed("local", &key, body, Some("text/plain"));
+        let opts = WriteOptions {
+            tenant_enabled: true,
+            tenant_id: Some(tenant.to_owned()),
+            ..WriteOptions::trusted()
+        };
+        let row = self
+            .records()
+            .await
+            .create(
+                "sp_attachments",
+                json!({"disk": "local", "path": key, "filename": "big.txt", "mime_type": "text/plain",
+                "size": size, "visibility": "private", "created_by": "u1"}),
+                &opts,
+            )
+            .await
+            .unwrap();
+        row["id"].as_str().unwrap().to_owned()
+    }
+}
+
+#[laravel::test]
+async fn single_range_requests_answer_206_with_the_right_headers() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await; // "hello"
+    let url = format!("{BASE}/{id}/view");
+    let full = e.get(&url, "u1", "t1").await;
+    assert_eq!(full.status().as_u16(), 200);
+    assert_eq!(full.header("accept-ranges"), Some("bytes"));
+    for (range, body, content_range) in [
+        ("bytes=1-3", "ell", "bytes 1-3/5"),
+        ("bytes=2-", "llo", "bytes 2-4/5"),
+        ("bytes=-2", "lo", "bytes 3-4/5"),
+        ("bytes=0-0", "h", "bytes 0-0/5"),
+        // An end past the object is clamped.
+        ("bytes=3-99", "lo", "bytes 3-4/5"),
+        // A suffix longer than the object is the whole object.
+        ("bytes=-99", "hello", "bytes 0-4/5"),
+    ] {
+        let res = e.get_range(&url, "u1", "t1", range).await;
+        assert_eq!(res.status().as_u16(), 206, "{range}: {}", res.text());
+        assert_eq!(res.text(), body, "{range}");
+        assert_eq!(res.header("content-range"), Some(content_range), "{range}");
+        assert_eq!(
+            res.header("content-length"),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(res.header("accept-ranges"), Some("bytes"));
+        // The safe serving headers are unchanged.
+        assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(res.header("content-type"), Some("application/octet-stream"));
+    }
+    // download supports it too.
+    let res = e
+        .get_range(&format!("{BASE}/{id}/download"), "u1", "t1", "bytes=0-1")
+        .await;
+    assert_eq!(res.status().as_u16(), 206);
+    assert_eq!(res.text(), "he");
+}
+
+#[laravel::test]
+async fn unsatisfiable_malformed_and_multi_ranges() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await; // "hello"
+    let url = format!("{BASE}/{id}/view");
+    for range in ["bytes=5-", "bytes=9-12", "bytes=-0"] {
+        let res = e.get_range(&url, "u1", "t1", range).await;
+        assert_eq!(res.status().as_u16(), 416, "{range}");
+        assert_eq!(res.header("content-range"), Some("bytes */5"), "{range}");
+        assert!(!res.text().contains("hello"));
+    }
+    // Ignored (the whole object is sent): other units, syntax errors, reversed ranges and
+    // multi-range sets (never a multipart/byteranges body).
+    for range in [
+        "items=0-1",
+        "bytes=a-b",
+        "bytes=3-1",
+        "bytes=0-1,3-4",
+        "bytes=",
+        "garbage",
+    ] {
+        let res = e.get_range(&url, "u1", "t1", range).await;
+        assert_eq!(res.status().as_u16(), 200, "{range}");
+        assert_eq!(res.text(), "hello", "{range}");
+        assert!(res.header("content-range").is_none(), "{range}");
+    }
+}
+
+#[laravel::test]
+async fn a_range_never_bypasses_the_acl() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let url = format!("{BASE}/{id}/view");
+    // Another user of the tenant without access, another tenant, and nobody.
+    for (who, tenant, status) in [("u3", "t1", 403), ("u1", "t2", 404)] {
+        let res = e.get_range(&url, who, tenant, "bytes=0-1").await;
+        assert_eq!(res.status().as_u16(), status, "{who}/{tenant}");
+        assert!(!res.text().contains("he"));
+    }
+    let res = e.app.get(&url).header("Range", "bytes=0-1").await;
+    assert_eq!(res.status().as_u16(), 401);
+}
+
+#[laravel::test]
+async fn large_files_are_served_through_bounded_ranges_only() {
+    // Cap of 1 MB; the object is 3 MB.
+    let e = env_with(&[("SP_ATTACHMENTS_MAX_SERVE_MB", "1")]);
+    let size = 3 * 1024 * 1024;
+    let id = e.seed_big("t1", size).await;
+    let url = format!("{BASE}/{id}/download");
+    // Whole-object requests keep answering 413 (no unbounded allocation).
+    assert_eq!(e.get(&url, "adm", "t1").await.status().as_u16(), 413);
+    // A range inside the cap is served from storage.
+    let res = e
+        .get_range(&url, "adm", "t1", "bytes=2097152-2097161")
+        .await;
+    assert_eq!(res.status().as_u16(), 206, "{}", res.text());
+    let expected: String = (2_097_152..2_097_162usize)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    assert_eq!(res.text(), expected);
+    assert_eq!(
+        res.header("content-range"),
+        Some(format!("bytes 2097152-2097161/{size}").as_str())
+    );
+    // A range longer than the cap is shortened to the cap, never larger.
+    let res = e.get_range(&url, "adm", "t1", "bytes=0-").await;
+    assert_eq!(res.status().as_u16(), 206);
+    assert_eq!(res.header("content-length"), Some("1048576"));
+    assert_eq!(
+        res.header("content-range"),
+        Some(format!("bytes 0-1048575/{size}").as_str())
+    );
+    // A suffix range reads the tail.
+    let res = e.get_range(&url, "adm", "t1", "bytes=-4").await;
+    assert_eq!(res.status().as_u16(), 206);
+    assert_eq!(res.text().len(), 4);
+    // The ACL still applies to large objects.
+    assert_eq!(
+        e.get_range(&url, "u3", "t1", "bytes=0-1")
+            .await
+            .status()
+            .as_u16(),
+        403
+    );
+    // Past the end is 416.
+    assert_eq!(
+        e.get_range(&url, "adm", "t1", &format!("bytes={size}-"))
+            .await
+            .status()
+            .as_u16(),
+        416
+    );
+}
+
+#[laravel::test]
+async fn ranges_are_ignored_when_the_response_is_transformed() {
+    let e = env_with(&[("SP_ATTACHMENTS_READ_RESIZING", "true")]);
+    let up = e
+        .upload("u1", "t1", &[], Some(("a.png", "image/png", png(800, 600))))
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    let res = e
+        .get_range(
+            &format!("{BASE}/{id}/view?w=100&format=png"),
+            "u1",
+            "t1",
+            "bytes=0-3",
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert!(res.header("content-range").is_none());
+}
+
+// --- opt-in permission gate -------------------------------------------------------------
+
+#[laravel::test]
+async fn the_upload_functions_have_no_permission_gate_by_default() {
+    let e = env();
+    // u1 is a plain member (no create:attachment): PHP parity is "authenticated only".
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+}
+
+#[laravel::test]
+async fn the_permission_gate_requires_create_attachment_when_enabled() {
+    let e = env_with(&[("SP_ATTACHMENTS_REQUIRE_PERMISSION", "true")]);
+    let file = || Some(("a.txt", "text/plain", b"x".to_vec()));
+    let res = e.upload("u1", "t1", &[], file()).await;
+    assert_eq!(res.status().as_u16(), 403, "{}", res.text());
+    assert_eq!(code(&res), 10008);
+    assert_eq!(e.storage.len(), 0, "nothing is stored before the gate");
+    // Without a login it is still 401, with the permission it works.
+    assert_eq!(
+        e.call("POST", &format!("{BASE}/upload"), None, Some("t1"), None)
+            .await
+            .status()
+            .as_u16(),
+        401
+    );
+    let res = e.upload("adm", "t1", &[], file()).await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let id = data(&res)["id"].as_str().unwrap().to_owned();
+    // Every other creating function is gated the same way, before any validation.
+    for f in [
+        "clone-temp",
+        "create-upload-url",
+        "complete-upload",
+        "create-multipart-upload",
+        "sign-multipart-part",
+        "complete-multipart-upload",
+        "abort-multipart-upload",
+    ] {
+        let res = e
+            .json_call(
+                "POST",
+                &format!("{BASE}/{f}"),
+                "u1",
+                "t1",
+                json!({"attachment_id": id}),
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 403, "{f}: {}", res.text());
+    }
+    // Linking needs create:attachment, unlinking delete:attachment (u1 may update the note).
+    let n = e.note("t1", "u1").await;
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "u1",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 403, "{}", res.text());
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "adm",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let res = e
+        .call(
+            "DELETE",
+            &format!("{BASE}/record/notes/{n}/{id}"),
+            Some("u1"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 403, "{}", res.text());
+    let res = e
+        .call(
+            "DELETE",
+            &format!("{BASE}/record/notes/{n}/{id}"),
+            Some("adm"),
+            Some("t1"),
+            None,
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    // Reading is not gated by create:attachment.
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "adm", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+// --- created_by exposure ----------------------------------------------------------------
+
+#[laravel::test]
+async fn created_by_is_shown_to_the_uploader_and_attachment_readers_only() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let n = e.note("t1", "u1").await;
+    let link = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "u1",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(link.status().as_u16(), 200, "{}", link.text());
+    let listed = |who: &'static str| {
+        let e = &e;
+        async move {
+            let res = e.get(&format!("{BASE}/record/notes/{n}"), who, "t1").await;
+            assert_eq!(res.status().as_u16(), 200, "{who}: {}", res.text());
+            data(&res)[0]["attachment"].clone()
+        }
+    };
+    // The uploader and a holder of view:attachment see who uploaded it.
+    assert_eq!(listed("u1").await["created_by"], "u1");
+    assert_eq!(listed("adm").await["created_by"], "u1");
+    // A reader of the linked record sees the attachment but not the uploader's id.
+    let seen = listed("u3").await;
+    assert_eq!(seen["filename"], "a.txt");
+    assert!(seen.get("created_by").is_none(), "{seen}");
+}
+
+// --- cancellation drop guard ------------------------------------------------------------
+
+#[laravel::test]
+async fn a_cancelled_completion_releases_its_token() {
+    let e = env_with(DIRECT);
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    e.storage.seed(
+        "s3",
+        start["key"].as_str().unwrap(),
+        &b"data"[..],
+        Some("text/plain"),
+    );
+    let url = format!("{BASE}/complete-upload");
+    // The completion hangs in storage and the client gives up (the future is dropped).
+    e.gate.armed.store(true, Ordering::SeqCst);
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        e.json_call("POST", &url, "u1", "t1", complete_body(&start, json!({}))),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the completion should still be running");
+    // Nothing was committed, so the same token completes on retry.
+    let retry = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(retry.status().as_u16(), 200, "{}", retry.text());
+    // After the row exists the token stays consumed.
+    let again = e
+        .json_call("POST", &url, "u1", "t1", complete_body(&start, json!({})))
+        .await;
+    assert_eq!(again.status().as_u16(), 422, "{}", again.text());
+}
+
+#[laravel::test]
+async fn the_presigned_original_is_deleted_only_after_the_row_exists() {
+    let e = env_with(DIRECT);
+    let start = start_direct(&e, "u1", "t1", json!({})).await;
+    let key = start["key"].as_str().unwrap().to_owned();
+    e.storage.seed("s3", &key, &b"data"[..], Some("text/plain"));
+    // A folder that does not exist makes the completion fail after the copy was made.
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-upload"),
+            "u1",
+            "t1",
+            complete_body(
+                &start,
+                json!({"record_type": "notes", "record_id": "999999"}),
+            ),
+        )
+        .await;
+    assert_ne!(res.status().as_u16(), 200);
+    // The refused completion created nothing and the retry still finds the object.
+    let ok = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/complete-upload"),
+            "u1",
+            "t1",
+            complete_body(&start, json!({})),
+        )
+        .await;
+    assert_eq!(ok.status().as_u16(), 200, "{}", ok.text());
+    assert!(
+        !e.storage.contains("s3", &key),
+        "the original is gone after success"
+    );
+}
+
+// --- replace_old restore ----------------------------------------------------------------
+
+/// Fails creating a link row that carries an explicit id (a restore), and records ids.
+#[derive(Clone, Default)]
+struct FailRestore(Arc<std::sync::atomic::AtomicBool>);
+
+impl sp_api_rust::triggers::RecordTrigger for FailRestore {
+    fn before_create<'a>(
+        &'a self,
+        _table: &'a str,
+        data: &'a mut serde_json::Map<String, Value>,
+    ) -> sp_api_rust::triggers::TriggerFuture<'a> {
+        let fail = self.0.load(Ordering::SeqCst) && data.contains_key("id");
+        Box::pin(async move {
+            if fail {
+                Err(sp_api_rust::error::SpApiError::new(
+                    500,
+                    sp_api_rust::error::HttpErrorCode::InternalServerError,
+                    "injected restore failure",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+async fn two_linked(e: &Env, n: i64) -> Vec<Value> {
+    let id = n.to_string();
+    for _ in 0..2 {
+        let r = e
+            .upload(
+                "u1",
+                "t1",
+                &[
+                    ("record_type", "notes"),
+                    ("record_id", &id),
+                    ("collection_name", "docs"),
+                ],
+                Some(("a.txt", "text/plain", b"x".to_vec())),
+            )
+            .await;
+        assert_eq!(r.status().as_u16(), 200, "{}", r.text());
+    }
+    data(&e.get(&format!("{BASE}/record/notes/{n}"), "u1", "t1").await)
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[laravel::test]
+async fn restored_links_keep_their_ids_and_creation_time() {
+    let e = env();
+    let n = e.note("t1", "u1").await;
+    let before = two_linked(&e, n).await;
+    e.fail_links.0.lock().unwrap().push(before[1]["id"].clone());
+    let id = n.to_string();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[
+                ("record_type", "notes"),
+                ("record_id", &id),
+                ("collection_name", "docs"),
+                ("replace_old", "true"),
+            ],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 500, "{}", res.text());
+    let mut after = data(&e.get(&format!("{BASE}/record/notes/{n}"), "u1", "t1").await)
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut before = before;
+    let key = |l: &Value| l["id"].as_i64().unwrap();
+    before.sort_by_key(key);
+    after.sort_by_key(key);
+    assert_eq!(after.len(), 2);
+    for (a, b) in after.iter().zip(&before) {
+        assert_eq!(a["id"], b["id"]);
+        assert_eq!(a["created_at"], b["created_at"]);
+        assert_eq!(a["attachment_id"], b["attachment_id"]);
+    }
+}
+
+#[laravel::test]
+async fn a_failed_restore_is_reported_not_swallowed() {
+    let e = env();
+    let n = e.note("t1", "u1").await;
+    let before = two_linked(&e, n).await;
+    // The first old link is removed, the second delete fails, and putting the first back fails.
+    e.fail_links.0.lock().unwrap().push(before[1]["id"].clone());
+    e.fail_restore.0.store(true, Ordering::SeqCst);
+    let id = n.to_string();
+    let res = e
+        .upload(
+            "u1",
+            "t1",
+            &[
+                ("record_type", "notes"),
+                ("record_id", &id),
+                ("collection_name", "docs"),
+                ("replace_old", "true"),
+            ],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 500, "{}", res.text());
+    assert!(
+        res.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be restored"),
+        "{}",
+        res.text()
+    );
+    // The new attachment was still rolled back, and no path leaks.
+    assert_eq!(e.storage.len(), 2);
+    assert!(!res.text().contains("attachments/"));
+}
+
+// --- link uniqueness --------------------------------------------------------------------
+
+#[laravel::test]
+async fn linking_the_same_attachment_twice_never_duplicates_the_link() {
+    let e = env();
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let n = e.note("t1", "u1").await;
+    for _ in 0..3 {
+        let res = e
+            .json_call(
+                "POST",
+                &format!("{BASE}/record/notes/{n}"),
+                "u1",
+                "t1",
+                json!({"attachment_id": id, "collection_name": "docs"}),
+            )
+            .await;
+        assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    }
+    assert_eq!(
+        data(&e.get(&format!("{BASE}/record/notes/{n}"), "u1", "t1").await)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[laravel::test(app = migrated_app)]
+async fn the_links_table_has_a_unique_index_on_the_link_identity(_app: Application) {
+    let db = laravel::db::default_connection().unwrap();
+    let insert = |n: i32| {
+        format!(
+            "insert into sp_attachment_links (tenant_id, attachment_id, record_id, record_type, collection_name) \
+             values ('t1', 'a1', 'r1', 'notes', 'docs') /* {n} */"
+        )
+    };
+    let run = |sql: String| {
+        let db = &db;
+        async move {
+            db.query(laravel::db::sqlx::AssertSqlSafe(sql))
+                .statement()
+                .await
+        }
+    };
+    run(insert(1)).await.unwrap();
+    assert!(
+        run(insert(2)).await.is_err(),
+        "a duplicate (attachment, record, collection) link must be refused"
+    );
+}
+
+// --- PATCH temp_timeout ----------------------------------------------------------------
+
+#[laravel::test]
+async fn patch_cannot_push_a_temp_timeout_past_the_configured_maximum() {
+    let e = env_with(&[("SP_ATTACHMENTS_MAX_TEMP_TIMEOUT_MINUTES", "60")]);
+    let id = e
+        .upload_ok(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "10")],
+        )
+        .await;
+    let url = format!("/api/v1/sp_attachments/{id}");
+    let far = {
+        let secs = laravel::time::Timestamp::now().as_second() + 3 * 3600;
+        laravel::time::Timestamp::from_second(secs)
+            .unwrap()
+            .to_string()
+    };
+    let res = e
+        .json_call("PATCH", &url, "adm", "t1", json!({"temp_timeout": far}))
+        .await;
+    assert_eq!(res.status().as_u16(), 422, "{}", res.text());
+    // Within the maximum it is fine.
+    let near = {
+        let secs = laravel::time::Timestamp::now().as_second() + 1800;
+        laravel::time::Timestamp::from_second(secs)
+            .unwrap()
+            .to_string()
+    };
+    let res = e
+        .json_call("PATCH", &url, "adm", "t1", json!({"temp_timeout": near}))
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+}
+
+// --- animation frame cap ----------------------------------------------------------------
+
+/// A GIF with `frames` image descriptors, each `w` x `h` (no pixel data worth decoding).
+fn gif(w: u16, h: u16, frames: usize) -> Vec<u8> {
+    let mut v = b"GIF89a".to_vec();
+    v.extend_from_slice(&w.to_le_bytes());
+    v.extend_from_slice(&h.to_le_bytes());
+    v.extend_from_slice(&[0, 0, 0]);
+    for _ in 0..frames {
+        v.push(0x2c);
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.push(0);
+        v.extend_from_slice(&[2, 2, 0x44, 0x01, 0]);
+    }
+    v.push(0x3b);
+    v
+}
+
+#[test]
+fn frames_are_counted_without_decoding() {
+    use sp_api_rust::modules::attachments::image::{count_frames, within_animation_cap};
+    assert_eq!(count_frames(&gif(10, 10, 7)), 7);
+    assert_eq!(count_frames(&gif(10, 10, 1)), 1);
+    assert_eq!(count_frames(&png(10, 10)), 1);
+    // A truncated GIF counts what it has; garbage is one frame.
+    assert!(count_frames(&gif(10, 10, 5)[..40]) >= 1);
+    assert_eq!(count_frames(b"not an image"), 1);
+    assert!(within_animation_cap(100, 100, 10, 100_000));
+    assert!(!within_animation_cap(100, 100, 11, 100_000));
+}
+
+#[laravel::test]
+async fn an_animation_over_the_frame_pixel_cap_is_refused_before_the_resizer() {
+    // 100x100 per frame, at most 50_000 pixels in total over all frames.
+    let e = env_with(&[("SP_ATTACHMENTS_MAX_ANIMATION_PIXELS", "50000")]);
+    let before = e.resizer.calls.lock().unwrap().len();
+    let big = e
+        .upload(
+            "u1",
+            "t1",
+            &[("w", "50")],
+            Some(("a.gif", "image/gif", gif(100, 100, 6))),
+        )
+        .await;
+    assert_eq!(big.status().as_u16(), 422, "{}", big.text());
+    assert_eq!(e.resizer.calls.lock().unwrap().len(), before);
+    let ok = e
+        .upload(
+            "u1",
+            "t1",
+            &[("w", "50")],
+            Some(("a.gif", "image/gif", gif(100, 100, 5))),
+        )
+        .await;
+    assert_eq!(ok.status().as_u16(), 200, "{}", ok.text());
+}
+
+// --- resize cosmetics -------------------------------------------------------------------
+
+#[laravel::test]
+async fn a_resized_response_names_the_transform_in_its_filename() {
+    let e = env_with(&[("SP_ATTACHMENTS_READ_RESIZING", "true")]);
+    let up = e
+        .upload(
+            "u1",
+            "t1",
+            &[],
+            Some(("photo.png", "image/png", png(800, 600))),
+        )
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    let res = e
+        .get(
+            &format!("{BASE}/{id}/view?w=100&h=80&format=jpg"),
+            "u1",
+            "t1",
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    let disposition = res.header("content-disposition").unwrap();
+    assert!(disposition.contains("photo-100x80.jpg"), "{disposition}");
+    // An untransformed response keeps the stored name.
+    let plain = e.get(&format!("{BASE}/{id}/view"), "u1", "t1").await;
+    assert!(
+        plain
+            .header("content-disposition")
+            .unwrap()
+            .contains("photo.png")
+    );
+}
+
+#[laravel::test]
+async fn read_resizing_bounds_are_clamped_to_sane_values() {
+    // min 0 is raised to 1 and a huge max is lowered to the hard ceiling (10000).
+    let e = env_with(&[
+        ("SP_ATTACHMENTS_READ_RESIZING", "true"),
+        ("SP_ATTACHMENTS_READ_RESIZING_MIN", "0"),
+        ("SP_ATTACHMENTS_READ_RESIZING_MAX", "4000000000"),
+    ]);
+    let up = e
+        .upload("u1", "t1", &[], Some(("a.png", "image/png", png(800, 600))))
+        .await;
+    let id = data(&up)["id"].as_str().unwrap().to_owned();
+    let view = format!("{BASE}/{id}/view");
+    assert_eq!(
+        e.get(&format!("{view}?w=0"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        422
+    );
+    assert_eq!(
+        e.get(&format!("{view}?w=1"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        e.get(&format!("{view}?w=10000"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        e.get(&format!("{view}?w=10001"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        422
+    );
+}
+
+// --- link ACL walk ------------------------------------------------------------------
+
+#[laravel::test]
+async fn reading_via_a_linked_record_works_with_many_unreadable_links() {
+    let e = env();
+    let id = e.upload_ok("adm", "t1", &[]).await;
+    // Links to a table the reader cannot read (forbidden by the host hook), then a readable one.
+    let n = e.note("t1", "u1").await;
+    for _ in 0..3 {
+        let opts = WriteOptions {
+            tenant_enabled: true,
+            tenant_id: Some("t1".into()),
+            ..WriteOptions::trusted()
+        };
+        e.records()
+            .await
+            .create(
+                "sp_attachment_links",
+                json!({"attachment_id": id, "record_id": "1", "record_type": "forbidden_table", "collection_name": "x"}),
+                &opts,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "u3", "t1")
+            .await
+            .status()
+            .as_u16(),
+        403
+    );
+    let res = e
+        .json_call(
+            "POST",
+            &format!("{BASE}/record/notes/{n}"),
+            "adm",
+            "t1",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "u3", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+#[laravel::test]
+async fn the_registered_tick_sweeps_expired_temp_attachments() {
+    let e = env();
+    let r = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "1")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text());
+    let keep = e.upload_ok("u1", "t1", &[]).await;
+    assert_eq!(e.storage.len(), 2);
+    // Nothing is due, then the minute passes and the named tick (not the helper) removes it.
+    e.app
+        .tick("sp-api-rust.clean-temp-attachments")
+        .await
+        .unwrap();
+    assert_eq!(e.storage.len(), 2);
+    e.advance(120);
+    e.app
+        .tick("sp-api-rust.clean-temp-attachments")
+        .await
+        .unwrap();
+    assert_eq!(e.storage.len(), 1);
+    assert_eq!(
+        e.get(&format!("{BASE}/{keep}/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
     );
 }
