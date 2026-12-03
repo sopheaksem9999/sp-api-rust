@@ -22,7 +22,11 @@
 //! - SQLite: stores date-times as text and compares text, so the bind is the text Laravel stores,
 //!   `YYYY-MM-DD HH:MM:SS`, with the fraction only when there is one (`.fff` when it is whole
 //!   milliseconds, else `.ffffff`, as laravel-rust writes a civil date-time). A SQLite store must
-//!   write `DateTime` columns in this UTC form for comparisons, sorting and paging to hold.
+//!   write `DateTime` columns in this UTC form for comparisons, sorting and paging to hold. It
+//!   compares text, so these writers break it unless normalized on write: PHP's `Y-m-d H:i:s.u`
+//!   (`.250000` is not the bound `.250`; zero fraction and millisecond shortening differ), and
+//!   laravel-rust's SQLite `Timestamp` writer (`...T...+00:00`: `T` sorts after the space).
+//!   Use [`format_for_dialect`] for every `DateTime` value a SQLite store writes.
 
 use laravel::time::civil::{Date, DateTime};
 use laravel::time::tz::TimeZone;
@@ -110,8 +114,9 @@ pub fn normalize_for(raw: &str, dialect: DbDialect) -> Option<String> {
 }
 
 /// The `YYYY-MM-DD` date a `date_*` filter value names: its first ten characters, which must be
-/// a real calendar date followed by nothing, `T` or a space (`DATE('...')` of a string ignores
-/// the time and offset). `None` otherwise.
+/// a real calendar date followed by nothing, or by `T` / a space and a valid time and offset
+/// (`DATE('...')` of a string ignores the time and offset, but junk after the date is rejected
+/// rather than silently dropped). `None` otherwise.
 pub fn date_prefix(raw: &str) -> Option<&str> {
     let date = raw.get(..10)?;
     let b = date.as_bytes();
@@ -120,7 +125,8 @@ pub fn date_prefix(raw: &str) -> Option<&str> {
         _ => c.is_ascii_digit(),
     });
     let rest_ok = raw.len() == 10 || matches!(raw.as_bytes()[10], b'T' | b't' | b' ');
-    (shape_ok && rest_ok && date.parse::<Date>().is_ok()).then_some(date)
+    let rest_parses = raw.len() == 10 || parse_instant(raw).is_some();
+    (shape_ok && rest_ok && rest_parses && date.parse::<Date>().is_ok()).then_some(date)
 }
 
 /// The current time as canonical text (the in-memory store's `created_at` / `updated_at` /
@@ -204,6 +210,11 @@ mod tests {
             "2026-02-30",
             "2026-00-10",
             "12/03/2026",
+            // Anything after the date must itself be a date-time: junk is not ignored.
+            "2026-01-02Tgarbage",
+            "2026-01-02T",
+            "2026-01-02 soon",
+            "2026-01-02T25:61:00Z",
         ] {
             assert_eq!(date_prefix(bad), None, "{bad}");
         }

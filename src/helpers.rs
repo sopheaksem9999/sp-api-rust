@@ -1,7 +1,7 @@
 use crate::auth::own_records::{OwnRecordsScope, OwnRecordsScopes};
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::aggregates::{
-    AggregateSpec, TrashedMode, compile_search, parse_aggregate, parse_trashed, trashed_clause,
+    AggregateSpec, SearchSpec, TrashedMode, parse_aggregate, parse_trashed, trashed_clause,
 };
 use crate::query::catalog::DbDialect;
 use crate::query::compiler::{BindValue, CompileContext, CompiledWhere, compile_where};
@@ -195,7 +195,7 @@ pub fn apply_request_filters_scoped(
         None => None,
     };
 
-    let search_where = compile_search(
+    let search_where = SearchSpec::compile_search_scoped(
         search_param,
         fts_param,
         schema,
@@ -203,6 +203,7 @@ pub fn apply_request_filters_scoped(
         dialect,
         tenant_enabled,
         tenant_id,
+        own_records,
     )?;
 
     let tenant_where = if tenant_enabled

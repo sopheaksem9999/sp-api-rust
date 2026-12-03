@@ -861,6 +861,8 @@ fn date_operators_validate_and_bind_the_date_on_every_dialect() {
         "date_lt.2026-02-30",
         "date_gte.12/03/2026",
         "not.date_eq.2026-12-3",
+        "date_eq.2026-12-03Tgarbage",
+        "date_gt.2026-12-03T",
     ] {
         for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
             let err = apply_request_filters(

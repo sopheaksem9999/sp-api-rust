@@ -42,6 +42,7 @@ use crate::query::compiler::{
 };
 use crate::query::cursor::{
     CursorPaginator, CursorQuery, CursorToken, column_type, cursor_value_bind, reads_backwards,
+    reject_forged_null,
 };
 use crate::query::datetime::{date_prefix, parse_instant};
 use crate::query::parser::{FilterCondition, FilterExpr, Quantifier};
@@ -716,6 +717,7 @@ fn validate_keyset_token(
             token.col
         )));
     }
+    reject_forged_null(token, cursor_column, schema)?;
     if cursor_column == pk {
         let pk_val = if token.val.is_null() {
             &token.id

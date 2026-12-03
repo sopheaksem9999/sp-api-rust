@@ -662,3 +662,134 @@ fn search_rejects_hidden_searchable_columns_with_422_without_naming_them() {
         .is_some()
     );
 }
+
+// ---------------------------------------------------------------------------
+// SPAPI-72: relation search applies the caller's own-records scopes, like relation filters do;
+// a relation searchable column cannot be checked for hidden columns without a registry, so it
+// fails closed.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn relation_search_applies_own_records_scope_of_the_target_table() {
+    use sp_api_rust::auth::own_records::{OwnRecordsScope, OwnRecordsScopes};
+
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+    let mut scopes = OwnRecordsScopes::default();
+    scopes.insert(OwnRecordsScope::new(
+        "customers",
+        "owner_id",
+        "u-1",
+        Some(ColumnType::String),
+    ));
+
+    for (dialect, search, s) in [
+        (DbDialect::Postgres, Some("acme"), None),
+        (DbDialect::Mysql, Some("acme"), None),
+        (DbDialect::Sqlite, Some("acme"), None),
+        (DbDialect::Postgres, None, Some("acme")),
+        (DbDialect::Sqlite, None, Some("acme")),
+    ] {
+        let compiled = SearchSpec::compile_search_scoped(
+            search,
+            s,
+            orders,
+            Some(&registry),
+            dialect,
+            true,
+            Some("t-1"),
+            Some(&scopes),
+        )
+        .expect("compiles")
+        .expect("some where");
+        let ctx = format!("{dialect:?} search={search:?} s={s:?}");
+        assert!(
+            compiled.sql.contains("_rel_customer.owner_id = "),
+            "{ctx}: relation search must be restricted to the caller's rows: {}",
+            compiled.sql
+        );
+        let tenant_at = compiled
+            .binds
+            .iter()
+            .position(|b| *b == BindValue::String("t-1".to_owned()))
+            .expect("tenant bind");
+        assert_eq!(
+            compiled.binds.get(tenant_at + 1),
+            Some(&BindValue::String("u-1".to_owned())),
+            "{ctx}: owner bind follows the tenant bind: {:?}",
+            compiled.binds
+        );
+
+        // Without scopes (unrestricted caller) nothing is added.
+        let plain = SearchSpec::compile_search(
+            search,
+            s,
+            orders,
+            Some(&registry),
+            dialect,
+            true,
+            Some("t-1"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!plain.sql.contains("owner_id"), "{ctx}");
+    }
+}
+
+#[test]
+fn list_with_own_records_scope_restricts_relation_search_via_apply_request_filters_scoped() {
+    use sp_api_rust::auth::own_records::{OwnRecordsScope, OwnRecordsScopes};
+    use sp_api_rust::helpers::apply_request_filters_scoped;
+
+    let registry = build_registry();
+    let orders = registry.get("orders").expect("orders schema");
+    let mut scopes = OwnRecordsScopes::default();
+    scopes.insert(OwnRecordsScope::new(
+        "customers",
+        "owner_id",
+        "u-1",
+        Some(ColumnType::String),
+    ));
+    let parsed = apply_request_filters_scoped(
+        &[("search", "acme")],
+        orders,
+        Some(&registry),
+        DbDialect::Sqlite,
+        5,
+        true,
+        Some("t-1"),
+        Some(&scopes),
+    )
+    .expect("parsed");
+    let sql = parsed.where_clause.expect("where").sql;
+    assert!(sql.contains("_rel_customer.owner_id = ?"), "{sql}");
+}
+
+#[test]
+fn relation_search_without_a_registry_fails_closed() {
+    // `team.invite_code` is hidden in `teams`, but with no registry that cannot be seen.
+    let registry = hidden_registry(&["status", "team.invite_code"]);
+    let staff = registry.get("staff").unwrap();
+    for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+        let err = SearchSpec::compile_search(Some("abc"), None, staff, None, dialect, false, None)
+            .expect_err("relation searchable column without a registry");
+        assert_eq!(err.status_code(), 422, "{dialect:?}");
+        assert!(!err.to_string().contains("invite_code"), "{err}");
+    }
+    // Direct searchable columns still compile without a registry.
+    let registry = hidden_registry(&["status"]);
+    let staff = registry.get("staff").unwrap();
+    assert!(
+        SearchSpec::compile_search(
+            Some("abc"),
+            None,
+            staff,
+            None,
+            DbDialect::Sqlite,
+            false,
+            None
+        )
+        .unwrap()
+        .is_some()
+    );
+}

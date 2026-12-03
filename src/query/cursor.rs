@@ -181,6 +181,7 @@ impl CursorPaginator {
                         tok.col
                     )));
                 }
+                reject_forged_null(tok, cursor_col, schema)?;
                 if cursor_col == pk {
                     let pk_val = if tok.val.is_null() { &tok.id } else { &tok.val };
                     let bind = cursor_value_bind(pk_val, column_type(schema, pk), dialect)?;
@@ -394,6 +395,29 @@ fn keyset_order_by(
     format!("{col_order}, {pk} {dir}")
 }
 
+/// A token that no list read could have issued: a `null` value for a `NOT NULL` cursor column
+/// (it would restart or truncate the list silently, as the NULL-aware `WHERE` is not emitted for
+/// such a column), or a `null` primary key. Forged: 422.
+#[allow(clippy::result_large_err)]
+pub(crate) fn reject_forged_null(
+    token: &CursorToken,
+    cursor_col: &str,
+    schema: &TableSchema,
+) -> Result<(), SpApiError> {
+    let pk = &schema.primary_key;
+    let forged_value = token.val.is_null()
+        && cursor_col != pk
+        && schema.columns.contains_key(cursor_col)
+        && !column_nullable(schema, cursor_col);
+    let no_key = token.id.is_null() && (cursor_col != pk || token.val.is_null());
+    if forged_value || no_key {
+        return Err(invalid_request(
+            "Invalid cursor token: cursor value is not valid for this column",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `column` may hold `NULL` (an undeclared column is assumed nullable).
 fn column_nullable(schema: &TableSchema, column: &str) -> bool {
     schema.columns.get(column).is_none_or(|c| c.nullable)
@@ -498,6 +522,9 @@ pub fn parse_cursor_params(
 
     let cursor_column = resolve_cursor_column(params, sort, schema)?;
     let cursor = parse_cursor_token(params, &cursor_column)?;
+    if let Some(token) = &cursor {
+        reject_forged_null(token, &cursor_column, schema)?;
+    }
     let direction = parse_direction(params)?;
     let per_page = parse_per_page(params, opts)?;
     let include_total = resolve_include_total(params, opts)?;

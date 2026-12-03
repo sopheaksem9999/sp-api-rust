@@ -1,3 +1,4 @@
+use crate::auth::own_records::OwnRecordsScopes;
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::DbDialect;
 use crate::query::compiler::{BindValue, CompiledWhere};
@@ -296,12 +297,39 @@ impl SearchSpec {
             dialect,
             tenant_enabled,
             tenant_id,
+            None,
+        )
+    }
+
+    /// [`Self::compile_search`] for a caller with own-records restrictions: a search through a
+    /// relation into a restricted table only matches that table's rows the caller can read, as a
+    /// relation filter does (a user must not learn about, or match on, records they cannot see).
+    #[allow(clippy::result_large_err, clippy::too_many_arguments)]
+    pub fn compile_search_scoped(
+        search: Option<&str>,
+        s: Option<&str>,
+        schema: &TableSchema,
+        registry: Option<&TableRegistry>,
+        dialect: DbDialect,
+        tenant_enabled: bool,
+        tenant_id: Option<&str>,
+        own_records: Option<&OwnRecordsScopes>,
+    ) -> Result<Option<CompiledWhere>, SpApiError> {
+        compile_search(
+            search,
+            s,
+            schema,
+            registry,
+            dialect,
+            tenant_enabled,
+            tenant_id,
+            own_records,
         )
     }
 }
 
 /// Compile `search` and/or `s` into a parameterized [`CompiledWhere`] predicate.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 pub fn compile_search(
     search: Option<&str>,
     s: Option<&str>,
@@ -310,6 +338,7 @@ pub fn compile_search(
     dialect: DbDialect,
     tenant_enabled: bool,
     tenant_id: Option<&str>,
+    own_records: Option<&OwnRecordsScopes>,
 ) -> Result<Option<CompiledWhere>, SpApiError> {
     let search_term = search.map(str::trim).filter(|v| !v.is_empty());
     let fts_term = s.map(str::trim).filter(|v| !v.is_empty());
@@ -337,6 +366,7 @@ pub fn compile_search(
             dialect,
             tenant_enabled,
             tenant_id,
+            own_records,
             &mut binds,
         )?);
     }
@@ -349,6 +379,7 @@ pub fn compile_search(
                 registry,
                 tenant_enabled,
                 tenant_id,
+                own_records,
                 &mut binds,
             )?,
             DbDialect::Mysql | DbDialect::Sqlite => compile_like_search(
@@ -358,6 +389,7 @@ pub fn compile_search(
                 dialect,
                 tenant_enabled,
                 tenant_id,
+                own_records,
                 &mut binds,
             )?,
         };
@@ -381,6 +413,14 @@ fn ensure_searchable_columns_visible(
     schema: &TableSchema,
     registry: Option<&TableRegistry>,
 ) -> Result<(), SpApiError> {
+    // A relation column's visibility is the target table's: without a registry it cannot be
+    // checked, so a relation searchable column fails closed (as an unreadable one would).
+    if registry.is_none() && schema.searchable.iter().any(|spec| spec.contains('.')) {
+        return Err(invalid_request(format!(
+            "Search is not available on table `{}`: a relation searchable column cannot be verified without a table registry",
+            schema.name
+        )));
+    }
     let hidden = schema
         .searchable
         .iter()
@@ -401,7 +441,7 @@ fn ensure_searchable_columns_visible(
     Ok(())
 }
 
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn compile_like_search(
     term: &str,
     schema: &TableSchema,
@@ -409,6 +449,7 @@ fn compile_like_search(
     dialect: DbDialect,
     tenant_enabled: bool,
     tenant_id: Option<&str>,
+    own_records: Option<&OwnRecordsScopes>,
     binds: &mut Vec<BindValue>,
 ) -> Result<String, SpApiError> {
     let pattern = format!("%{term}%");
@@ -423,6 +464,7 @@ fn compile_like_search(
                 registry,
                 tenant_enabled,
                 tenant_id,
+                own_records,
                 |qualified_col, binds| {
                     let placeholder = push_bind(binds, BindValue::String(pattern.clone()), dialect);
                     format_like_pred(qualified_col, &placeholder, dialect)
@@ -447,6 +489,7 @@ fn compile_postgres_fts(
     registry: Option<&TableRegistry>,
     tenant_enabled: bool,
     tenant_id: Option<&str>,
+    own_records: Option<&OwnRecordsScopes>,
     binds: &mut Vec<BindValue>,
 ) -> Result<String, SpApiError> {
     let mut direct_cols = Vec::new();
@@ -486,6 +529,7 @@ fn compile_postgres_fts(
             registry,
             tenant_enabled,
             tenant_id,
+            own_records,
             |qualified_col, binds| {
                 let placeholder = push_bind(
                     binds,
@@ -513,6 +557,7 @@ fn compile_relation_search<F>(
     registry: Option<&TableRegistry>,
     tenant_enabled: bool,
     tenant_id: Option<&str>,
+    own_records: Option<&OwnRecordsScopes>,
     build_inner_pred: F,
     binds: &mut Vec<BindValue>,
     dialect: DbDialect,
@@ -580,6 +625,13 @@ where
     {
         let placeholder = push_bind(binds, BindValue::String(tid.to_owned()), dialect);
         clauses.push(format!("{rel_alias}.{target_tenant_col} = {placeholder}"));
+    }
+
+    // The same own-records restriction a relation filter applies: the search must not match
+    // (or reveal) records through a related row the caller cannot read.
+    if let Some(scope) = own_records.and_then(|scopes| scopes.get(&rel.target_table)) {
+        let placeholder = push_bind(binds, scope.bind_value(), dialect);
+        clauses.push(format!("{rel_alias}.{} = {placeholder}", scope.column));
     }
 
     Ok(format!(

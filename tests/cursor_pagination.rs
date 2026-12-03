@@ -1160,3 +1160,134 @@ fn in_memory_walk_over_null_cursor_values_sees_every_row_once() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// SPAPI-72: a forged NULL cursor on a NOT NULL column is rejected, not read as "restart".
+// ---------------------------------------------------------------------------
+
+#[test]
+fn null_cursor_value_on_a_not_null_column_is_422_everywhere() {
+    use sp_api_rust::query::memory_eval::apply_keyset;
+
+    let schema = nullable_schema();
+    for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+        for direction in [CursorDirection::Next, CursorDirection::Prev] {
+            let q = keyset_query("code", serde_json::Value::Null, 3, direction);
+            let err = CursorPaginator::compile_keyset(
+                &q,
+                &sort_by("code", SortOrder::Asc),
+                &schema,
+                dialect,
+            )
+            .expect_err("NULL on a NOT NULL column is forged");
+            assert_eq!(err.status_code(), 422, "{dialect:?} {direction:?}");
+            assert_eq!(err.error_code(), HttpErrorCode::InvalidRequest);
+            assert!(err.to_string().contains("Invalid cursor token"), "{err}");
+        }
+    }
+    // The in-memory store refuses it too.
+    let q = keyset_query("code", serde_json::Value::Null, 3, CursorDirection::Next);
+    let err = apply_keyset(vec![], &q, &sort_by("code", SortOrder::Asc), &schema).unwrap_err();
+    assert_eq!(err.status_code(), 422);
+
+    // A null primary key in the token is forged for any column.
+    let mut q = keyset_query("amount", json!(1), 3, CursorDirection::Next);
+    q.cursor.as_mut().unwrap().id = serde_json::Value::Null;
+    let err = CursorPaginator::compile_keyset(
+        &q,
+        &sort_by("amount", SortOrder::Asc),
+        &schema,
+        DbDialect::Sqlite,
+    )
+    .unwrap_err();
+    assert_eq!(err.status_code(), 422);
+
+    // A NULL value on a nullable column stays valid.
+    let q = keyset_query("amount", serde_json::Value::Null, 3, CursorDirection::Next);
+    assert!(
+        CursorPaginator::compile_keyset(
+            &q,
+            &sort_by("amount", SortOrder::Asc),
+            &schema,
+            DbDialect::Sqlite,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn parse_cursor_params_rejects_a_forged_null_token_on_a_not_null_column() {
+    use sp_api_rust::query::cursor::{CursorOptions, parse_cursor_params};
+
+    let schema = nullable_schema();
+    let token = CursorToken {
+        col: "code".to_owned(),
+        val: serde_json::Value::Null,
+        id: json!(3),
+    }
+    .encode()
+    .unwrap();
+    let err = parse_cursor_params(
+        &[("cursor_column", "code"), ("cursor", token.as_str())],
+        &sort_by("code", SortOrder::Asc),
+        &schema,
+        &CursorOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.status_code(), 422);
+}
+
+/// A schema may declare the cursor column NOT NULL (the usual `created_at` with a default) so
+/// the compiler emits the plain `(created_at, id)` order and keyset: no `IS NULL` / `NULLS`
+/// clause, so a `(created_at, id)` index serves the query on every dialect.
+#[test]
+fn not_null_cursor_column_compiles_index_friendly_order_and_keyset() {
+    let schema = TableSchema::new("events")
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("created_at", ColumnType::DateTime).nullable(false));
+    for dialect in [DbDialect::Postgres, DbDialect::Mysql, DbDialect::Sqlite] {
+        for (order, dir) in [(SortOrder::Desc, "DESC"), (SortOrder::Asc, "ASC")] {
+            let q = keyset_query(
+                "created_at",
+                json!("2026-12-03T10:00:00.000000Z"),
+                3,
+                CursorDirection::Next,
+            );
+            let plan = CursorPaginator::compile_keyset(
+                &q,
+                &sort_by("created_at", order),
+                &schema,
+                dialect,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.order_by,
+                format!("created_at {dir}, id {dir}"),
+                "{dialect:?}"
+            );
+            let sql = plan.where_clause.unwrap().sql;
+            assert!(!sql.contains("IS NULL"), "{dialect:?}: {sql}");
+        }
+    }
+    // The nullable default keeps the NULL-aware shapes (documented cost: no index use on MySQL).
+    let nullable = TableSchema::new("events")
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("created_at", ColumnType::DateTime));
+    let q = keyset_query(
+        "created_at",
+        serde_json::Value::Null,
+        3,
+        CursorDirection::Next,
+    );
+    let plan = CursorPaginator::compile_keyset(
+        &q,
+        &sort_by("created_at", SortOrder::Desc),
+        &nullable,
+        DbDialect::Mysql,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.order_by,
+        "created_at IS NULL DESC, created_at DESC, id DESC"
+    );
+}
