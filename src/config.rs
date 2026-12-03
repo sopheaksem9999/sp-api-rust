@@ -161,6 +161,13 @@ pub struct SpWebhooksConfig {
     /// (Rust-only; PHP stores it whole).
     #[env("SP_WEBHOOKS_RESPONSE_BODY_MAX", default = 2_048)]
     pub response_body_max_bytes: u64,
+    /// Most endpoints one event fans out to (Rust-only bound; the rest are counted as
+    /// dropped). `0` means no limit.
+    #[env("SP_WEBHOOKS_MAX_ENDPOINTS_PER_EVENT", default = 50)]
+    pub max_endpoints_per_event: u64,
+    /// Webhook fan-out batches processed at once per process (Rust-only bound).
+    #[env("SP_WEBHOOKS_MAX_CONCURRENCY", default = 8)]
+    pub max_concurrency: u64,
 }
 
 #[derive(Debug, Clone, Section)]

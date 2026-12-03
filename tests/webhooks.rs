@@ -1280,3 +1280,311 @@ async fn real_sender_posts_the_body_pins_addresses_never_follows_redirects_and_b
 
 #[allow(dead_code)]
 fn _unused(_: &Harness) {}
+
+// ---------------------------------------------------------------------------
+// Review round 1
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn c1_trailing_dot_hosts_are_refused_and_url_host_always_equals_the_pinned_name() {
+    let resolver = StaticResolver::new();
+    resolver.set("rebind.example.com", &["93.184.216.34"]);
+    resolver.set("xn--bcher-kva.example", &["93.184.216.34"]);
+    let v = UrlSecurityValidator::new(false).with_resolver(Arc::new(resolver));
+    for bad in [
+        "http://rebind.example.com./x",
+        "https://REBIND.Example.COM.:8443/x",
+        "http://rebind.example.com../",
+    ] {
+        assert!(v.check_static(bad).is_err(), "{bad}");
+        assert!(v.validate(bad).await.is_err(), "{bad}");
+    }
+    for ok in [
+        "https://Rebind.EXAMPLE.com/x",
+        "https://b\u{fc}cher.example/x",
+    ] {
+        let target = v.validate(ok).await.unwrap();
+        assert_eq!(target.url.host_str(), Some(target.host.as_str()), "{ok}");
+        assert_eq!(target.host, target.host.to_ascii_lowercase());
+    }
+}
+
+/// A tiny keep-alive HTTP server: records every raw request and counts connections.
+async fn raw_server() -> (
+    u16,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen_srv, conns_srv) = (seen.clone(), conns.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            conns_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let seen = seen_srv.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, seen, conns)
+}
+
+fn pinned_request(
+    url: &str,
+    host: &str,
+    port: u16,
+    addr: &str,
+) -> sp_api_rust::modules::webhooks::WebhookRequest {
+    sp_api_rust::modules::webhooks::WebhookRequest {
+        target: sp_api_rust::security::ValidatedTarget {
+            url: url.parse().unwrap(),
+            host: host.into(),
+            port,
+            addrs: vec![format!("{addr}:{port}").parse().unwrap()],
+        },
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Webhook-Event".into(), "notes.created".into()),
+        ],
+        body: b"{}".to_vec(),
+        timeout: Duration::from_secs(5),
+        max_response_bytes: 100,
+    }
+}
+
+#[laravel::test(app = plain_app)]
+async fn c1_sender_fails_closed_when_the_url_host_is_not_the_pinned_name(_app: Application) {
+    use sp_api_rust::modules::webhooks::{ReqwestWebhookSender, WebhookSender};
+    let (port, seen, _) = raw_server().await;
+    let sender = ReqwestWebhookSender;
+    // Trailing dot / different case / different name: never reach the server, never re-resolve.
+    for url in [
+        format!("http://pinned.invalid.:{port}/x"),
+        format!("http://other.invalid:{port}/x"),
+    ] {
+        let res = sender
+            .send(pinned_request(&url, "pinned.invalid", port, "127.0.0.1"))
+            .await;
+        assert!(res.is_err(), "{url}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    let ok = sender
+        .send(pinned_request(
+            &format!("http://PINNED.invalid:{port}/x"),
+            "pinned.invalid",
+            port,
+            "127.0.0.1",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200);
+}
+
+#[laravel::test(app = plain_app)]
+async fn i4_pins_are_not_reused_across_sends_and_content_type_is_not_duplicated(_app: Application) {
+    use sp_api_rust::modules::webhooks::{ReqwestWebhookSender, WebhookSender};
+    let (port, seen, _) = raw_server().await;
+    let sender = ReqwestWebhookSender;
+    let url = format!("http://pinned.invalid:{port}/x");
+    sender
+        .send(pinned_request(&url, "pinned.invalid", port, "127.0.0.1"))
+        .await
+        .unwrap();
+    // Same name and port, now pinned elsewhere: a pooled connection to the first pin must not
+    // answer it.
+    let second = sender
+        .send(pinned_request(&url, "pinned.invalid", port, "127.0.0.2"))
+        .await;
+    assert!(
+        second.is_err(),
+        "second send reused a stale pin or connection"
+    );
+    let log = seen.lock().unwrap().clone();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[0].to_lowercase().matches("content-type:").count(),
+        1,
+        "{}",
+        log[0]
+    );
+}
+
+#[tokio::test]
+async fn minor_event_records_of_webhook_tables_never_carry_the_secret() {
+    use sp_api_rust::triggers::RecordEvent;
+    let events = Arc::new(std::sync::Mutex::new(Vec::<RecordEvent>::new()));
+    let sink = events.clone();
+    let h = harness();
+    let service = h.service.clone().with_event_sink(Arc::new(move |e| {
+        sink.lock().unwrap().push(e);
+    }));
+    let id = service
+        .create(
+            SP_WEBHOOK_ENDPOINTS,
+            json!({"name": "n", "url": "https://hooks.example.com/x", "secret": SECRET}),
+            &opts("t1"),
+        )
+        .await
+        .unwrap()["id"]
+        .clone();
+    service
+        .patch(
+            SP_WEBHOOK_ENDPOINTS,
+            &id,
+            json!({"secret": "another-secret-value"}),
+            &opts("t1"),
+            None,
+        )
+        .await
+        .unwrap();
+    let wire = serde_json::to_string(&*events.lock().unwrap()).unwrap();
+    assert!(!events.lock().unwrap().is_empty());
+    assert!(
+        !wire.contains(SECRET) && !wire.contains("another-secret-value"),
+        "{wire}"
+    );
+}
+
+#[laravel::test]
+async fn i1_editing_endpoints_and_subscriptions_needs_read_access_to_every_table() {
+    let app = http_app(InMemoryWebhookQueue::new(), FakeWebhookSender::new());
+    let ep = post(
+        &app,
+        "/api/v1/sp_webhook_endpoints",
+        Some("h1"),
+        "t1",
+        json!({"name": "n", "url": "https://hooks.example.com/in", "secret": SECRET}),
+    )
+    .await
+    .json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sub = post(
+        &app,
+        "/api/v1/sp_webhook_subscriptions",
+        Some("h1"),
+        "t1",
+        json!({"endpoint_id": ep, "table_name": "notes", "event": "*"}),
+    )
+    .await
+    .json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let patch = |path: String, who: &'static str, body: Value| {
+        let app = &app;
+        async move {
+            app.patch(path)
+                .header("X-Tenant-ID", "t1")
+                .header("X-Test-Principal", who)
+                .json(body)
+                .await
+        }
+    };
+    let ep_path = format!("/api/v1/sp_webhook_endpoints/{ep}");
+    let sub_path = format!("/api/v1/sp_webhook_subscriptions/{sub}");
+    // n1 holds update:webhook but cannot read notes: no redirecting of feeds.
+    for (path, body) in [
+        (
+            ep_path.clone(),
+            json!({"url": "https://evil.example.com/steal"}),
+        ),
+        (sub_path.clone(), json!({"endpoint_id": ep})),
+        (sub_path.clone(), json!({"event": "created"})),
+        (sub_path.clone(), json!({"table_name": "tasks"})),
+    ] {
+        let res = patch(path.clone(), "n1", body).await;
+        assert_eq!(res.status().as_u16(), 403, "{path}");
+        assert_eq!(res.json()["error_code"], 10008);
+    }
+    // Harmless edits stay allowed; a caller with read access may do everything.
+    assert_eq!(
+        patch(ep_path.clone(), "n1", json!({"name": "renamed"}))
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        patch(
+            ep_path.clone(),
+            "h1",
+            json!({"url": "https://hooks.example.com/new"})
+        )
+        .await
+        .status()
+        .as_u16(),
+        200
+    );
+    assert_eq!(
+        patch(sub_path, "h1", json!({"event": "created"}))
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn i3_bulk_of_100_rows_is_one_task_with_one_lookup_and_endpoints_are_capped() {
+    use sp_api_rust::crud::service::BatchOp;
+    let h = harness_with(WebhookSettings {
+        enabled: true,
+        max_endpoints_per_event: 50,
+        ..WebhookSettings::default()
+    });
+    let ep = endpoint(&h, "t1", "https://hooks.example.com/in").await;
+    subscribe(&h, "t1", &ep, "notes", "created").await;
+    settle().await;
+    h.queue.take_jobs();
+    let ops = (0..100)
+        .map(|i| BatchOp::Create(json!({"title": format!("n{i}")})))
+        .collect();
+    h.service
+        .batch("notes", ops, &opts("t1"), |_, _| None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(h.queue.jobs().len(), 100);
+    assert_eq!(
+        h.trigger.matching_lookups(),
+        1,
+        "grouped by table/action/tenant"
+    );
+
+    // 60 more endpoints on `notes.updated`: capped at 50 per event, the rest counted.
+    for i in 0..60 {
+        let e = endpoint(&h, "t1", &format!("https://hooks.example.com/{i}")).await;
+        subscribe(&h, "t1", &e, "notes", "updated").await;
+    }
+    settle().await;
+    h.queue.take_jobs();
+    h.service
+        .update("notes", &json!(1), json!({"title": "z"}), &opts("t1"), None)
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.queue.jobs().len(), 50);
+    assert_eq!(h.trigger.dropped_count(), 10);
+}

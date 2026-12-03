@@ -2670,6 +2670,11 @@ impl<S: RecordStore> RecordService<S> {
     /// skip the invalidation or the sink. A failing or panicking invalidation never stops the
     /// sink.
     async fn emit_events(&self, events: Vec<RecordEvent>, opts: &WriteOptions) {
+        #[cfg(feature = "webhooks")]
+        let events: Vec<RecordEvent> = events
+            .into_iter()
+            .map(|event| crate::modules::webhooks::redact_event(event, &self.registry))
+            .collect();
         #[cfg(feature = "audit")]
         let audit = self.audit.clone().map(|observer| {
             (

@@ -74,8 +74,6 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// PHP `$backoff` (1, 5 and 10 minutes; the last is never used because the third failure
 /// ends the job, as in PHP).
 pub const BACKOFF_SECONDS: [u64; 3] = [60, 300, 600];
-/// Subscriptions read per event (a hard bound on the fan-out of one write).
-const MAX_SUBSCRIPTIONS: usize = 1000;
 /// Longest a queue may take to accept one job; the write has long returned.
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Events a subscription may name (PHP triggers: create, update, delete).
@@ -140,6 +138,9 @@ pub struct WebhookSettings {
     pub allow_private_ips: bool,
     pub timeout: Duration,
     pub response_body_max_bytes: usize,
+    /// `0` means no limit.
+    pub max_endpoints_per_event: usize,
+    pub max_concurrency: usize,
 }
 
 impl Default for WebhookSettings {
@@ -159,6 +160,9 @@ impl WebhookSettings {
             timeout: Duration::from_secs(config.timeout_seconds.max(1)),
             response_body_max_bytes: usize::try_from(config.response_body_max_bytes)
                 .unwrap_or(usize::MAX),
+            max_endpoints_per_event: usize::try_from(config.max_endpoints_per_event)
+                .unwrap_or(usize::MAX),
+            max_concurrency: usize::try_from(config.max_concurrency).unwrap_or(8).max(1),
         }
     }
 }
@@ -449,8 +453,21 @@ impl WebhookSender for ReqwestWebhookSender {
             use laravel::http::client::reqwest::redirect::Policy;
             use laravel::http::client::{Client, reqwest};
 
-            let host = request.target.host.clone();
-            let addrs = request.target.addrs.clone();
+            // The URL host must be exactly the validated name (or address): anything else
+            // (a trailing dot, another case-folded form) would miss the pin.
+            let consistent = match request.target.url.host() {
+                Some(url::Host::Domain(name)) => name == request.target.host,
+                Some(url::Host::Ipv4(ip)) => request.target.addrs.iter().all(|a| a.ip() == ip),
+                Some(url::Host::Ipv6(ip)) => request.target.addrs.iter().all(|a| a.ip() == ip),
+                None => false,
+            };
+            if !consistent || request.target.addrs.is_empty() {
+                return Err(SendError::Other);
+            }
+            let resolver = Arc::new(PinnedResolver {
+                host: request.target.host.clone(),
+                addrs: request.target.addrs.clone(),
+            });
             let mut pending = Client::new()
                 .post(request.target.url.as_str())
                 .timeout(request.timeout)
@@ -458,10 +475,15 @@ impl WebhookSender for ReqwestWebhookSender {
                     transport
                         .redirect(Policy::none())
                         .no_proxy()
-                        .resolve_to_addrs(&host, &addrs)
+                        // A connection is only ever used for the pin it was opened for.
+                        .pool_max_idle_per_host(0)
+                        .dns_resolver(resolver.clone())
                 });
             for (name, value) in &request.headers {
-                pending = pending.header(name, value);
+                // `body` sets Content-Type itself.
+                if !name.eq_ignore_ascii_case("content-type") {
+                    pending = pending.header(name, value);
+                }
             }
             let content_type = request
                 .header("content-type")
@@ -494,6 +516,30 @@ impl WebhookSender for ReqwestWebhookSender {
                 status,
                 body: String::from_utf8_lossy(&body).into_owned(),
             })
+        })
+    }
+}
+
+/// Answers only the pinned host name, with the validated addresses; any other name (the
+/// connect-time re-resolution a rebinding attacker needs) fails closed.
+struct PinnedResolver {
+    host: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl laravel::http::client::reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(
+        &self,
+        name: laravel::http::client::reqwest::dns::Name,
+    ) -> laravel::http::client::reqwest::dns::Resolving {
+        let allowed = name.as_str().eq_ignore_ascii_case(&self.host);
+        let addrs = self.addrs.clone();
+        Box::pin(async move {
+            if allowed {
+                Ok(Box::new(addrs.into_iter()) as laravel::http::client::reqwest::dns::Addrs)
+            } else {
+                Err("host is not pinned".into())
+            }
         })
     }
 }
@@ -694,7 +740,26 @@ struct TriggerInner<S: RecordStore> {
     log: DeliveryLog<S>,
     reader: RecordService<S>,
     failures: AtomicUsize,
+    /// Deliveries not made because a bound was hit (endpoint cap, batch cap, backlog cap).
+    dropped: AtomicUsize,
+    /// Subscription lookups made (one per table / action / tenant group of a batch).
+    lookups: AtomicUsize,
+    /// Fan-out batches in flight or waiting.
+    pending: AtomicUsize,
+    permits: tokio::sync::Semaphore,
 }
+
+/// Batches (observer calls) that may wait for a permit; beyond it new ones are dropped and
+/// counted instead of piling up tasks.
+const MAX_PENDING_BATCHES: usize = 1000;
+/// Deliveries one batch may create (a bulk write of N rows x M endpoints).
+const MAX_DELIVERIES_PER_BATCH: usize = 5000;
+/// Subscription rows read per event (paged); beyond it the rest is dropped and counted.
+const MAX_SUBSCRIPTION_ROWS: usize = 10_000;
+const SUBSCRIPTION_PAGE: &str = "500";
+
+type GroupKey = (String, &'static str, Option<String>);
+type GroupCache = std::collections::BTreeMap<GroupKey, Option<Vec<String>>>;
 
 /// PHP `WebhookTrigger`: matches subscriptions and queues a [`DispatchWebhookJob`] per
 /// matching endpoint for every committed create / update / delete.
@@ -723,6 +788,7 @@ impl<S: RecordStore + Clone + 'static> WebhookTrigger<S> {
         queue: Arc<dyn WebhookQueue>,
     ) -> Self {
         let reader = RecordService::new(store.clone(), registry.clone());
+        let permits = settings.max_concurrency.max(1);
         Self {
             inner: Arc::new(TriggerInner {
                 log: DeliveryLog {
@@ -734,6 +800,10 @@ impl<S: RecordStore + Clone + 'static> WebhookTrigger<S> {
                 queue,
                 reader,
                 failures: AtomicUsize::new(0),
+                dropped: AtomicUsize::new(0),
+                lookups: AtomicUsize::new(0),
+                pending: AtomicUsize::new(0),
+                permits: tokio::sync::Semaphore::new(permits),
             }),
         }
     }
@@ -741,6 +811,16 @@ impl<S: RecordStore + Clone + 'static> WebhookTrigger<S> {
     /// Events that could not be fanned out (a failure never reaches the write).
     pub fn failure_count(&self) -> usize {
         self.inner.failures.load(Ordering::SeqCst)
+    }
+
+    /// Deliveries skipped because a bound was hit.
+    pub fn dropped_count(&self) -> usize {
+        self.inner.dropped.load(Ordering::SeqCst)
+    }
+
+    /// Subscription lookups made so far.
+    pub fn matching_lookups(&self) -> usize {
+        self.inner.lookups.load(Ordering::SeqCst)
     }
 }
 
@@ -758,25 +838,60 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
         payload
     }
 
-    async fn scan(
+    /// Every row of `table` matching `params` for `tenant`, paged (a tenantless event reads
+    /// only rows with no tenant). `None` when the read failed.
+    async fn scan_all(
         &self,
         table: &str,
         params: &[(&str, &str)],
         tenant: Option<&str>,
-    ) -> Result<Vec<Value>, SpApiError> {
+    ) -> Option<Vec<Value>> {
+        let schema = self.registry.get(table).ok()?;
         let opts = WriteOptions {
             tenant_enabled: tenant.is_some(),
             tenant_id: tenant.map(str::to_owned),
             ..WriteOptions::trusted()
         };
-        Ok(self
-            .reader
-            .list(table, params, &opts, &ListOptions::default())
-            .await?
-            .rows)
+        let mut rows: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query: Vec<(&str, &str)> = params.to_vec();
+            query.push(("per_page", SUBSCRIPTION_PAGE));
+            query.push(("total", "false"));
+            if let (None, Some(column)) = (tenant, schema.tenant_column.as_deref()) {
+                query.push((column, "is.null"));
+            }
+            if let Some(cursor) = &cursor {
+                query.push(("cursor", cursor.as_str()));
+            }
+            let page = self
+                .reader
+                .list(table, &query, &opts, &ListOptions::default())
+                .await
+                .ok()?;
+            rows.extend(page.rows);
+            if rows.len() >= MAX_SUBSCRIPTION_ROWS {
+                rows.truncate(MAX_SUBSCRIPTION_ROWS);
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                break;
+            }
+            match page.meta.next_cursor {
+                Some(next) if !next.is_empty() && Some(&next) != cursor.as_ref() => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Some(rows)
     }
 
-    async fn handle_event(&self, event: &RecordEvent, ctx_tenant: Option<&str>) {
+    async fn handle_event(
+        &self,
+        event: &RecordEvent,
+        ctx_tenant: Option<&str>,
+        cache: &mut GroupCache,
+        batch_deliveries: &mut usize,
+    ) {
         let (table, record, event_tenant, action) = match event {
             RecordEvent::RecordCreated {
                 table,
@@ -815,21 +930,38 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
             .clone()
             .or_else(|| ctx_tenant.map(str::to_owned))
             .or_else(|| tenant_of(record, schema));
-        let Some(endpoints) = self
-            .matching_endpoints(table, action, tenant.as_deref())
-            .await
-        else {
+        let key: GroupKey = (table.clone(), action, tenant.clone());
+        if !cache.contains_key(&key) {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            let found = self
+                .matching_endpoints(table, action, tenant.as_deref())
+                .await;
+            cache.insert(key.clone(), found);
+        }
+        let Some(Some(endpoints)) = cache.get(&key) else {
             self.failures.fetch_add(1, Ordering::SeqCst);
             return;
         };
         if endpoints.is_empty() {
             return;
         }
+        let cap = self.settings.max_endpoints_per_event;
+        let mut endpoints = endpoints.clone();
+        if cap > 0 && endpoints.len() > cap {
+            self.dropped
+                .fetch_add(endpoints.len() - cap, Ordering::SeqCst);
+            endpoints.truncate(cap);
+        }
         let payload = self.payload(record, schema);
         let name = format!("{table}.{action}");
         let size = serde_json::to_vec(&payload).map_or(usize::MAX, |b| b.len());
         let max = self.settings.max_payload_bytes;
         for endpoint_id in endpoints {
+            if *batch_deliveries >= MAX_DELIVERIES_PER_BATCH {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
+            *batch_deliveries += 1;
             if max > 0 && size > max {
                 let logged = self
                     .log
@@ -918,20 +1050,16 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
         let subs_schema = self.registry.get(SP_WEBHOOK_SUBSCRIPTIONS).ok()?;
         let table_filter = format!("in.({table},*)");
         let event_filter = format!("in.({action},*)");
-        let per_page = MAX_SUBSCRIPTIONS.to_string();
         let subs = self
-            .scan(
+            .scan_all(
                 SP_WEBHOOK_SUBSCRIPTIONS,
                 &[
                     ("table_name", table_filter.as_str()),
                     ("event", event_filter.as_str()),
-                    ("per_page", per_page.as_str()),
-                    ("total", "false"),
                 ],
                 tenant,
             )
-            .await
-            .ok()?;
+            .await?;
         let mut ids: BTreeSet<String> = BTreeSet::new();
         for sub in &subs {
             // Defence in depth over the query: exact match and exact tenant (a row of no
@@ -978,17 +1106,30 @@ impl<S: RecordStore + Clone + 'static> WebhookObserver for WebhookTrigger<S> {
             if !inner.settings.enabled {
                 return;
             }
+            // Bounded backlog: a flood of writes cannot pile up unbounded tasks.
+            if inner.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_BATCHES {
+                inner.pending.fetch_sub(1, Ordering::SeqCst);
+                inner.dropped.fetch_add(events.len(), Ordering::SeqCst);
+                return;
+            }
+            let permit = inner.permits.acquire().await;
+            let mut cache = GroupCache::new();
+            let mut deliveries = 0usize;
             for event in events {
                 let worker = inner.clone();
                 let tenant = tenant.clone();
-                let outcome = CatchUnwind(Box::pin(async move {
-                    worker.handle_event(&event, tenant.as_deref()).await;
+                let outcome = CatchUnwind(Box::pin(async {
+                    worker
+                        .handle_event(&event, tenant.as_deref(), &mut cache, &mut deliveries)
+                        .await;
                 }))
                 .await;
                 if outcome.is_err() {
                     inner.failures.fetch_add(1, Ordering::SeqCst);
                 }
             }
+            drop(permit);
+            inner.pending.fetch_sub(1, Ordering::SeqCst);
         })
     }
 }
@@ -1223,7 +1364,7 @@ impl WebhookGuard for WebhookWriteGuard {
     fn check<'a>(&'a self, ctx: GuardContext<'a>) -> BoxFuture<'a, Result<(), SpApiError>> {
         Box::pin(async move {
             match ctx.schema.name.as_str() {
-                SP_WEBHOOK_ENDPOINTS => self.check_endpoint(ctx),
+                SP_WEBHOOK_ENDPOINTS => self.check_endpoint(ctx).await,
                 SP_WEBHOOK_SUBSCRIPTIONS => Self::check_subscription(ctx).await,
                 _ => Ok(()),
             }
@@ -1232,9 +1373,17 @@ impl WebhookGuard for WebhookWriteGuard {
 }
 
 impl WebhookWriteGuard {
-    fn check_endpoint(&self, ctx: GuardContext<'_>) -> Result<(), SpApiError> {
+    async fn check_endpoint(&self, ctx: GuardContext<'_>) -> Result<(), SpApiError> {
         if ctx.action == WriteAction::Upsert {
             return Err(crate::auth::resource_not_available());
+        }
+        // Re-pointing an endpoint redirects every feed subscribed to it: only a caller who
+        // could read every table may do that.
+        if matches!(ctx.action, WriteAction::Update | WriteAction::Patch)
+            && ctx.data.contains_key("url")
+            && ctx.opts.enforce_access
+        {
+            require_read_all(&ctx).await?;
         }
         if let Some(url) = ctx.data.get("url") {
             let url = url
@@ -1264,6 +1413,13 @@ impl WebhookWriteGuard {
         if ctx.action == WriteAction::Upsert {
             return Err(crate::auth::resource_not_available());
         }
+        // Editing an existing subscription (event, table or endpoint) changes what some
+        // endpoint receives and the guard cannot see the stored row: it needs read access
+        // to every table, like `*`.
+        if matches!(ctx.action, WriteAction::Update | WriteAction::Patch) && ctx.opts.enforce_access
+        {
+            require_read_all(&ctx).await?;
+        }
         if let Some(event) = ctx.data.get("event")
             && !event
                 .as_str()
@@ -1283,38 +1439,9 @@ impl WebhookWriteGuard {
                 "The table_name must be a string.",
             ));
         };
-        let principal = ctx
-            .opts
-            .actor_id
-            .as_ref()
-            .map(|id| AuthenticatedPrincipal { id: id.clone() });
-        let tenant = ctx.opts.tenant_id.as_deref();
-        let may_read = |schema: &TableSchema| {
-            let access = ctx.access;
-            let principal = principal.clone();
-            let schema = schema.clone();
-            async move {
-                access
-                    .authorize_action(&schema, Action::Read, principal.as_ref(), tenant)
-                    .await?;
-                if access
-                    .own_records_scope(&schema, principal.as_ref(), tenant)
-                    .await?
-                    .is_some()
-                {
-                    return Err(forbidden());
-                }
-                Ok::<(), SpApiError>(())
-            }
-        };
         if table == "*" {
             if ctx.opts.enforce_access {
-                for schema in ctx.registry.tables() {
-                    if is_webhook_table(&schema.name) || !schema.can_read {
-                        continue;
-                    }
-                    may_read(schema).await?;
-                }
+                require_read_all(&ctx).await?;
             }
             return Ok(());
         }
@@ -1325,8 +1452,112 @@ impl WebhookWriteGuard {
             .filter(|s| s.can_read && !is_webhook_table(&s.name))
             .ok_or_else(|| field_error("table_name", "The table_name is not a webhook source."))?;
         if ctx.opts.enforce_access {
-            may_read(schema).await?;
+            require_read(&ctx, schema).await?;
         }
         Ok(())
+    }
+}
+
+/// The caller may read `schema` in full: the `read` pipeline passes and no `viewOwn`
+/// restriction applies.
+async fn require_read(ctx: &GuardContext<'_>, schema: &TableSchema) -> Result<(), SpApiError> {
+    let principal = ctx
+        .opts
+        .actor_id
+        .as_ref()
+        .map(|id| AuthenticatedPrincipal { id: id.clone() });
+    let tenant = ctx.opts.tenant_id.as_deref();
+    ctx.access
+        .authorize_action(schema, Action::Read, principal.as_ref(), tenant)
+        .await?;
+    if ctx
+        .access
+        .own_records_scope(schema, principal.as_ref(), tenant)
+        .await?
+        .is_some()
+    {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+
+/// [`require_read`] for every readable non-webhook table.
+async fn require_read_all(ctx: &GuardContext<'_>) -> Result<(), SpApiError> {
+    for schema in ctx.registry.tables() {
+        if is_webhook_table(&schema.name) || !schema.can_read {
+            continue;
+        }
+        require_read(ctx, schema).await?;
+    }
+    Ok(())
+}
+
+/// Strips the hidden columns (the endpoint secret) from the record of an event about an
+/// `sp_webhook_*` table, so no event sink ever sees it. Other events pass unchanged.
+pub fn redact_event(event: RecordEvent, registry: &TableRegistry) -> RecordEvent {
+    let redact = |table: &str, record: Value| match registry.get(table) {
+        Ok(schema) if is_webhook_table(table) => sanitize::sanitize_row(record, schema),
+        _ => record,
+    };
+    match event {
+        RecordEvent::RecordCreated {
+            table,
+            id,
+            record,
+            tenant_id,
+            nested,
+        } => RecordEvent::RecordCreated {
+            record: redact(&table, record),
+            table,
+            id,
+            tenant_id,
+            nested,
+        },
+        RecordEvent::RecordUpdated {
+            table,
+            id,
+            record,
+            tenant_id,
+            previous,
+        } => RecordEvent::RecordUpdated {
+            record: redact(&table, record),
+            table,
+            id,
+            tenant_id,
+            previous,
+        },
+        RecordEvent::RecordDeleted {
+            table,
+            id,
+            record,
+            tenant_id,
+        } => RecordEvent::RecordDeleted {
+            record: redact(&table, record),
+            table,
+            id,
+            tenant_id,
+        },
+        RecordEvent::RecordRestored {
+            table,
+            id,
+            record,
+            tenant_id,
+        } => RecordEvent::RecordRestored {
+            record: redact(&table, record),
+            table,
+            id,
+            tenant_id,
+        },
+        RecordEvent::RecordForceDeleted {
+            table,
+            id,
+            record,
+            tenant_id,
+        } => RecordEvent::RecordForceDeleted {
+            record: redact(&table, record),
+            table,
+            id,
+            tenant_id,
+        },
     }
 }

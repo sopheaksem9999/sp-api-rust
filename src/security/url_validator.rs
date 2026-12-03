@@ -207,10 +207,12 @@ impl UrlSecurityValidator {
                 Ok(StaticTarget::Ip(url, IpAddr::V6(ip), port))
             }
             Host::Domain(domain) => {
-                let name = domain.trim_end_matches('.').to_ascii_lowercase();
-                if name.is_empty() {
+                // A trailing dot names the same host but is a different string to every
+                // resolver override: refuse it so the URL host always equals the pinned name.
+                if domain.is_empty() || domain.ends_with('.') {
                     return Err(UrlRejection::Malformed);
                 }
+                let name = domain.to_ascii_lowercase();
                 if !self.allow_private
                     && (name == "localhost"
                         || !name.contains('.')
