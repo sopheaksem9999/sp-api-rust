@@ -1,0 +1,654 @@
+//! Runs one MCP tool call, independent of any transport (PHP `ToolExecutor`): tool lookup,
+//! exposure, scope, then the same authorization pipeline and the same [`RecordService`]
+//! the REST handlers use. The HTTP endpoints, stdio and the in-process AI tools all call
+//! it, so tenant isolation, permissions, own-records scoping, validation, optimistic
+//! concurrency, triggers, audit, webhooks, realtime events and hidden-column stripping
+//! cannot differ between them.
+//!
+//! Identity never comes from tool arguments. The caller ([`McpCaller`]) is built by the
+//! transport; the arguments carry only `id`, `payload`, `queryParams` and an optional
+//! `tenantId` that is an assertion which must match the caller's tenant. Writes always go
+//! through [`WriteOptions::for_http`] (every access check on), never `trusted()`.
+
+use serde_json::{Map, Value, json};
+
+use crate::auth::{Action, Decision};
+use crate::cache::CacheRequestContext;
+use crate::config::SpRecordConfig;
+use crate::crud::sanitize::sanitize_record;
+use crate::crud::service::{ListOptions, RecordService, RecordStore};
+use crate::crud::validation::WriteOptions;
+use crate::error::SpApiError;
+use crate::schema::{IdType, TableSchema};
+
+use super::catalog::{SCHEMA_TOOLS, usable_table_name};
+use super::schema_tools::SchemaTools;
+use super::settings::McpSettings;
+use super::tool::{McpCaller, ToolAction, ToolError, ToolResult, clip};
+
+/// Largest `queryParams` (keys, value and total string length) a call may carry.
+const MAX_QUERY_KEYS: usize = 100;
+const MAX_QUERY_VALUE: usize = 4_096;
+const MAX_QUERY_STRING: usize = 8_192;
+const MAX_ERROR_MESSAGE: usize = 2_000;
+
+/// Why a call stopped: a JSON-RPC error or an `isError` tool result.
+enum Stop {
+    Rpc(ToolError),
+    Tool(String),
+}
+
+impl From<ToolError> for Stop {
+    fn from(error: ToolError) -> Self {
+        Self::Rpc(error)
+    }
+}
+
+pub struct ToolExecutor<'a, S: RecordStore> {
+    service: &'a RecordService<S>,
+    settings: &'a McpSettings,
+    record: &'a SpRecordConfig,
+    schema_only: bool,
+    honour_mcp: bool,
+}
+
+impl<'a, S: RecordStore> ToolExecutor<'a, S> {
+    /// An MCP transport's executor: honours read-only mode, exposure and scopes.
+    pub fn new(
+        service: &'a RecordService<S>,
+        settings: &'a McpSettings,
+        record: &'a SpRecordConfig,
+        schema_only: bool,
+    ) -> Self {
+        Self {
+            service,
+            settings,
+            record,
+            schema_only,
+            honour_mcp: true,
+        }
+    }
+
+    /// An in-process caller (the AI tools): the developer picks the actions in code, so
+    /// read-only mode, `mcp` exposure and scopes do not apply. Every other gate does.
+    pub fn in_process(
+        service: &'a RecordService<S>,
+        settings: &'a McpSettings,
+        record: &'a SpRecordConfig,
+    ) -> Self {
+        Self {
+            service,
+            settings,
+            record,
+            schema_only: false,
+            honour_mcp: false,
+        }
+    }
+
+    fn schema_tools(&self) -> SchemaTools<'_> {
+        SchemaTools {
+            registry: self.service.registry(),
+            record: self.record,
+            access: self.service.access(),
+            mode: self.settings.mode,
+            hide_from_agents: self.honour_mcp,
+        }
+    }
+
+    fn require_scope(&self, write: bool, caller: &McpCaller) -> Result<(), ToolError> {
+        if !self.honour_mcp {
+            return Ok(());
+        }
+        let Some(principal) = &caller.scopes else {
+            return Ok(());
+        };
+        let allowed = if write {
+            self.settings.can_write(principal)
+        } else {
+            self.settings.can_read(principal)
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(ToolError::forbidden())
+        }
+    }
+
+    /// Runs one tool call.
+    pub async fn call(
+        &self,
+        name: &str,
+        args: &Value,
+        caller: &McpCaller,
+    ) -> Result<ToolResult, ToolError> {
+        if SCHEMA_TOOLS.contains(&name) {
+            self.require_scope(false, caller)?;
+            return Ok(self.call_schema_tool(name, args));
+        }
+        if self.schema_only {
+            return Err(ToolError::not_found(name));
+        }
+        match self.call_data_tool(name, args, caller).await {
+            Ok(result) => Ok(result),
+            Err(Stop::Rpc(error)) => Err(error),
+            Err(Stop::Tool(message)) => Ok(ToolResult::error(clip(&message, MAX_ERROR_MESSAGE))),
+        }
+    }
+
+    fn call_schema_tool(&self, name: &str, args: &Value) -> ToolResult {
+        let args = if args.is_null() { &Value::Null } else { args };
+        let tools = self.schema_tools();
+        let outcome = match name {
+            "sp_api_list_endpoints" => tools
+                .list_endpoints(args)
+                .map(|r| (json!({"endpoints": r}), r)),
+            "sp_api_get_endpoint" => tools.get_endpoint(args).map(|r| (r.clone(), r)),
+            "sp_api_list_permissions" => {
+                let r = tools.list_permissions();
+                Ok((json!({"permissions": r}), r))
+            }
+            _ => {
+                let r = tools.api_guidance();
+                Ok((r.clone(), r))
+            }
+        };
+        match outcome {
+            Ok((structured, text)) => ToolResult::ok(structured, text),
+            Err(message) => ToolResult::error(message),
+        }
+    }
+
+    async fn call_data_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        caller: &McpCaller,
+    ) -> Result<ToolResult, Stop> {
+        let (word, table) = name
+            .split_once('_')
+            .ok_or_else(|| ToolError::not_found(name))?;
+        let action = ToolAction::parse(word).ok_or_else(|| ToolError::not_found(name))?;
+        if self.honour_mcp && self.settings.read_only && action.changes_data() {
+            return Err(ToolError::not_found(name).into());
+        }
+        if !usable_table_name(table) {
+            return Err(ToolError::not_found(name).into());
+        }
+        // An unknown table, one the registry flags off, and one agents may not see are one
+        // answer: nothing tells them apart.
+        let schema = self
+            .service
+            .registry()
+            .get(table)
+            .map_err(|_| ToolError::not_found(name))?
+            .clone();
+        let enabled = match action {
+            ToolAction::List | ToolAction::Read => schema.can_read,
+            ToolAction::Create => schema.can_create,
+            ToolAction::Update => schema.can_update,
+            ToolAction::Delete => schema.can_delete,
+            ToolAction::Schema => false,
+        };
+        if !enabled {
+            return Err(ToolError::not_found(name).into());
+        }
+        if self.honour_mcp && !self.settings.mode.allows(&schema, action.as_str()) {
+            return Err(ToolError::not_found(name).into());
+        }
+        self.require_scope(action.changes_data(), caller)?;
+
+        let rest_action = match action {
+            ToolAction::List | ToolAction::Read | ToolAction::Schema => Action::Read,
+            ToolAction::Create => Action::Create,
+            ToolAction::Update => Action::Update,
+            ToolAction::Delete => Action::Delete,
+        };
+        self.authorize(&schema, rest_action, caller).await?;
+
+        let empty = Map::new();
+        let args = parse_args(action, args, &empty)?;
+        let tenant = self.resolve_tenant(&schema, &args, caller)?;
+        let pairs = query_pairs(args.query_params)?;
+        self.refuse_unscoped_includes(&schema, &pairs, &tenant)?;
+
+        let opts = WriteOptions::for_http(
+            self.record.enable_tenant_id,
+            tenant,
+            caller.principal.as_ref().map(|p| p.id.clone()),
+        );
+        let registry = self.service.registry();
+        let envelope = match action {
+            ToolAction::List => {
+                let pairs = limit_to_per_page(pairs, self.settings.max_per_page);
+                let params: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let mut list_opts = ListOptions::from_config(self.record);
+                list_opts.cursor.per_page_max = list_opts
+                    .cursor
+                    .per_page_max
+                    .min(self.settings.max_per_page);
+                list_opts.cursor.default_per_page = list_opts
+                    .cursor
+                    .default_per_page
+                    .min(list_opts.cursor.per_page_max);
+                let page = self
+                    .service
+                    .list_cached(
+                        table,
+                        &params,
+                        &opts,
+                        &list_opts,
+                        &CacheRequestContext::new(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                let rows: Vec<Value> = page
+                    .rows
+                    .into_iter()
+                    .map(|row| sanitize_record(row, &schema, registry))
+                    .collect();
+                let mut meta = match serde_json::to_value(&page.meta) {
+                    Ok(Value::Object(map)) => map,
+                    _ => Map::new(),
+                };
+                if let Some(total) = page.total {
+                    meta.insert("total_count".to_owned(), json!(total));
+                }
+                envelope(Value::Array(rows), meta)
+            }
+            ToolAction::Read => {
+                let id = parse_id(&schema, args.id)?;
+                let params: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let record = self
+                    .service
+                    .show_cached(table, &id, &params, &opts, &CacheRequestContext::new())
+                    .await
+                    .map_err(map_error)?;
+                envelope(sanitize_record(record, &schema, registry), Map::new())
+            }
+            ToolAction::Create => {
+                let payload = args.payload.cloned().unwrap_or(Value::Null);
+                let created = self
+                    .service
+                    .create(table, payload, &opts)
+                    .await
+                    .map_err(map_error)?;
+                envelope(sanitize_record(created, &schema, registry), Map::new())
+            }
+            ToolAction::Update => {
+                let id = parse_id(&schema, args.id)?;
+                let payload = args.payload.cloned().unwrap_or(Value::Null);
+                let updated = self
+                    .service
+                    .update(table, &id, payload, &opts, None)
+                    .await
+                    .map_err(map_error)?;
+                envelope(sanitize_record(updated, &schema, registry), Map::new())
+            }
+            ToolAction::Delete => {
+                let id = parse_id(&schema, args.id)?;
+                let deleted = self
+                    .service
+                    .delete(table, &id, &opts, None)
+                    .await
+                    .map_err(map_error)?;
+                envelope(sanitize_record(deleted, &schema, registry), Map::new())
+            }
+            ToolAction::Schema => return Err(ToolError::not_found(name).into()),
+        };
+        Ok(ToolResult::ok(json!({"response": envelope}), envelope))
+    }
+
+    /// The REST pipeline, mapped to the MCP error codes.
+    async fn authorize(
+        &self,
+        schema: &TableSchema,
+        action: Action,
+        caller: &McpCaller,
+    ) -> Result<(), ToolError> {
+        let decision = self
+            .service
+            .access()
+            .decide(
+                schema,
+                action,
+                caller.principal.as_ref(),
+                caller.tenant.as_deref(),
+            )
+            .await
+            .map_err(|_| ToolError::new(-32603, "Internal error"))?;
+        match decision {
+            Decision::Allowed => Ok(()),
+            Decision::Unauthenticated => Err(ToolError::unauthenticated()),
+            _ => Err(ToolError::forbidden()),
+        }
+    }
+
+    /// The tenant of the call: the caller's, never an argument's. A `tenantId` argument is
+    /// only an assertion and must agree; a tenant-scoped table without a tenant is refused
+    /// rather than widened to every tenant.
+    fn resolve_tenant(
+        &self,
+        schema: &TableSchema,
+        args: &Args<'_>,
+        caller: &McpCaller,
+    ) -> Result<Option<String>, ToolError> {
+        let resolved = caller.tenant.as_deref().filter(|t| !t.trim().is_empty());
+        if let Some(claimed) = args.tenant_id {
+            let claimed = match claimed {
+                Value::String(s) => s.trim().to_owned(),
+                Value::Number(n) => n.to_string(),
+                Value::Null => String::new(),
+                _ => {
+                    return Err(ToolError::new(
+                        -32001,
+                        "The tenantId argument must be a scalar value.",
+                    ));
+                }
+            };
+            if !claimed.is_empty() && resolved.map(str::trim) != Some(claimed.as_str()) {
+                return Err(ToolError::new(
+                    -32001,
+                    "The tenantId argument does not match the authenticated tenant context.",
+                ));
+            }
+        }
+        match resolved {
+            Some(tenant) => Ok(Some(tenant.to_owned())),
+            None if self.record.enable_tenant_id && schema.tenant_column.is_some() => {
+                Err(ToolError::new(
+                    -32001,
+                    format!(
+                        "Tenant context is required for {} but none was resolved from the request.",
+                        schema.name
+                    ),
+                ))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// A table that is not tenant-scoped can still embed rows of one that is. With no
+    /// tenant those rows would come back for every tenant, so asking for them is refused.
+    fn refuse_unscoped_includes(
+        &self,
+        schema: &TableSchema,
+        pairs: &[(String, String)],
+        tenant: &Option<String>,
+    ) -> Result<(), ToolError> {
+        if !self.record.enable_tenant_id || tenant.is_some() {
+            return Ok(());
+        }
+        let registry = self.service.registry();
+        let wanted: String = pairs
+            .iter()
+            .filter(|(k, _)| matches!(k.as_str(), "select" | "with" | "include"))
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let used: Vec<&str> = schema
+            .relations
+            .iter()
+            .filter(|(name, rel)| {
+                wanted.contains(name.as_str())
+                    && registry
+                        .get(&rel.target_table)
+                        .is_ok_and(|t| t.tenant_column.is_some())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if used.is_empty() {
+            Ok(())
+        } else {
+            Err(ToolError::new(
+                -32001,
+                format!(
+                    "Tenant context is required to include {}, but none was resolved from the request.",
+                    used.join(", ")
+                ),
+            ))
+        }
+    }
+
+    /// `resources/read` for `schema://{table}`.
+    pub fn read_resource(&self, uri: &str, caller: &McpCaller) -> Result<Value, ToolError> {
+        self.require_scope(false, caller)?;
+        let Some(table) = uri.strip_prefix("schema://").filter(|_| uri.len() <= 160) else {
+            return Err(ToolError::new(
+                -32603,
+                format!("Invalid resource URI: {}", clip(uri, 80)),
+            ));
+        };
+        let not_found = || ToolError::new(-32603, format!("Resource not found: {}", clip(uri, 80)));
+        let schema = self
+            .service
+            .registry()
+            .get(table)
+            .map_err(|_| not_found())?;
+        if !usable_table_name(table) || (self.honour_mcp && !self.settings.mode.visible(schema)) {
+            return Err(not_found());
+        }
+        let data = json!({
+            "table": schema.name,
+            "primaryKey": schema.primary_key,
+            "softDeletes": schema.soft_deletes,
+            "hasTenantId": schema.tenant_column.is_some(),
+            "isAuthRead": schema.auth_read,
+            "isAuthWrite": schema.auth_write,
+            "canRead": schema.can_read,
+            "canCreate": schema.can_create,
+            "canUpdate": schema.can_update,
+            "canDelete": schema.can_delete,
+            "canUpsert": schema.can_upsert,
+        });
+        Ok(json!({"contents": [{
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": serde_json::to_string_pretty(&data).unwrap_or_default(),
+        }]}))
+    }
+}
+
+struct Args<'v> {
+    id: Option<&'v Value>,
+    payload: Option<&'v Value>,
+    query_params: Option<&'v Value>,
+    tenant_id: Option<&'v Value>,
+}
+
+/// Checks the argument shape: an object holding only the documented keys. Anything else
+/// (`tenant_id`, `user_id`, `created_by`, ...) is refused by name, never silently ignored.
+fn parse_args<'v>(
+    action: ToolAction,
+    args: &'v Value,
+    empty: &'v Map<String, Value>,
+) -> Result<Args<'v>, Stop> {
+    let map = match args {
+        Value::Null => empty,
+        Value::Object(map) => map,
+        _ => {
+            return Err(
+                ToolError::new(-32602, "Invalid params: arguments must be an object").into(),
+            );
+        }
+    };
+    let unknown: Vec<String> = map
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "id" | "payload" | "queryParams" | "tenantId"))
+        .map(|k| clip(k, 40))
+        .take(5)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Stop::Tool(format!(
+            "Unknown argument(s): {}. Accepted: id, payload, queryParams.",
+            unknown.join(", ")
+        )));
+    }
+    let get = |key: &str| map.get(key).filter(|v| !v.is_null());
+    let parsed = Args {
+        id: get("id"),
+        payload: get("payload"),
+        query_params: get("queryParams"),
+        tenant_id: get("tenantId"),
+    };
+    if matches!(action, ToolAction::Create | ToolAction::Update) {
+        match parsed.payload {
+            Some(Value::Object(_)) => {}
+            _ => {
+                return Err(Stop::Tool(
+                    "payload is required and must be an object.".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_id(schema: &TableSchema, id: Option<&Value>) -> Result<Value, Stop> {
+    let bad = || Stop::Tool("id is required and must be a string or an integer.".to_owned());
+    match id {
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Ok(Value::Number(n.clone())),
+        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 128 => {
+            let s = s.trim();
+            if schema.id_type == IdType::Integer
+                && let Ok(n) = s.parse::<i64>()
+            {
+                return Ok(Value::Number(n.into()));
+            }
+            Ok(Value::String(s.to_owned()))
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// `queryParams` as key/value pairs: an object of scalars or a query string. Null values
+/// are dropped (as `http_build_query` does); arrays and objects are refused.
+fn query_pairs(value: Option<&Value>) -> Result<Vec<(String, String)>, Stop> {
+    let invalid = |msg: String| Stop::Tool(format!("Invalid queryParams: {msg}"));
+    match value {
+        None => Ok(Vec::new()),
+        Some(Value::String(raw)) => {
+            if raw.len() > MAX_QUERY_STRING {
+                return Err(invalid("the query string is too long".to_owned()));
+            }
+            let pairs: Vec<(String, String)> =
+                url::form_urlencoded::parse(raw.trim_start_matches('?').as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+            if pairs.len() > MAX_QUERY_KEYS {
+                return Err(invalid("too many parameters".to_owned()));
+            }
+            Ok(pairs)
+        }
+        Some(Value::Object(map)) => {
+            if map.len() > MAX_QUERY_KEYS {
+                return Err(invalid("too many parameters".to_owned()));
+            }
+            let mut pairs = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                if key.is_empty() || key.len() > 128 {
+                    return Err(invalid("a parameter name is empty or too long".to_owned()));
+                }
+                let text = match value {
+                    Value::Null => continue,
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => {
+                        return Err(invalid(format!(
+                            "the value of '{}' must be a string, number or boolean",
+                            clip(key, 40)
+                        )));
+                    }
+                };
+                if text.len() > MAX_QUERY_VALUE {
+                    return Err(invalid(format!(
+                        "the value of '{}' is too long",
+                        clip(key, 40)
+                    )));
+                }
+                pairs.push((key.clone(), text));
+            }
+            Ok(pairs)
+        }
+        Some(_) => Err(invalid("expected an object".to_owned())),
+    }
+}
+
+/// PHP's `limit` is "the first N rows": it becomes the page size, capped.
+fn limit_to_per_page(pairs: Vec<(String, String)>, max: u32) -> Vec<(String, String)> {
+    let limit = pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "limit")
+        .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0);
+    let has_limit = pairs.iter().any(|(k, _)| k == "limit");
+    if !has_limit {
+        return pairs;
+    }
+    let mut out: Vec<(String, String)> = pairs
+        .into_iter()
+        .filter(|(k, _)| k != "limit" && k != "per_page")
+        .collect();
+    if let Some(n) = limit {
+        out.push(("per_page".to_owned(), n.min(max).to_string()));
+    }
+    out
+}
+
+fn envelope(data: Value, mut meta: Map<String, Value>) -> Value {
+    meta.insert(
+        "timestamp".to_owned(),
+        Value::String(laravel::time::Timestamp::now().to_string()),
+    );
+    json!({
+        "success": true,
+        "error_code": 0,
+        "message": "Success",
+        "data": data,
+        "meta": meta,
+    })
+}
+
+/// A service error as the MCP answer: 401 / 403 are JSON-RPC errors (a refused nested
+/// write included); a record refusal is an `isError` result; a server fault says nothing
+/// about its cause (SQL, paths).
+fn map_error(error: SpApiError) -> Stop {
+    let status = error.status_code();
+    match status {
+        401 => return Stop::Rpc(ToolError::unauthenticated()),
+        403 => return Stop::Rpc(ToolError::forbidden()),
+        s if s >= 500 => {
+            return Stop::Tool(
+                "An error occurred. The details are in the application log.".to_owned(),
+            );
+        }
+        _ => {}
+    }
+    let body = error.to_json_body("");
+    let message = body["message"]
+        .as_str()
+        .unwrap_or("The request was refused.");
+    let errors = body["errors"].as_object().cloned().unwrap_or_default();
+    let text = match status {
+        422 if !errors.is_empty() => format!(
+            "Validation failed: {}",
+            serde_json::to_string(&Value::Object(errors)).unwrap_or_default()
+        ),
+        409 => {
+            let current = errors
+                .get("current_record")
+                .map(|r| format!(" Current record: {r}"))
+                .unwrap_or_default();
+            format!("{message} (HTTP 409){current}")
+        }
+        _ => format!("{message} (HTTP {status})"),
+    };
+    Stop::Tool(text)
+}

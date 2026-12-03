@@ -198,6 +198,13 @@ pub struct TableSchema {
     /// `true`: reads of this table are never cached, whatever `disable_cache` or the cache
     /// config say (the audit trail filters its reads per caller, which a cache key cannot).
     pub never_cached: bool,
+    /// PHP `mcp`: `Some(false)` hides the table from MCP agents, `Some(true)` exposes it
+    /// (the only way in `allowlist` mode), `None` follows `SpMcpConfig::mode`. HTTP routes
+    /// are not affected.
+    pub mcp: Option<bool>,
+    /// PHP `mcpActions`: the actions (`list`, `read`, `create`, `update`, `delete`) agents
+    /// may call; `None` allows all of them.
+    pub mcp_actions: Option<Vec<String>>,
 }
 
 impl TableSchema {
@@ -230,6 +237,8 @@ impl TableSchema {
             disable_audit_log: false,
             disable_broadcast: false,
             never_cached: false,
+            mcp: None,
+            mcp_actions: None,
         }
     }
 
@@ -397,6 +406,22 @@ impl TableSchema {
     /// PHP `disableBroadcast`: keeps this table's writes out of the realtime broadcast.
     pub fn disable_broadcast(mut self, disabled: bool) -> Self {
         self.disable_broadcast = disabled;
+        self
+    }
+
+    /// PHP `mcp`: exposes (`true`) or hides (`false`) the table to MCP agents.
+    pub fn mcp(mut self, exposed: bool) -> Self {
+        self.mcp = Some(exposed);
+        self
+    }
+
+    /// PHP `mcpActions`: narrows the actions MCP agents may call on the table.
+    pub fn mcp_actions<I, S>(mut self, actions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.mcp_actions = Some(actions.into_iter().map(Into::into).collect());
         self
     }
 

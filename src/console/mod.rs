@@ -10,7 +10,7 @@
 //!
 //! Not ported (a Rust crate has nothing to generate or migrate): `make:*` code generators,
 //! `generate-record-tables-from-database`, `sync-record-columns`, `migrate-from-legacy`,
-//! and the host-specific `agent` / `boost` installers. `mcp` belongs to the MCP module.
+//! and the host-specific `agent` / `boost` installers. `mcp` (stdio server) lives in `modules::mcp::stdio`; `agent` / `boost` are not ported.
 
 #![allow(clippy::result_large_err)]
 

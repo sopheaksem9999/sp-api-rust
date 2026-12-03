@@ -190,8 +190,18 @@ async fn provider_registers_tables_and_enforces_reserved_route_precedence() {
     assert_eq!(mcp_get.json()["error_code"], 10000);
 
     // POST /api/v1/mcp/schema & POST /api/v1/mcp -> 200
-    app.post("/api/v1/mcp/schema").await.assert_ok();
-    app.post("/api/v1/mcp").await.assert_ok();
+    // Stub handlers answer 200 only without the `mcp` feature; with it the real
+    // (disabled-by-default) handlers answer 404, covered in tests/mcp.rs.
+    #[cfg(not(feature = "mcp"))]
+    {
+        app.post("/api/v1/mcp/schema").await.assert_ok();
+        app.post("/api/v1/mcp").await.assert_ok();
+    }
+    #[cfg(feature = "mcp")]
+    {
+        app.post("/api/v1/mcp/schema").await.assert_status(404);
+        app.post("/api/v1/mcp").await.assert_status(404);
+    }
 
     // Docs literal routes -> 200
     app.get("/api/v1/docs/openapi").await.assert_ok();

@@ -1,0 +1,158 @@
+//! The stdio MCP server (`sp-api-rust:mcp`, PHP `McpServerCommand`): one JSON-RPC message
+//! per line on stdin, one response per line on stdout.
+//!
+//! A console process has no request, so who it runs as is stated once, explicitly, by the
+//! operator: `--principal <id>` (required for the data server; there is no ambient admin,
+//! the id goes through the same permission pipeline as an HTTP caller) and `--tenant <id>`.
+//! Neither can be changed by a tool argument. Stdout carries protocol messages only;
+//! diagnostics go to stderr.
+
+use std::io::{BufRead, Read, Write};
+
+use laravel::console::{Console, clap};
+use laravel::container::Inject;
+
+use crate::auth::AuthenticatedPrincipal;
+use crate::crud::service::{InMemoryRecordStore, RecordService, RecordStore};
+
+use super::server::{McpRuntime, McpServer, error_response};
+use super::tool::McpCaller;
+
+/// Longest line (message) the stdio server reads.
+pub const MAX_LINE_BYTES: usize = 1_048_576;
+
+enum Line {
+    Text(Vec<u8>),
+    TooLong,
+}
+
+/// Reads one line without ever holding more than `max` bytes; the rest of an oversized
+/// line is discarded.
+fn read_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<Line>> {
+    let mut buf = Vec::new();
+    let read = reader
+        .by_ref()
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut buf)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buf.ends_with(b"\n") {
+        return Ok(Some(Line::Text(buf)));
+    }
+    if buf.len() <= max {
+        // The last line, without a newline.
+        return Ok(Some(Line::Text(buf)));
+    }
+    // Too long: discard through the next newline in bounded chunks.
+    loop {
+        let mut sink = Vec::new();
+        let n = reader.by_ref().take(8192).read_until(b'\n', &mut sink)?;
+        if n == 0 || sink.ends_with(b"\n") {
+            break;
+        }
+    }
+    Ok(Some(Line::TooLong))
+}
+
+/// Serves `reader` to `writer` until the input closes.
+pub async fn serve<S: RecordStore, R: BufRead, W: Write>(
+    server: &McpServer<'_, S>,
+    caller: &McpCaller,
+    mut reader: R,
+    mut writer: W,
+    max_line: usize,
+) -> std::io::Result<()> {
+    while let Some(line) = read_line(&mut reader, max_line)? {
+        let response = match line {
+            Line::TooLong => Some(error_response(
+                &serde_json::Value::Null,
+                -32600,
+                "Request too large",
+            )),
+            Line::Text(bytes) => {
+                let trimmed = bytes.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                server.handle_body(trimmed, caller).await.body
+            }
+        };
+        if let Some(response) = response {
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&response).unwrap_or_default()
+            )?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Run the MCP stdio server.
+#[derive(clap::Parser)]
+#[command(name = "sp-api-rust:mcp")]
+pub(crate) struct McpServe {
+    /// The user every call runs as (required unless --schema-only). Their permissions
+    /// apply exactly as over HTTP.
+    #[arg(long)]
+    principal: Option<String>,
+    /// Tenant id to scope every data tool call to. Required for tenant-scoped tables.
+    #[arg(long)]
+    tenant: Option<String>,
+    /// Serve the schema discovery tools only.
+    #[arg(long)]
+    schema_only: bool,
+}
+
+#[laravel::console::command]
+impl McpServe {
+    async fn handle(
+        self,
+        _console: &mut Console,
+        runtime: Inject<McpRuntime>,
+        service: Inject<RecordService<InMemoryRecordStore>>,
+    ) -> laravel::Result<u8> {
+        let enabled = if self.schema_only {
+            runtime.settings.schema_enabled
+        } else {
+            runtime.settings.data_enabled
+        };
+        if !enabled {
+            eprintln!(
+                "The MCP server is not enabled: set {}.",
+                if self.schema_only {
+                    "SP_API_MCP_ENABLED"
+                } else {
+                    "SP_RECORD_MCP_ENABLED"
+                }
+            );
+            return Ok(1);
+        }
+        let principal = self
+            .principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        if !self.schema_only && principal.is_none() {
+            eprintln!(
+                "Refusing to start: --principal <id> is required. The stdio server never runs as an ambient admin."
+            );
+            return Ok(1);
+        }
+        let caller = McpCaller::new(
+            principal.map(|id| AuthenticatedPrincipal { id: id.to_owned() }),
+            self.tenant.clone(),
+        );
+        let server = McpServer::new(&service, &runtime, self.schema_only);
+        // Not the `lock()` guards: they are not `Send`, and the command future must be.
+        let stdin = std::io::BufReader::new(std::io::stdin());
+        let stdout = std::io::stdout();
+        if let Err(error) = serve(&server, &caller, stdin, stdout, MAX_LINE_BYTES).await {
+            eprintln!("MCP stdio stopped: {}", error.kind());
+            return Ok(1);
+        }
+        Ok(0)
+    }
+}

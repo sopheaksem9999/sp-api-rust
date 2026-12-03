@@ -19,7 +19,7 @@ webhooks = []
 attachments = ["dep:multer", "dep:uuid", "dep:subtle", "dep:infer"]
 realtime = ["dep:md-5"]
 openapi = []
-mcp = []
+mcp = ["dep:subtle"]
 ai = ["mcp"]
 exporters = ["openapi"]
 # Contract/test harness (`sp_api_rust::testing`); enabled for the crate's own tests and
@@ -52,7 +52,7 @@ url = "2"
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Optional, `attachments` only: multipart parsing, ids, constant-time compare, magic-byte sniffing.
 multer = { version = "3", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
@@ -88,3 +88,7 @@ required-features = ["attachments"]
 [[test]]
 name = "realtime_mcp_cli"
 required-features = ["realtime", "audit"]
+
+[[test]]
+name = "mcp"
+required-features = ["mcp"]

@@ -8,6 +8,8 @@ pub mod audit;
 pub mod bulk;
 #[cfg(feature = "exporters")]
 pub mod exporters;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 #[cfg(feature = "openapi")]
 pub mod openapi;
 #[cfg(feature = "realtime")]

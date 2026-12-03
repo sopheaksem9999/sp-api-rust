@@ -783,6 +783,15 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 .add::<crate::modules::exporters::commands::ExportBruno>()
                 .add::<crate::modules::exporters::commands::ExportPostman>();
         }
+        #[cfg(feature = "mcp")]
+        {
+            use crate::modules::mcp::{McpRuntime, McpSettings};
+            app.instance(McpRuntime::new(
+                McpSettings::from_config(app.config().section::<crate::config::SpMcpConfig>()),
+                app.config().section::<SpRecordConfig>().clone(),
+            ));
+            app.commands().add::<crate::modules::mcp::stdio::McpServe>();
+        }
         app.instance(crate::console::ConsoleSettings {
             audit_store_acknowledged: self.registry.in_memory_store_acknowledged,
             record: app.config().section::<SpRecordConfig>().clone(),

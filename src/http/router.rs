@@ -2,11 +2,14 @@ use laravel::axum::extract::Extension;
 use laravel::container::Inject;
 use laravel::http::Request;
 use laravel::routing::{Params, Router};
+#[cfg(not(feature = "mcp"))]
 use serde_json::json;
 
 use crate::config::SpRecordConfig;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
-use crate::envelope::{ApiResponse, MetaRegistry};
+#[cfg(not(feature = "mcp"))]
+use crate::envelope::ApiResponse;
+use crate::envelope::MetaRegistry;
 use crate::http::handlers::records::{self, AuthenticatedPrincipal, request_id_from_ext};
 use crate::http::middleware::{RequestId, RequestIdMiddleware};
 use crate::http::package_error::fallback_not_found;
@@ -26,6 +29,7 @@ fn normalize_prefix(raw: &str) -> String {
     }
 }
 
+#[cfg(not(feature = "mcp"))]
 fn request_id_from_request(request: &Request) -> String {
     request
         .extension::<RequestId>()
@@ -56,21 +60,33 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
             #[cfg(feature = "openapi")]
             crate::modules::openapi::http::register_docs_routes(route, docs_private);
 
-            route.post(
-                "/mcp/schema",
-                |meta: Inject<MetaRegistry>, request: Request| async move {
-                    let request_id = request_id_from_request(&request);
-                    ApiResponse::ok(json!({ "mcp": "schema" }), request_id)
-                        .with_meta_registry(&meta)
-                },
-            );
-            route.post(
-                "/mcp",
-                |meta: Inject<MetaRegistry>, request: Request| async move {
-                    let request_id = request_id_from_request(&request);
-                    ApiResponse::ok(json!({ "mcp": "data" }), request_id).with_meta_registry(&meta)
-                },
-            );
+            #[cfg(feature = "mcp")]
+            {
+                use crate::modules::mcp::http as mcp_http;
+                route.post("/mcp/schema", mcp_http::schema);
+                route.post("/mcp", mcp_http::data);
+                route.post("/mcp/message", mcp_http::data);
+                route.get("/mcp/sse", mcp_http::sse);
+            }
+            #[cfg(not(feature = "mcp"))]
+            {
+                route.post(
+                    "/mcp/schema",
+                    |meta: Inject<MetaRegistry>, request: Request| async move {
+                        let request_id = request_id_from_request(&request);
+                        ApiResponse::ok(json!({ "mcp": "schema" }), request_id)
+                            .with_meta_registry(&meta)
+                    },
+                );
+                route.post(
+                    "/mcp",
+                    |meta: Inject<MetaRegistry>, request: Request| async move {
+                        let request_id = request_id_from_request(&request);
+                        ApiResponse::ok(json!({ "mcp": "data" }), request_id)
+                            .with_meta_registry(&meta)
+                    },
+                );
+            }
 
             if !rpc_prefix.is_empty() {
                 // Global RPC: literal prefix, so it is matched before `{table}` routes.

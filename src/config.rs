@@ -302,12 +302,70 @@ pub struct SpPermissionsConfig {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Section)]
+/// MCP servers (PHP `config/sp-api-mcp.php` plus `record.mcp.*`). See [`crate::modules::mcp`].
+///
+/// Everything is off or read-only by default: both endpoints are disabled, writes are
+/// removed from the tool list, and (Rust-only hardening, PHP defaults to `all`) only tables
+/// that opt in with `TableSchema::mcp(true)` are visible to agents.
+#[derive(Clone, Section)]
 pub struct SpMcpConfig {
+    /// PHP `sp-api-mcp.enabled`: serves `POST /{api}/mcp/schema`.
     #[env("SP_API_MCP_ENABLED", default = false)]
     pub schema_enabled: bool,
+    /// PHP `record.mcp.enabled`: serves `POST /{api}/mcp` and `/mcp/message`.
     #[env("SP_RECORD_MCP_ENABLED", default = false)]
     pub data_enabled: bool,
+    /// PHP `sp-api-mcp.token`: the bearer token of the schema endpoint. Unset, empty or
+    /// shorter than 16 bytes the endpoint refuses every call (PHP lets `local` through).
+    #[env("SP_API_MCP_TOKEN")]
+    pub schema_token: Option<String>,
+    /// PHP `record.mcp.read_only`: removes the create/update/delete tools.
+    #[env("SP_MCP_READ_ONLY", default = true)]
+    pub read_only: bool,
+    /// PHP `record.mcp.mode`: `allowlist` (only tables with `mcp(true)`) or `all` (every
+    /// table unless `mcp(false)`). PHP defaults to `all`; anything unknown is `allowlist`.
+    #[env("SP_MCP_MODE", default = "allowlist")]
+    pub mode: String,
+    /// PHP `record.mcp.scopes.read`.
+    #[env("SP_MCP_SCOPE_READ", default = "mcp:read")]
+    pub scope_read: String,
+    /// PHP `record.mcp.scopes.write`.
+    #[env("SP_MCP_SCOPE_WRITE", default = "mcp:write")]
+    pub scope_write: String,
+    /// PHP `record.mcp.rate_limit.per_minute`: messages a minute per key; `0` is off.
+    #[env("SP_MCP_RATE_LIMIT_PER_MINUTE", default = 0)]
+    pub rate_limit_per_minute: u32,
+    /// Largest request body (Rust-only bound).
+    #[env("SP_MCP_MAX_BODY_BYTES", default = 1_048_576)]
+    pub max_body_bytes: u64,
+    /// Most messages in one JSON-RPC batch (Rust-only bound).
+    #[env("SP_MCP_MAX_BATCH", default = 20)]
+    pub max_batch: u32,
+    /// Largest tool result (Rust-only bound); a bigger one is an error asking to narrow.
+    #[env("SP_MCP_MAX_RESULT_BYTES", default = 1_048_576)]
+    pub max_result_bytes: u64,
+    /// Seconds one tool call may run (Rust-only bound).
+    #[env("SP_MCP_TOOL_TIMEOUT", default = 30)]
+    pub tool_timeout_seconds: u64,
+    /// Most rows a `list_*` tool returns per page (Rust-only bound).
+    #[env("SP_MCP_MAX_PER_PAGE", default = 100)]
+    pub max_per_page: u32,
+}
+
+impl std::fmt::Debug for SpMcpConfig {
+    /// Never prints the schema token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpMcpConfig")
+            .field("schema_enabled", &self.schema_enabled)
+            .field("data_enabled", &self.data_enabled)
+            .field(
+                "schema_token",
+                &self.schema_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("read_only", &self.read_only)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Query cache (PHP `config('record.cache')`). See [`crate::cache`].
