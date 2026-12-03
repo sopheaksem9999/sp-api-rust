@@ -1,0 +1,106 @@
+---
+title: "Modules"
+description: "Permissions, audit, webhooks, attachments, realtime, OpenAPI, exporters, MCP and AI tools in sp-api-rust, with the Cargo feature each needs."
+keywords:
+  - permissions
+  - audit
+  - webhooks
+  - attachments
+  - realtime
+  - openapi
+  - mcp
+  - ai tools
+---
+
+# Modules
+
+Each module is a Cargo feature plus environment keys (see [Configuration](/rust/configuration)). The behaviour follows the PHP module of the same name unless noted. Links lead to the PHP page that documents the shared behaviour.
+
+::: warning In-memory store
+Audit, webhooks and attachments keep their rows in the in-memory record store the provider wires up. The migrations create SQL tables that nothing reads yet. See [Store requirements](/rust/store-requirements).
+:::
+
+## Permissions
+
+Feature `permissions`. Built-in `sp_roles` and `sp_permissions` tables, hidden columns and own-records (`viewOwn`) scoping. Shared behaviour: [Built-in roles and permissions](/guide/feature-permission).
+
+- `sp_roles` follows the PHP role: `guard_name` defaults to `api`, the slug `key` is unique per tenant, and a system role cannot be deleted (`403`).
+- Includes and relation filters need `read` on the target table, and a target with `can_read = false` is refused with `403`. PHP checks neither.
+- A committed write to the roles, permissions or their pivot tables flushes the permission cache.
+- PostgreSQL RLS is defence in depth, not the only tenant filter. The policy is enabled without `FORCE`, so the table owner bypasses it: connect as a non-owner role. A connection with no tenant setting sees every row.
+
+## Audit
+
+Feature `audit`. Built-in read-only `sp_audit_logs` table; every create, update, delete, restore, upsert and bulk item is recorded with old and new values, user, tenant, request id, address and user agent. Shared behaviour: [Audit module](/features/audit-logging).
+
+- Writes go through a queue by default; a failing queue never fails the write.
+- Stored snapshots are capped at 64 KiB by default (`SP_AUDIT_MAX_PAYLOAD_BYTES`).
+- A table can opt out with `disable_audit_log(true)`.
+- Functions on the table: `stats`, `field-timeline` and `field-stats`. They need the `manage-audit-logs` permission.
+- A plain read of the audit table returns only entries of entity types the caller may read.
+
+## Webhooks
+
+Feature `webhooks`. Tables `sp_webhook_endpoints`, `sp_webhook_subscriptions` and `sp_webhook_deliveries`; off until `SP_WEBHOOKS_ENABLED=true`. Shared behaviour: [Webhooks](/guide/module-webhooks).
+
+- Deliveries are signed: `X-Webhook-Signature` is a hex HMAC-SHA256 of the exact body, sent with `X-Webhook-Event`.
+- Endpoint URLs pass an SSRF check at write time and again at send time, with DNS pinned and redirects off.
+- Failed deliveries retry after 60 s and 300 s, then stop.
+- Per-tenant limits keep one busy tenant from starving others. Endpoint and subscription creation have per-tenant caps.
+- Delivery rows are visible only to callers who can read the source table in full.
+
+## Attachments
+
+Feature `attachments`. Uploads, temporary files, folders and links, direct (presigned) and multipart upload, read-time resizing and `Range` requests. Shared behaviour: [Attachments module](/features/attachments).
+
+- Storage is a host-provided driver; the image resizer is a host trait.
+- `view`, `download` and `preview` support single `Range` requests (`206`, `416`).
+- With `SP_ATTACHMENTS_REQUIRE_PERMISSION=true`, upload and link functions need `create:attachment`, and unlinking needs `delete:attachment`.
+- A store that cannot seek only serves ranges that end within `SP_ATTACHMENTS_MAX_SERVE_MB`.
+
+## Realtime
+
+Feature `realtime`. Record events are published to Reverb or Pusher when `SP_BROADCAST_EVENTS=true` and the `REVERB_*` keys are set; a host can supply its own `Broadcaster`.
+
+- Every authorised subscriber of a tenant channel sees all broadcast tables of that tenant, as in PHP. Use `SP_BROADCAST_TABLES` or `disable_broadcast` to narrow it.
+- Hidden columns are stripped; `deleted` and `restored` events carry no row.
+- There is no `/broadcasting/auth` route; authorize channels in the host.
+- Publish failures are counted and never fail the request.
+
+## OpenAPI, docs UI and exporters
+
+Features `openapi` and `exporters`. Live OpenAPI 3.1, `llms.txt` and a Scalar UI at `/api-docs`, plus Bruno and Postman collection export. Shared behaviour: [API client exporters](/guide/module-api-clients).
+
+- `SP_LARAVEL_API_DOCS_ENABLED=false` removes the docs routes entirely.
+- Private docs make `/{api}/docs/*` answer `404` and require authentication for the OpenAPI JSON.
+- The docs login blocks private addresses unless `APP_ENV` is `local` or `testing`.
+
+## MCP and AI
+
+Features `mcp` and `ai`. Shared behaviour: [MCP support](/guide/module-mcp) and [AI SDK](/guide/module-ai-sdk).
+
+Two endpoints, both off by default:
+
+- Schema: `POST /{api}/mcp/schema`, guarded by `SP_API_MCP_TOKEN`, exposes four `sp_api_*` schema tools.
+- Data: `POST /{api}/mcp`, `POST /{api}/mcp/message` and `GET /{api}/mcp/sse`, with user bearer authentication. It exposes the schema tools plus `list_`, `read_`, `create_`, `update_` and `delete_` tools per table.
+
+Exposure defaults are stricter than PHP: `SP_MCP_MODE=allowlist` shows only tables with `mcp(true)`, `SP_MCP_READ_ONLY=true` removes write tools, and the schema token must be at least 16 bytes.
+
+### Allowed origins
+
+Browser requests to the HTTP endpoints carry an `Origin` header. A request from an origin that is not allowed gets `403` (JSON-RPC `-32000`) before authentication. Requests without `Origin` are not checked.
+
+- `SP_MCP_ALLOWED_ORIGINS` empty: same host as the `Host` header, or a loopback origin.
+- `SP_MCP_ALLOWED_ORIGINS` set, for example `https://app.example.com,https://admin.example.com`: exactly these origins and nothing else.
+
+Set it when a single-page app on another origin calls MCP, or when a proxy rewrites `Host`. `sp-api:validate` warns when MCP is on over HTTP with an empty list.
+
+### AI record tools
+
+`RecordTools` wraps the same catalog for in-process agents. Writes that need approval answer `approval_required` until the host calls `handle_approved`. `RecordTools::schema(tables)` describes only the tables you hand it and never a table with `mcp(false)`.
+
+## Related Docs
+
+- [Configuration](/rust/configuration)
+- [Console commands](/rust/console-commands)
+- [Differences from PHP](/rust/differences-from-php)

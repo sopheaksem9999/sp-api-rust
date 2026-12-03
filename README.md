@@ -7,7 +7,7 @@ The crate owns API infrastructure, endpoint resolution, query filtering and audi
 It is wire-compatible with the existing JS, Dart and Flutter client SDKs: the same clients work against the PHP and the Rust backend. The PHP package and the JS client own the contract; where this crate differs, the difference is listed in the docs.
 
 Links:
-- **Documentation:** [sp-laravel-api-docs.vercel.app](https://sp-laravel-api-docs.vercel.app/) (a Rust section is planned on the same site)
+- **Documentation:** [sp-laravel-api-docs.vercel.app](https://sp-laravel-api-docs.vercel.app/) with the Rust section at [sp-laravel-api-docs.vercel.app/rust/](https://sp-laravel-api-docs.vercel.app/rust/)
 - **PHP package (contract owner):** [packagist.org/packages/sopheak/sp-laravel-api](https://packagist.org/packages/sopheak/sp-laravel-api)
 - **Dart / Flutter SDK:** [pub.dev/packages/sp_laravel_api](https://pub.dev/packages/sp_laravel_api)
 - **JavaScript / TypeScript SDK:** [npmjs.com/package/@sokpheak/sp-laravel-api](https://www.npmjs.com/package/@sokpheak/sp-laravel-api)
