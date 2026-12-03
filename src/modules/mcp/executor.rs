@@ -103,6 +103,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             access: self.service.access(),
             mode: self.settings.mode,
             hide_from_agents: self.honour_mcp,
+            rest_view: self.schema_only,
             read_only: self.settings.read_only,
             tables: self.only_tables.as_deref(),
             rpc_prefix: &self.settings.rpc_prefix,
@@ -342,6 +343,21 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             .unwrap_or(Value::Null);
         let mut data = Map::new();
         data.insert(schema.primary_key.clone(), id);
+        // Rows written through a nested payload keep their ids (and nothing else).
+        if let Some(record) = envelope["data"].as_object() {
+            for (key, value) in record {
+                if let Value::Array(children) = value {
+                    let ids: Vec<Value> = children
+                        .iter()
+                        .filter_map(|child| child.get("id"))
+                        .map(|id| json!({"id": id}))
+                        .collect();
+                    if !ids.is_empty() {
+                        data.insert(key.clone(), Value::Array(ids));
+                    }
+                }
+            }
+        }
         let mut meta = Map::new();
         meta.insert("truncated".to_owned(), Value::Bool(true));
         meta.insert(

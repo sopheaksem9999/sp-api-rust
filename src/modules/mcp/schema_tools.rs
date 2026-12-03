@@ -26,6 +26,10 @@ pub struct SchemaTools<'a> {
     /// Leave out tables that `mcp` / `mcp_actions` hide from agents, and the actions an
     /// agent cannot call (writes in read-only mode, REST-only actions).
     pub hide_from_agents: bool,
+    /// The token-guarded schema endpoint (PHP `SchemaTools`) describes the whole REST
+    /// surface (every action the HTTP API serves), not only what the Data MCP can call.
+    /// Table visibility (`mcp(false)`, exposure) and hidden columns still apply.
+    pub rest_view: bool,
     /// Read-only mode: with `hide_from_agents`, no write action is described.
     pub read_only: bool,
     /// The only tables described (an in-process agent sees what it was handed); `None`
@@ -49,7 +53,7 @@ impl SchemaTools<'_> {
 
     /// Whether an agent can call `action` (`list`, `read`, `create`, `update`, `delete`).
     fn callable(&self, schema: &TableSchema, action: &str) -> bool {
-        if !self.hide_from_agents {
+        if !self.hide_from_agents || self.rest_view {
             return true;
         }
         let writes = matches!(action, "create" | "update" | "delete");
@@ -141,7 +145,7 @@ impl SchemaTools<'_> {
                 ));
             }
             // REST-only actions (no tool exists for them) are not described to an agent.
-            if !self.hide_from_agents {
+            if !self.hide_from_agents || self.rest_view {
                 if schema.can_upsert {
                     own.push(ep(
                         format!("{table}.upsert"),
@@ -257,7 +261,7 @@ impl SchemaTools<'_> {
             act("delete", json!("DELETE"), &format!("{table}/{{id}}"), None);
         }
         // REST-only actions (no tool exists for them) are not described to an agent.
-        if !self.hide_from_agents {
+        if !self.hide_from_agents || self.rest_view {
             if schema.can_upsert {
                 act(
                     "upsert",

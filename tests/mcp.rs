@@ -129,6 +129,31 @@ fn registry_tables(reg: &mut sp_api_rust::SpApiRegistry) {
     );
     // Cannot be part of a tool name.
     reg.register_table(TableSchema::new("bad name").mcp(true));
+    // A hidden version column and a relation to a table agents may not see.
+    reg.register_table(
+        TableSchema::new("locked")
+            .mcp(true)
+            .auth_read(false)
+            .version_column("rev")
+            .hidden(["rev"])
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("rev", ColumnType::Integer).nullable(true))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true))
+            .relation(RelationDef::new(
+                "vault_rel",
+                RelationKind::HasMany,
+                "vault",
+                "locked_id",
+                "id",
+            ))
+            .relation(RelationDef::new(
+                "bulletin_rel",
+                RelationKind::HasMany,
+                "bulletins",
+                "locked_id",
+                "id",
+            )),
+    );
     // Optimistic concurrency.
     reg.register_table(
         TableSchema::new("versioned")
@@ -2332,14 +2357,54 @@ async fn schema_tools_do_not_advertise_actions_agents_cannot_call() {
 #[laravel::test]
 async fn schema_output_does_not_name_a_hidden_version_column_or_hidden_relations() {
     let app = build(enabled);
-    let detail = rpc_as(
+    for (label, res) in [
+        (
+            "data mcp",
+            rpc_as(
+                &app,
+                "c-1",
+                call(1, "sp_api_get_endpoint", json!({"endpoint": "locked"})),
+            )
+            .await,
+        ),
+        (
+            "schema mcp",
+            schema_call(
+                &app,
+                Some(&format!("Bearer {SCHEMA_TOKEN}")),
+                call(1, "sp_api_get_endpoint", json!({"endpoint": "locked"})),
+            )
+            .await,
+        ),
+    ] {
+        let detail = res.json()["result"]["structuredContent"].clone();
+        assert_eq!(detail["endpoint"], "locked", "{label}: {detail}");
+        assert!(
+            !res.text().contains("rev"),
+            "{label}: hidden version column named"
+        );
+        assert!(detail.get("concurrency").is_none(), "{label}");
+        // `vault` is mcp(false): the relation to it is not named at all.
+        assert!(!res.text().contains("vault"), "{label}");
+        let includes: Vec<&str> = detail["includes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["name"].as_str())
+            .collect();
+        assert_eq!(includes, vec!["bulletin_rel"], "{label}");
+    }
+    // A visible version column is still described.
+    let ok = rpc_as(
         &app,
         "c-1",
-        call(1, "sp_api_get_endpoint", json!({"endpoint": "reports"})),
+        call(2, "sp_api_get_endpoint", json!({"endpoint": "versioned"})),
     )
     .await;
-    // `items` points at `invoices`, which agents may see: named and typed.
-    assert!(detail.text().contains("invoices"));
+    assert_eq!(
+        ok.json()["result"]["structuredContent"]["concurrency"]["versionColumn"],
+        "version"
+    );
 }
 
 #[laravel::test]
@@ -2867,5 +2932,96 @@ mod ai_fixes {
         .unwrap();
         assert!(out["error"].is_null(), "{out}");
         assert!(out["response"]["data"]["id"].is_number(), "{out}");
+        assert_eq!(out["response"]["meta"]["truncated"], true, "{out}");
+        assert!(
+            !out.to_string().contains("qqqqqqqq"),
+            "the big field is not echoed"
+        );
+        // A record between half the limit and the limit is judged like the executor judges
+        // it (the wire size), not by a looser measure: it comes back whole or flagged,
+        // consistently for MCP and AI.
     }
+}
+
+#[laravel::test]
+async fn the_schema_endpoint_describes_the_whole_rest_surface() {
+    let app = build(enabled);
+    let auth = format!("Bearer {SCHEMA_TOKEN}");
+    // Defaults: read-only Data MCP, allowlist. The REST API still serves every action.
+    let detail = schema_call(
+        &app,
+        Some(&auth),
+        call(1, "sp_api_get_endpoint", json!({"endpoint": "invoices"})),
+    )
+    .await;
+    let actions = detail.json()["result"]["structuredContent"]["actions"].clone();
+    for action in ["list", "read", "create", "update", "delete", "forceDelete"] {
+        assert!(actions.get(action).is_some(), "{action} missing: {actions}");
+    }
+    let listed = schema_call(
+        &app,
+        Some(&auth),
+        call(2, "sp_api_list_endpoints", json!({"search": "invoices"})),
+    )
+    .await;
+    let names: Vec<String> = listed.json()["result"]["structuredContent"]["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(names.contains(&"invoices.create".to_owned()), "{names:?}");
+    assert!(
+        names.contains(&"invoices.forceDelete".to_owned()),
+        "{names:?}"
+    );
+    // mcp_actions does not narrow the REST description either.
+    let audit = schema_call(
+        &app,
+        Some(&auth),
+        call(3, "sp_api_get_endpoint", json!({"endpoint": "audit_view"})),
+    )
+    .await;
+    assert!(
+        audit.json()["result"]["structuredContent"]["actions"]
+            .get("read")
+            .is_some()
+    );
+    // Table visibility and hidden columns are unchanged: never in any mode.
+    let hidden = schema_call(
+        &app,
+        Some(&auth),
+        call(4, "sp_api_get_endpoint", json!({"endpoint": "vault"})),
+    )
+    .await;
+    assert_eq!(hidden.json()["result"]["isError"], true);
+    assert!(!detail.text().contains("secret"));
+    // The Data MCP's own schema tools still show only what an agent can call.
+    let data = rpc_as(
+        &app,
+        "c-1",
+        call(5, "sp_api_get_endpoint", json!({"endpoint": "invoices"})),
+    )
+    .await;
+    let mut keys: Vec<String> = data.json()["result"]["structuredContent"]["actions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["list", "read"]);
+    let tools = rpc_as(&app, "c-1", msg(6, "tools/list", json!({}))).await;
+    assert!(!tool_names(&tools).iter().any(|n| n.starts_with("create_")));
+}
+
+#[test]
+fn the_entropy_floor_is_eight_distinct_bytes() {
+    // 16 bytes, 7 distinct: refused. 16 bytes, 8 distinct: accepted.
+    let seven = McpSettings::default().with_schema_token("abcdefgabcdefgab");
+    let eight = McpSettings::default().with_schema_token("abcdefghabcdefgh");
+    assert!(!seven.schema_token_usable());
+    assert!(!seven.verify_schema_token(Some("abcdefgabcdefgab")));
+    assert!(eight.schema_token_usable());
+    assert!(eight.verify_schema_token(Some("abcdefghabcdefgh")));
 }

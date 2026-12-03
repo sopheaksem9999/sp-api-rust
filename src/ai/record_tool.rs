@@ -149,6 +149,21 @@ impl<S: RecordStore + 'static> RecordTool<S> {
             &self.shared.runtime.settings,
         )
         .await;
+        // The size is measured as the executor measures it (the wire result), so a read
+        // and a write are judged by one rule.
+        if let Ok(result) = &outcome
+            && !result.is_error
+        {
+            let size = serde_json::to_vec(&result.to_wire())
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX);
+            if size > self.shared.runtime.settings.max_result_bytes {
+                return encode(&json!({"error": {"message": format!(
+                    "The result is too large (limit {} bytes). Narrow it with select, filters or a smaller limit.",
+                    self.shared.runtime.settings.max_result_bytes
+                )}}));
+            }
+        }
         let text = match outcome {
             Ok(result) if result.is_error => {
                 json!({"error": {"message": result.message.unwrap_or_default()}})
@@ -156,14 +171,7 @@ impl<S: RecordStore + 'static> RecordTool<S> {
             Ok(result) => result.structured.unwrap_or(Value::Null),
             Err(error) => json!({"error": {"code": error.code, "message": error.message}}),
         };
-        let encoded = encode(&text);
-        if encoded.len() > self.shared.runtime.settings.max_result_bytes {
-            return encode(&json!({"error": {"message": format!(
-                "The result is too large (limit {} bytes). Narrow it with select, filters or a smaller limit.",
-                self.shared.runtime.settings.max_result_bytes
-            )}}));
-        }
-        encoded
+        encode(&text)
     }
 
     /// Decodes the parameters that travel as JSON text and checks the id, so a wrong shape
