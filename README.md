@@ -56,7 +56,7 @@ sp-api-rust = { git = "<repository-url>", features = ["crud", "bulk", "openapi",
 Then register the service provider with your tables, and run the setup and validation commands:
 
 ```bash
-cargo run -- sp-api:setup      # publish configuration and migrations
+cargo run -- sp-api:setup      # print the environment keys and next steps (publishes nothing)
 cargo run -- migrate
 cargo run -- sp-api:validate   # check the configuration
 ```
@@ -133,7 +133,7 @@ Pagination is cursor-only (as in the PHP package's cursor mode); `page` is rejec
 
 | Command | Description |
 |---|---|
-| `sp-api:setup` | Publish configuration and migrations |
+| `sp-api:setup` | Print the environment keys and next steps (publishes nothing) |
 | `sp-api:validate` | Validate the configuration and tables |
 | `sp-api:list-tables` | List registered tables |
 | `sp-api:export-openapi` | Export the OpenAPI specification file |

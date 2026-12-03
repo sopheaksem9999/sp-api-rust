@@ -45,7 +45,7 @@ Feature `webhooks`. Tables `sp_webhook_endpoints`, `sp_webhook_subscriptions` an
 
 - Deliveries are signed: `X-Webhook-Signature` is a hex HMAC-SHA256 of the exact body, sent with `X-Webhook-Event`.
 - Endpoint URLs pass an SSRF check at write time and again at send time, with DNS pinned and redirects off.
-- Failed deliveries retry after 60 s and 300 s, then stop.
+- Failed deliveries (any non-2xx answer or transport error) are tried three times in all: retries come after 60 s and 300 s, then they stop.
 - Per-tenant limits keep one busy tenant from starving others. Endpoint and subscription creation have per-tenant caps.
 - Delivery rows are visible only to callers who can read the source table in full.
 
@@ -82,7 +82,7 @@ Features `mcp` and `ai`. Shared behaviour: [MCP support](/guide/module-mcp) and 
 Two endpoints, both off by default:
 
 - Schema: `POST /{api}/mcp/schema`, guarded by `SP_API_MCP_TOKEN`, exposes four `sp_api_*` schema tools.
-- Data: `POST /{api}/mcp`, `POST /{api}/mcp/message` and `GET /{api}/mcp/sse`, with user bearer authentication. It exposes the schema tools plus `list_`, `read_`, `create_`, `update_` and `delete_` tools per table.
+- Data: `POST /{api}/mcp` and `POST /{api}/mcp/message`, with user bearer authentication. `GET /{api}/mcp/sse` answers `405` (the legacy SSE transport is not served, as in PHP). It exposes the schema tools plus `list_`, `read_`, `create_`, `update_` and `delete_` tools per table.
 
 Exposure defaults are stricter than PHP: `SP_MCP_MODE=allowlist` shows only tables with `mcp(true)`, `SP_MCP_READ_ONLY=true` removes write tools, and the schema token must be at least 16 bytes.
 

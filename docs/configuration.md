@@ -24,7 +24,7 @@ Run `sp-api:validate` after changing configuration. It checks consistency and pr
 | `SP_ENABLE_TENANT_ID` | `false` | Turn tenant scoping on |
 | `SP_TENANT_COLUMN` | `tenant_id` | Tenant column name |
 | `SP_TENANT_HEADER` | `X-Tenant-ID` | Tenant request header |
-| `SP_ID_TYPE` | `integer` | Primary key type of built-in tables |
+| `SP_ID_TYPE` | `integer` | Primary key type of the built-in tables: `integer` or `uuid` |
 | `SP_DEFAULT_PER_PAGE` | `25` | Default page size |
 | `SP_PER_PAGE_MAX` | `10000` | Largest accepted page size |
 | `SP_BULK_OPERATIONS` | `true` | Serve the bulk routes |
@@ -54,7 +54,7 @@ See [Record tenancy](/guide/record-tenancy) for how the tenant is resolved.
 | `SP_LARAVEL_API_DOCS_ALLOW_PRIVATE_IPS` | `false` | Development only: lets the docs login reach loopback and private addresses. Ignored unless `APP_ENV` is `local` or `testing` |
 | `SP_LARAVEL_API_DOCS_ALLOW_PRIVATE_IPS_IN_PRODUCTION` | `false` | **Rust-only.** Explicit opt-in that keeps the switch above effective elsewhere. An `http://` login URL sends credentials in clear text |
 | `SP_LARAVEL_API_DOCS_LOGIN_TIMEOUT` | `10` | Docs login timeout in seconds |
-| `SP_LARAVEL_API_DOCS_LOGIN_RATE_LIMIT` | `10` | Docs login attempts allowed per window |
+| `SP_LARAVEL_API_DOCS_LOGIN_RATE_LIMIT` | `10` | **Rust-only.** Docs login attempts one client may make per minute (PHP leaves this to the host) |
 | `SP_LARAVEL_API_DOCS_SERVER_URL` | unset | Server URL written into the OpenAPI spec |
 | `SP_LARAVEL_API_OPENAPI_OUTPUT` | `openapi-schema.json` | File written by `sp-api:export-openapi` |
 | `SP_LARAVEL_API_DOCS_SCALAR_URL` | Scalar bundle URL | Script URL of the Scalar UI |
@@ -77,14 +77,14 @@ See [Record tenancy](/guide/record-tenancy) for how the tenant is resolved.
 | `SP_AUDIT_QUEUE_NAME` | unset | Queue name |
 | `SP_AUDIT_DIFF_ONLY` | `true` | Store only changed fields (PHP defaults to `false`) |
 | `SP_AUDIT_EXCLUDED_EVENTS` | empty | Events never audited |
-| `SP_AUDIT_EXCLUDED_ATTRIBUTES` | `password`, `remember_token`, `email_verified_at`, timestamps | Attributes never stored |
+| `SP_AUDIT_EXCLUDED_ATTRIBUTES` | `password`, `remember_token`, `email_verified_at`, `created_at`, `updated_at`, `deleted_at` | Attributes never stored |
 | `SP_AUDIT_LOG_RELATIONSHIPS` | `false` | Keep nested relation data in snapshots |
 | `SP_AUDIT_SUBJECT_FIELDS` | `name`, `title`, `ref_number`, `account_name`, `entity` | First present field names an entry's subject |
 | `SP_AUDIT_RECAP_MAX_FIELDS` | `6` | Fields named in a recap line |
-| `SP_AUDIT_STATS_MAX_ROWS` | `10000` | Newest rows the `stats` function scans |
-| `SP_AUDIT_RETENTION_DAYS` | `365` | Age used by `sp-api:clean-audit-logs` |
+| `SP_AUDIT_STATS_MAX_ROWS` | `10000` | **Rust-only.** Newest rows the `stats` function scans; a larger result is flagged `truncated` (PHP runs SQL aggregates) |
+| `SP_AUDIT_RETENTION_DAYS` | `365` | Age used by `sp-api:clean-audit-logs`. `0` keeps entries forever (the command then needs `--days`, and `sp-api:validate` warns) |
 | `SP_AUDIT_MAX_PAYLOAD_BYTES` | `65536` | **Rust-only.** Cap per stored snapshot; `0` stores whole snapshots like PHP |
-| `SP_AUDIT_MAX_PENDING` | `10000` | **Rust-only.** Batches running at once; `0` is unlimited |
+| `SP_AUDIT_MAX_PENDING` | `10000` | **Rust-only.** Audit batches queued or running at once in this process; `0` is unlimited |
 | `SP_AUDIT_ENQUEUE_WAIT_MS` | `200` | **Rust-only.** How long a batch waits for a slot before it is dropped and counted |
 | `SP_AUDIT_TASK_TIMEOUT` | `30` | **Rust-only.** Seconds an inline write may take; `0` is none |
 
@@ -97,15 +97,15 @@ See [Record tenancy](/guide/record-tenancy) for how the tenant is resolved.
 | `SP_WEBHOOKS_ENABLED` | `false` | Register the webhook tables and fire deliveries |
 | `SP_WEBHOOKS_QUEUE` | unset | Queue name |
 | `SP_WEBHOOKS_QUEUE_CONNECTION` | unset | Queue connection |
-| `SP_WEBHOOKS_MAX_PAYLOAD` | `1048576` | Largest payload in bytes |
-| `SP_WEBHOOKS_ALLOW_PRIVATE_IPS` | `false` | Development only: allow private addresses |
+| `SP_WEBHOOKS_MAX_PAYLOAD` | `1048576` | Largest payload in bytes; a larger body is not sent. `0` is no limit |
+| `SP_WEBHOOKS_ALLOW_PRIVATE_IPS` | `false` | Development only: skips the private-address (SSRF) checks |
 | `SP_WEBHOOKS_TIMEOUT` | `10` | Seconds per delivery |
 | `SP_WEBHOOKS_RESPONSE_BODY_MAX` | `2048` | **Rust-only.** Bytes of response body kept on a delivery row |
-| `SP_WEBHOOKS_MAX_ENDPOINTS_PER_EVENT` | `50` | Endpoints notified per event |
-| `SP_WEBHOOKS_MAX_CONCURRENCY` | `8` | **Rust-only.** Deliveries in flight |
-| `SP_WEBHOOKS_MAX_PENDING` | `1000` | **Rust-only.** Batches waiting |
-| `SP_WEBHOOKS_MAX_PENDING_PER_TENANT` | `100` | **Rust-only.** Batches waiting per tenant |
-| `SP_WEBHOOKS_MAX_CONCURRENCY_PER_TENANT` | `2` | **Rust-only.** Deliveries in flight per tenant |
+| `SP_WEBHOOKS_MAX_ENDPOINTS_PER_EVENT` | `50` | **Rust-only.** Endpoints notified per event; the rest are counted as dropped. `0` is no limit |
+| `SP_WEBHOOKS_MAX_CONCURRENCY` | `8` | **Rust-only.** Fan-out batches processed at once per process |
+| `SP_WEBHOOKS_MAX_PENDING` | `1000` | **Rust-only.** Fan-out batches in flight or waiting, all tenants together |
+| `SP_WEBHOOKS_MAX_PENDING_PER_TENANT` | `100` | **Rust-only.** Batches one tenant may have in flight or waiting; beyond it they are dropped and counted. `0` is no limit |
+| `SP_WEBHOOKS_MAX_CONCURRENCY_PER_TENANT` | `2` | **Rust-only.** Batches one tenant may process at once, out of `SP_WEBHOOKS_MAX_CONCURRENCY` |
 | `SP_WEBHOOKS_MAX_ENDPOINTS_PER_TENANT` | `100` | **Rust-only.** Endpoints a tenant may create; `0` is unlimited |
 | `SP_WEBHOOKS_MAX_SUBSCRIPTIONS_PER_TENANT` | `1000` | **Rust-only.** Subscriptions a tenant may create; `0` is unlimited |
 | `SP_WEBHOOKS_RETENTION_DAYS` | `30` | **Rust-only.** Age used by `sp-api:clean-webhook-deliveries` |
@@ -167,7 +167,7 @@ See [Record tenancy](/guide/record-tenancy) for how the tenant is resolved.
 | --- | --- | --- |
 | `SP_API_MCP_ENABLED` | `false` | Serve the schema endpoint `POST /{api}/mcp/schema` |
 | `SP_RECORD_MCP_ENABLED` | `false` | Serve the data endpoints |
-| `SP_API_MCP_TOKEN` | unset | Bearer token of the schema endpoint. Under 16 bytes the endpoint refuses every call |
+| `SP_API_MCP_TOKEN` | unset | Bearer token of the schema endpoint. Unset, empty, under 16 bytes or with fewer than 8 distinct bytes, the endpoint refuses every call (PHP lets `local` through) |
 | `SP_MCP_READ_ONLY` | `true` | Remove the create, update and delete tools |
 | `SP_MCP_MODE` | `allowlist` | `allowlist` exposes only tables with `mcp(true)`; `all` exposes every table unless `mcp(false)`. PHP defaults to `all` |
 | `SP_MCP_SCOPE_READ` / `SP_MCP_SCOPE_WRITE` | `mcp:read` / `mcp:write` | Required scopes |
