@@ -17,9 +17,57 @@ pub struct SpApiRegistry {
     table_registry: TableRegistry,
     rpc: RpcRegistry,
     access: AccessControl,
+    #[cfg(feature = "audit")]
+    audit_queue: Option<AuditQueueHandle>,
+    #[cfg(feature = "audit")]
+    audit_filter: Option<AuditFilterHandle>,
+}
+
+#[cfg(feature = "audit")]
+#[derive(Clone)]
+struct AuditFilterHandle(std::sync::Arc<dyn crate::modules::audit::AuditLogFilter>);
+
+#[cfg(feature = "audit")]
+impl std::fmt::Debug for AuditFilterHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuditLogFilter")
+    }
+}
+
+/// Shared handle to the host's audit queue (so the registry stays `Debug` + `Clone`).
+#[cfg(feature = "audit")]
+#[derive(Clone)]
+struct AuditQueueHandle(std::sync::Arc<dyn crate::modules::audit::AuditQueue>);
+
+#[cfg(feature = "audit")]
+impl std::fmt::Debug for AuditQueueHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuditQueue")
+    }
 }
 
 impl SpApiRegistry {
+    /// Where audit jobs go instead of the application's `laravel::queue` (tests, hosts
+    /// with their own queue).
+    #[cfg(feature = "audit")]
+    pub fn audit_queue(
+        &mut self,
+        queue: impl crate::modules::audit::AuditQueue + 'static,
+    ) -> &mut Self {
+        self.audit_queue = Some(AuditQueueHandle(std::sync::Arc::new(queue)));
+        self
+    }
+
+    /// Admission policy for audit entries (PHP `audit.filter`).
+    #[cfg(feature = "audit")]
+    pub fn audit_filter(
+        &mut self,
+        filter: impl crate::modules::audit::AuditLogFilter + 'static,
+    ) -> &mut Self {
+        self.audit_filter = Some(AuditFilterHandle(std::sync::Arc::new(filter)));
+        self
+    }
+
     pub fn register_name(&mut self, table: impl Into<String>) -> &mut Self {
         self.tables.push(table.into());
         self
@@ -118,6 +166,32 @@ fn with_builtin_tables(mut tables: TableRegistry, config: &Config) -> TableRegis
     tables
 }
 
+/// With the `audit` feature and `SpAuditConfig::enabled`, the built-in `sp_audit_logs` table
+/// joins the registry (PHP merges `config('audit.tables')`). A host table of the same name wins.
+#[cfg(feature = "audit")]
+fn with_audit_table(mut tables: TableRegistry, config: &Config) -> TableRegistry {
+    use crate::config::SpAuditConfig;
+    use crate::schema::IdType;
+
+    let audit = config.section::<SpAuditConfig>();
+    if !audit.enabled || tables.get(&audit.table).is_ok() {
+        return tables;
+    }
+    let record = config.section::<SpRecordConfig>();
+    let id_type = if record.id_type.eq_ignore_ascii_case("uuid") {
+        IdType::Uuid
+    } else {
+        IdType::Integer
+    };
+    let tenant = record
+        .enable_tenant_id
+        .then_some(record.tenant_column.as_str());
+    let mut table = crate::modules::audit::audit_logs_table(id_type, tenant);
+    table.name.clone_from(&audit.table);
+    tables.register_table(table);
+    tables
+}
+
 #[derive(Default)]
 pub struct SpApiRustServiceProvider {
     registry: SpApiRegistry,
@@ -156,10 +230,14 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let tables = self.registry.table_registry().clone();
         #[cfg(feature = "permissions")]
         let tables = with_builtin_tables(tables, app.config());
+        #[cfg(feature = "audit")]
+        let tables = with_audit_table(tables, app.config());
         app.instance(self.registry.clone());
         app.instance(tables.clone());
         app.instance(self.meta_registry.clone());
-        app.instance(self.registry.rpc_registry().clone());
+        #[allow(unused_mut)]
+        let mut rpc = self.registry.rpc_registry().clone();
+        let record_store = InMemoryRecordStore::new();
         // Query cache over the application's `laravel::cache` store (PHP binds
         // `QueryCacheService` and listens with `InvalidateRecordCacheListener`): the record
         // service reads through it and runs the listener after every committed write.
@@ -167,11 +245,46 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let store = LaravelCacheStore::new(cache_config.store.clone());
         let query_cache = QueryCacheService::new(cache_config, store);
         app.instance(query_cache.clone());
-        app.instance(
-            RecordService::new(InMemoryRecordStore::new(), tables)
-                .with_access_control(self.registry.access().clone())
-                .with_query_cache(query_cache),
-        );
+        #[allow(unused_mut)]
+        let mut records = RecordService::new(record_store.clone(), tables.clone())
+            .with_access_control(self.registry.access().clone())
+            .with_query_cache(query_cache);
+        #[cfg(feature = "audit")]
+        {
+            use crate::modules::audit::{
+                AuditLogService, AuditSettings, LaravelAuditQueue, LogRecordAuditListener,
+                SyncAuditQueue,
+            };
+            let audit = app
+                .config()
+                .section::<crate::config::SpAuditConfig>()
+                .clone();
+            if audit.enabled {
+                let settings = AuditSettings::from_config(&audit);
+                let service =
+                    AuditLogService::new(record_store.clone(), tables.clone(), settings.clone());
+                let queue: std::sync::Arc<dyn crate::modules::audit::AuditQueue> =
+                    match &self.registry.audit_queue {
+                        Some(handle) => handle.0.clone(),
+                        None if settings.queue_enabled => std::sync::Arc::new(LaravelAuditQueue {
+                            connection: audit.queue_connection.clone(),
+                            queue: audit.queue_name.clone(),
+                        }),
+                        None => std::sync::Arc::new(SyncAuditQueue::new(service.clone())),
+                    };
+                let mut listener = LogRecordAuditListener::new(tables.clone(), settings, queue);
+                if let Some(filter) = &self.registry.audit_filter {
+                    listener = listener.with_filter(filter.0.clone());
+                }
+                if rpc.find_table(&audit.table, "stats").is_none() {
+                    crate::modules::audit::register_rpc(&mut rpc, &service);
+                }
+                app.instance(service);
+                records = records.with_audit_observer(std::sync::Arc::new(listener));
+            }
+        }
+        app.instance(rpc);
+        app.instance(records);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

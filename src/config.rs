@@ -61,12 +61,73 @@ pub struct SpAttachmentsConfig {
     pub max_temp_timeout_minutes: u64,
 }
 
+/// Audit trail (PHP `config/sp-audit.php`). See [`crate::modules::audit`].
 #[derive(Debug, Clone, Section)]
 pub struct SpAuditConfig {
+    /// PHP `audit.enabled` (`SP_LARAVEL_API_AUDIT_LOG_ENABLED`, PHP default `false`).
     #[env("SP_AUDIT_ENABLED", default = true)]
     pub enabled: bool,
+    /// PHP `audit.audit_log_model`.
     #[env("SP_AUDIT_TABLE", default = "sp_audit_logs")]
     pub table: String,
+    /// PHP `audit.queue_enabled`. `true` (the default here, PHP `false`) dispatches
+    /// `AuditLogJob` to the queue; `false` writes the entry inline after the commit. Either
+    /// way an audit failure never fails the write.
+    #[env("SP_AUDIT_QUEUE_ENABLED", default = true)]
+    pub queue_enabled: bool,
+    /// PHP `audit.queue_connection`; `None` uses the default connection.
+    #[env("SP_AUDIT_QUEUE_CONNECTION")]
+    pub queue_connection: Option<String>,
+    /// PHP `audit.queue_name`; `None` uses the job's default queue.
+    #[env("SP_AUDIT_QUEUE_NAME")]
+    pub queue_name: Option<String>,
+    /// PHP `audit.store_diff_only`: only the changed attributes are kept in `old_data` /
+    /// `new_data` of an `updated` entry (PHP default `false`).
+    #[env("SP_AUDIT_DIFF_ONLY", default = true)]
+    pub store_diff_only: bool,
+    /// PHP `audit.excluded_events`: `created`, `updated`, `deleted`, `restored`.
+    #[env("SP_AUDIT_EXCLUDED_EVENTS", separator = ",", default = Vec::<String>::new())]
+    pub excluded_events: Vec<String>,
+    /// PHP `audit.excluded_attributes`: never written to the trail, whatever the table.
+    #[env(
+        "SP_AUDIT_EXCLUDED_ATTRIBUTES",
+        separator = ",",
+        default = vec![
+            "password".to_owned(),
+            "remember_token".to_owned(),
+            "email_verified_at".to_owned(),
+            "created_at".to_owned(),
+            "updated_at".to_owned(),
+            "deleted_at".to_owned(),
+        ]
+    )]
+    pub excluded_attributes: Vec<String>,
+    /// PHP `audit.log_relationships`: keep nested relation data in the snapshots.
+    #[env("SP_AUDIT_LOG_RELATIONSHIPS", default = false)]
+    pub log_relationships: bool,
+    /// PHP `audit.subject_fields`: the first present one names an entry's `subject`.
+    #[env(
+        "SP_AUDIT_SUBJECT_FIELDS",
+        separator = ",",
+        default = vec![
+            "name".to_owned(),
+            "title".to_owned(),
+            "ref_number".to_owned(),
+            "account_name".to_owned(),
+            "entity".to_owned(),
+        ]
+    )]
+    pub subject_fields: Vec<String>,
+    /// PHP `audit.recap_max_fields`.
+    #[env("SP_AUDIT_RECAP_MAX_FIELDS", default = 6)]
+    pub recap_max_fields: u32,
+    /// PHP `audit.retention_days`; `0` keeps entries forever.
+    #[env("SP_AUDIT_RETENTION_DAYS", default = 365)]
+    pub retention_days: u32,
+    /// PHP `audit.entity_labels` (`table => label`).
+    pub entity_labels: BTreeMap<String, String>,
+    /// PHP `audit.main_field_labels` (`column => label`).
+    pub main_field_labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Section)]

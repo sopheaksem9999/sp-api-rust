@@ -189,6 +189,9 @@ pub struct TableSchema {
     /// `true` (the default, PHP `disableCache: true`): reads of this table are never cached.
     /// Query caching is opt-in per table: set `false` and enable `SpCacheConfig::enabled`.
     pub disable_cache: bool,
+    /// `true`: writes to this table never reach the audit trail (PHP `disableAuditLog`,
+    /// default `false`).
+    pub disable_audit_log: bool,
 }
 
 impl TableSchema {
@@ -218,6 +221,7 @@ impl TableSchema {
             can_upsert: true,
             owner_column: None,
             disable_cache: true,
+            disable_audit_log: false,
         }
     }
 
@@ -370,6 +374,12 @@ impl TableSchema {
 
     /// Opts the table in (`false`) or out (`true`, default) of query caching
     /// (PHP `disableCache`).
+    /// PHP `disableAuditLog`: keeps this table's writes out of the audit trail.
+    pub fn disable_audit_log(mut self, disabled: bool) -> Self {
+        self.disable_audit_log = disabled;
+        self
+    }
+
     pub fn disable_cache(mut self, disabled: bool) -> Self {
         self.disable_cache = disabled;
         self

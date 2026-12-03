@@ -37,6 +37,37 @@ fn is_valid_request_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
+/// Longest `User-Agent` kept (the `sp_audit_logs.user_agent` column is a 255-character string).
+const MAX_USER_AGENT_LEN: usize = 255;
+
+tokio::task_local! {
+    static CLIENT_CONTEXT: ClientContext;
+}
+
+/// Who and what the current request is, as the server saw it (never a client-supplied
+/// identity header): the correlation id, the client address (through the trusted-proxy
+/// settings) and the `User-Agent`. [`RequestIdMiddleware`] scopes it around the handler, so
+/// the audit trail can stamp it on writes made while the request runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientContext {
+    pub request_id: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl ClientContext {
+    /// The context of the request running on this task, if any.
+    pub fn current() -> Option<Self> {
+        CLIENT_CONTEXT.try_with(Clone::clone).ok()
+    }
+
+    /// Runs `future` with `self` as the current context (hosts and tests that make writes
+    /// outside an HTTP request).
+    pub async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
+        CLIENT_CONTEXT.scope(self, future).await
+    }
+}
+
 /// Reads `X-Request-ID` (or generates a UUID), stores [`RequestId`] in request extensions,
 /// and echoes `X-Request-ID` on the response.
 #[derive(Debug, Clone, Copy, Default)]
@@ -46,7 +77,14 @@ impl Middleware for RequestIdMiddleware {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         let id = sanitize_or_generate(request.header(REQUEST_ID_HEADER));
         request.extensions_mut().insert(RequestId(id.clone()));
-        let response = next.run(request).await;
+        let context = ClientContext {
+            request_id: Some(id.clone()),
+            ip_address: Some(request.ip().to_string()),
+            user_agent: request
+                .header("user-agent")
+                .map(|agent| agent.chars().take(MAX_USER_AGENT_LEN).collect()),
+        };
+        let response = context.scope(next.run(request)).await;
         Ok(response.with_header(REQUEST_ID_HEADER, id))
     }
 }

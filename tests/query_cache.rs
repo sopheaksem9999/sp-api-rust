@@ -868,6 +868,7 @@ async fn listener_bumps_only_the_events_table_and_tenant() {
             id: json!(2),
             record: json!({"id": 2, "tenant_id": "B"}),
             tenant_id: Some("B".to_owned()),
+            previous: None,
         })
         .await;
     assert_eq!(

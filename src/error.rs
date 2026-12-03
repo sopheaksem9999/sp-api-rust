@@ -100,6 +100,11 @@ impl SpApiError {
         self
     }
 
+    /// The HTTP status of the error.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
     pub fn allow(&self) -> Option<&str> {
         self.allow.as_deref()
     }

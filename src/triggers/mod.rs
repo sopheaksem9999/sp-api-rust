@@ -20,12 +20,19 @@ pub enum RecordEvent {
         id: Value,
         record: Value,
         tenant_id: Option<String>,
+        /// A child row written through its parent's nested payload (PHP audits the parent
+        /// only).
+        #[serde(default)]
+        nested: bool,
     },
     RecordUpdated {
         table: String,
         id: Value,
         record: Value,
         tenant_id: Option<String>,
+        /// The row as it was before the write, for the audit trail's old/new diff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<Value>,
     },
     RecordDeleted {
         table: String,

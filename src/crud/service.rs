@@ -986,6 +986,8 @@ pub struct RecordService<S: RecordStore = InMemoryRecordStore> {
     event_sink: Option<EventSink>,
     query_cache: Option<QueryCacheService>,
     cache_listener: Option<InvalidateRecordCacheListener>,
+    #[cfg(feature = "audit")]
+    audit: Option<Arc<dyn crate::modules::audit::AuditObserver>>,
 }
 
 impl<S: RecordStore> RecordService<S> {
@@ -1000,6 +1002,8 @@ impl<S: RecordStore> RecordService<S> {
             event_sink: None,
             query_cache: None,
             cache_listener: None,
+            #[cfg(feature = "audit")]
+            audit: None,
         }
     }
 
@@ -1038,6 +1042,19 @@ impl<S: RecordStore> RecordService<S> {
 
     pub fn query_cache(&self) -> Option<&QueryCacheService> {
         self.query_cache.as_ref()
+    }
+
+    /// Hangs the audit trail off the post-commit event path (PHP `LogRecordAuditListener`):
+    /// after every committed write the observer sees the events together with the caller
+    /// ([`WriteOptions::actor_id`], tenant) and the current request
+    /// ([`crate::http::middleware::ClientContext`]).
+    #[cfg(feature = "audit")]
+    pub fn with_audit_observer(
+        mut self,
+        observer: Arc<dyn crate::modules::audit::AuditObserver>,
+    ) -> Self {
+        self.audit = Some(observer);
+        self
     }
 
     pub fn with_event_sink(mut self, sink: EventSink) -> Self {
@@ -1474,7 +1491,7 @@ impl<S: RecordStore> RecordService<S> {
         match result {
             Ok(record) => {
                 self.store.commit(tx).await?;
-                self.emit_events(pending_events).await;
+                self.emit_events(pending_events, opts).await;
                 Ok(record)
             }
             Err(err) => {
@@ -1534,7 +1551,7 @@ impl<S: RecordStore> RecordService<S> {
             )
             .await
             .and_then(|found| found.ok_or_else(|| not_found_error(&schema.name, id)));
-        self.finish_tx(tx, res, pending_events).await
+        self.finish_tx(tx, res, pending_events, opts).await
     }
 
     /// Runs `ops` against `table` inside **one** transaction, reusing the single-write
@@ -1637,7 +1654,7 @@ impl<S: RecordStore> RecordService<S> {
         }
         .await;
 
-        self.finish_tx(tx, res, pending_events).await?;
+        self.finish_tx(tx, res, pending_events, opts).await?;
         Ok(outcomes)
     }
 
@@ -1648,11 +1665,12 @@ impl<S: RecordStore> RecordService<S> {
         tx: S::Tx,
         res: Result<T, SpApiError>,
         events: Vec<RecordEvent>,
+        opts: &WriteOptions,
     ) -> Result<T, SpApiError> {
         match res {
             Ok(value) => {
                 self.store.commit(tx).await?;
-                self.emit_events(events).await;
+                self.emit_events(events, opts).await;
                 Ok(value)
             }
             Err(err) => {
@@ -1798,7 +1816,7 @@ impl<S: RecordStore> RecordService<S> {
         match res {
             Ok((record, event)) => {
                 self.store.commit(tx).await?;
-                self.emit_events(vec![event]).await;
+                self.emit_events(vec![event], opts).await;
                 Ok(record)
             }
             Err(err) => {
@@ -1862,7 +1880,7 @@ impl<S: RecordStore> RecordService<S> {
         match res {
             Ok((record, event)) => {
                 self.store.commit(tx).await?;
-                self.emit_events(vec![event]).await;
+                self.emit_events(vec![event], opts).await;
                 Ok(record)
             }
             Err(err) => {
@@ -1919,7 +1937,7 @@ impl<S: RecordStore> RecordService<S> {
         }
         .await;
 
-        self.finish_tx(tx, res, events).await?;
+        self.finish_tx(tx, res, events, opts).await?;
         Ok(UpsertResult {
             records,
             created_count,
@@ -1951,7 +1969,9 @@ impl<S: RecordStore> RecordService<S> {
             .find_by_keys(tx, schema, &data, conflict_keys, opts.tenant_id.as_deref())
             .await?;
 
+        let mut previous = None;
         let (record, created) = if let Some(existing_row) = existing {
+            previous = Some(existing_row.clone());
             let existing_id = existing_row
                 .get(&schema.primary_key)
                 .cloned()
@@ -2002,6 +2022,7 @@ impl<S: RecordStore> RecordService<S> {
                 id: pk,
                 record: record.clone(),
                 tenant_id: opts.tenant_id.clone(),
+                nested: false,
             }
         } else {
             RecordEvent::RecordUpdated {
@@ -2009,6 +2030,7 @@ impl<S: RecordStore> RecordService<S> {
                 id: pk,
                 record: record.clone(),
                 tenant_id: opts.tenant_id.clone(),
+                previous,
             }
         });
         Ok((record, created))
@@ -2042,7 +2064,7 @@ impl<S: RecordStore> RecordService<S> {
             )
             .await
             .and_then(|found| found.ok_or_else(|| not_found_error(&schema.name, id)));
-        self.finish_tx(tx, res, pending_events).await
+        self.finish_tx(tx, res, pending_events, opts).await
     }
 
     /// Updates `id` inside `tx` (nested authorization, optimistic concurrency, payload
@@ -2130,6 +2152,7 @@ impl<S: RecordStore> RecordService<S> {
             id: pk,
             record: updated.clone(),
             tenant_id: opts.tenant_id.clone(),
+            previous: Some(current),
         });
 
         Ok(Some(updated))
@@ -2185,6 +2208,7 @@ impl<S: RecordStore> RecordService<S> {
                 id: pk,
                 record: created.clone(),
                 tenant_id: opts.tenant_id.clone(),
+                nested: false,
             });
 
             Ok(created)
@@ -2256,9 +2280,15 @@ impl<S: RecordStore> RecordService<S> {
                 {
                     map.insert(col.clone(), Value::String(val.clone()));
                 }
+                let first_event = pending_events.len();
                 let child_record = self
                     .create_in_tx(tx, &child_schema, item, opts, pending_events)
                     .await?;
+                for event in &mut pending_events[first_event..] {
+                    if let RecordEvent::RecordCreated { nested, .. } = event {
+                        *nested = true;
+                    }
+                }
                 created_children.push(child_record);
             }
 
@@ -2498,7 +2528,29 @@ impl<S: RecordStore> RecordService<S> {
     /// already durable, so a dropped request future (client disconnect, timeout) must not
     /// skip the invalidation or the sink. A failing or panicking invalidation never stops the
     /// sink.
-    async fn emit_events(&self, events: Vec<RecordEvent>) {
+    async fn emit_events(&self, events: Vec<RecordEvent>, opts: &WriteOptions) {
+        #[cfg(feature = "audit")]
+        let audit = self.audit.clone().map(|observer| {
+            (
+                observer,
+                events.clone(),
+                crate::modules::audit::AuditContext::capture(opts),
+            )
+        });
+        #[cfg(not(feature = "audit"))]
+        let _ = opts;
+        self.emit_to_cache_and_sink(events).await;
+        // The write is committed: whatever the audit trail does (a failing queue, a
+        // panicking filter) can no longer change its outcome, so it runs detached and its
+        // result is ignored.
+        #[cfg(feature = "audit")]
+        if let Some((observer, events, context)) = audit {
+            crate::cache::run_detached(async move { observer.observe(events, context).await })
+                .await;
+        }
+    }
+
+    async fn emit_to_cache_and_sink(&self, events: Vec<RecordEvent>) {
         let listener = self.cache_listener.clone().filter(|_| {
             self.query_cache
                 .as_ref()
