@@ -1693,6 +1693,8 @@ impl<S: RecordStore> RecordService<S> {
         let mut tx = self.store.begin_tx().await?;
         let mut pending_events = Vec::new();
         let mut outcomes = Vec::with_capacity(ops.len());
+        let mut upserted: Vec<(Value, Value)> = Vec::new();
+        let mut upsert_keys: Vec<String> = Vec::new();
         let res: Result<(), SpApiError> = async {
             for (index, op) in ops.into_iter().enumerate() {
                 let outcome = match op {
@@ -1759,6 +1761,21 @@ impl<S: RecordStore> RecordService<S> {
                                 &mut pending_events,
                             )
                             .await?;
+                        let match_on: Vec<String> = if conflict_keys.is_empty() {
+                            vec![schema.primary_key.clone()]
+                        } else {
+                            conflict_keys.clone()
+                        };
+                        let key_row: serde_json::Map<String, Value> = match_on
+                            .iter()
+                            .filter_map(|k| record.get(k).map(|v| (k.clone(), v.clone())))
+                            .collect();
+                        let id = record
+                            .get(&schema.primary_key)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        upserted.push((id, Value::Object(key_row)));
+                        upsert_keys = match_on;
                         BatchOutcome::Upserted { record, created }
                     }
                 };
@@ -1768,6 +1785,16 @@ impl<S: RecordStore> RecordService<S> {
         }
         .await;
 
+        if res.is_ok() && !upserted.is_empty() {
+            let (ids, keys) = upserted.into_iter().unzip();
+            pending_events.push(RecordEvent::RecordsUpserted {
+                table: schema.name.clone(),
+                ids,
+                match_on: upsert_keys,
+                keys,
+                tenant_id: opts.tenant_id.clone(),
+            });
+        }
         self.finish_tx(tx, res, pending_events, opts).await?;
         Ok(outcomes)
     }

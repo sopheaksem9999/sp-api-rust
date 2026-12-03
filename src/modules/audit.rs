@@ -700,6 +700,8 @@ impl ListenerInner {
             return None;
         }
         let (table, id, record, tenant_id, kind, previous, restored) = match event {
+            // A summary for the realtime broadcast; its rows are audited one by one.
+            RecordEvent::RecordsUpserted { .. } => return None,
             RecordEvent::RecordCreated {
                 table,
                 id,

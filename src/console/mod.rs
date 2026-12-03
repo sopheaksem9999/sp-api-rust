@@ -25,6 +25,9 @@ use crate::schema::TableRegistry;
 /// The configuration the commands read, captured when the provider registers.
 #[derive(Debug, Clone)]
 pub struct ConsoleSettings {
+    /// The host declared the in-memory record store the real one
+    /// ([`crate::SpApiRegistry::acknowledge_in_memory_store`]).
+    pub audit_store_acknowledged: bool,
     pub record: SpRecordConfig,
     pub pgsql: SpPgsqlConfig,
     #[cfg(feature = "audit")]
@@ -733,6 +736,15 @@ mod audit_cleanup {
             settings: Inject<ConsoleSettings>,
             records: Inject<RecordService<InMemoryRecordStore>>,
         ) -> laravel::Result<u8> {
+            // The record store this crate wires is in memory: against any other database the
+            // command would report "nothing to delete" and prune nothing. Refuse, never lie.
+            let table_known = records.registry().get(&settings.audit.table).is_ok();
+            if !settings.audit_store_acknowledged || !table_known {
+                console.error(
+                    "Refusing to run: the audit table is not backed by the record store this command operates on (the shipped store is in memory). Prune the audit table in your database, or declare the in-memory store with SpApiRegistry::acknowledge_in_memory_store().",
+                );
+                return Ok(1);
+            }
             let days = self.days.unwrap_or(settings.audit.retention_days);
             if self.days.is_none() && settings.audit.retention_days == 0 {
                 console.error(

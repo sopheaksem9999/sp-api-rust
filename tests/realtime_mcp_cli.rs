@@ -55,6 +55,14 @@ fn registry() -> TableRegistry {
             .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
             .column(ColumnDef::new("name", ColumnType::String).nullable(true)),
     );
+    r.register_table(
+        TableSchema::new("accounts")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("password", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("remember_token", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("api_token", ColumnType::String).nullable(true)),
+    );
     r
 }
 
@@ -71,6 +79,7 @@ fn harness(enabled: bool, tables: &[&str]) -> H {
         RealtimeSettings {
             enabled,
             tables: tables.iter().map(|t| (*t).to_owned()).collect(),
+            excluded_attributes: vec!["api_token".to_owned()],
         },
         Arc::new(bc.clone()),
     );
@@ -341,6 +350,7 @@ async fn a_huge_batch_is_capped_and_the_rest_counted() {
         RealtimeSettings {
             enabled: true,
             tables: vec![],
+            excluded_attributes: vec![],
         },
         Arc::new(bc.clone()),
     );
@@ -366,6 +376,7 @@ async fn unsafe_tenant_or_unknown_table_is_dropped_not_misrouted() {
         RealtimeSettings {
             enabled: true,
             tables: vec![],
+            excluded_attributes: vec![],
         },
         Arc::new(bc.clone()),
     );
@@ -384,6 +395,236 @@ async fn unsafe_tenant_or_unknown_table_is_dropped_not_misrouted() {
         .await;
     assert!(bc.messages().is_empty());
     assert_eq!(observer.dropped_count(), 3);
+}
+
+#[tokio::test]
+async fn passwords_tokens_and_audit_excluded_attributes_never_reach_the_payload() {
+    let h = harness(true, &[]);
+    let o = WriteOptions::trusted();
+    let row = h
+        .service
+        .create(
+            "accounts",
+            json!({"name": "a", "password": "HASH1", "remember_token": "RT1", "api_token": "AT1"}),
+            &o,
+        )
+        .await
+        .unwrap();
+    h.service
+        .patch(
+            "accounts",
+            &row["id"],
+            json!({"password": "HASH2", "name": "b"}),
+            &o,
+            None,
+        )
+        .await
+        .unwrap();
+    settle().await;
+    let m = h.bc.messages();
+    assert_eq!(m.len(), 2);
+    let text = serde_json::to_string(&m).unwrap();
+    for leaked in [
+        "HASH1",
+        "HASH2",
+        "RT1",
+        "AT1",
+        "password",
+        "remember_token",
+        "api_token",
+    ] {
+        assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+    }
+    assert_eq!(m[1].payload["record"]["name"], "b");
+}
+
+#[tokio::test]
+async fn a_bulk_upsert_broadcasts_one_upserted_event_like_php() {
+    let h = harness(true, &[]);
+    let o = WriteOptions::trusted();
+    h.service
+        .create("tasks", json!({"name": "old"}), &o)
+        .await
+        .unwrap();
+    settle().await;
+    let before = h.bc.messages().len();
+    let keys = vec!["name".to_owned()];
+    let ops = vec![
+        BatchOp::Upsert {
+            payload: json!({"name": "old"}),
+            conflict_keys: keys.clone(),
+        },
+        BatchOp::Upsert {
+            payload: json!({"name": "new1"}),
+            conflict_keys: keys.clone(),
+        },
+        BatchOp::Upsert {
+            payload: json!({"name": "new2"}),
+            conflict_keys: keys.clone(),
+        },
+    ];
+    h.service
+        .batch("tasks", ops, &o, |_, _| None)
+        .await
+        .unwrap();
+    settle().await;
+    let m: Vec<_> = h.bc.messages().into_iter().skip(before).collect();
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(m[0].event, "tasks.upserted");
+    assert_eq!(m[0].channel, "private-tenant.global");
+    assert_eq!(m[0].payload["action"], "upserted");
+    assert_eq!(
+        m[0].payload["record"],
+        json!({"count": 3, "match_on": ["name"], "keys": [{"name": "old"}, {"name": "new1"}, {"name": "new2"}]})
+    );
+    // A mixed batch still announces its plain creates one by one.
+    let ops = vec![
+        BatchOp::Create(json!({"name": "c"})),
+        BatchOp::Upsert {
+            payload: json!({"name": "u"}),
+            conflict_keys: keys,
+        },
+    ];
+    h.service
+        .batch("tasks", ops, &o, |_, _| None)
+        .await
+        .unwrap();
+    settle().await;
+    let events: Vec<String> =
+        h.bc.messages()
+            .into_iter()
+            .skip(before + 1)
+            .map(|m| m.event)
+            .collect();
+    assert_eq!(events, ["tasks.created", "tasks.upserted"]);
+    // The single-row upsert is still created / updated.
+    h.service
+        .upsert("tasks", json!({"name": "solo"}), &["name".to_owned()], &o)
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.bc.messages().last().unwrap().event, "tasks.created");
+}
+
+#[tokio::test]
+async fn upserted_keys_are_stripped_of_hidden_columns() {
+    let bc = RecordingBroadcaster::new();
+    let observer = RecordMutatedBroadcaster::new(
+        registry(),
+        RealtimeSettings {
+            enabled: true,
+            tables: vec![],
+            excluded_attributes: vec![],
+        },
+        Arc::new(bc.clone()),
+    );
+    observer
+        .observe(
+            vec![RecordEvent::RecordsUpserted {
+                table: "notes".into(),
+                ids: vec![json!(1)],
+                match_on: vec!["title".into()],
+                keys: vec![json!({"title": "t", "secret": "S3"})],
+                tenant_id: Some("acme".into()),
+            }],
+            None,
+        )
+        .await;
+    let m = bc.messages();
+    assert_eq!(m[0].event, "notes.upserted");
+    assert_eq!(m[0].channel, "private-tenant.acme");
+    assert!(!serde_json::to_string(&m).unwrap().contains("S3"));
+}
+
+#[test]
+fn a_blank_tenant_is_never_the_global_channel() {
+    for blank in [" ", "  ", "\t", " 0", "0 "] {
+        assert_eq!(channel_name(Some(blank)), None, "{blank:?}");
+        assert!(
+            !authorize_tenant_channel("private-tenant.global", Some(blank)),
+            "{blank:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_blank_tenant_event_is_dropped_not_routed_to_global() {
+    let bc = RecordingBroadcaster::new();
+    let observer = RecordMutatedBroadcaster::new(
+        registry(),
+        RealtimeSettings {
+            enabled: true,
+            tables: vec![],
+            excluded_attributes: vec![],
+        },
+        Arc::new(bc.clone()),
+    );
+    observer
+        .observe(
+            vec![RecordEvent::RecordCreated {
+                table: "tasks".into(),
+                id: json!(1),
+                record: json!({"id": 1}),
+                tenant_id: Some("   ".into()),
+                nested: false,
+            }],
+            None,
+        )
+        .await;
+    assert!(bc.messages().is_empty());
+    assert_eq!(observer.stats().dropped_unroutable, 1);
+}
+
+#[tokio::test]
+async fn oversized_payloads_are_dropped_and_counted_with_the_reason() {
+    let h = harness(true, &[]);
+    h.service
+        .create(
+            "tasks",
+            json!({"name": "x".repeat(20_000)}),
+            &WriteOptions::trusted(),
+        )
+        .await
+        .unwrap();
+    h.service
+        .create("tasks", json!({"name": "small"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    let stats = h.observer.stats();
+    assert_eq!(stats.sent, 1);
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.dropped_oversized, 1);
+    assert_eq!(h.bc.messages().len(), 1);
+}
+
+#[tokio::test]
+async fn the_last_failure_is_retrievable_without_secrets() {
+    let h = harness(true, &[]);
+    assert_eq!(h.observer.stats().last_error, None);
+    h.bc.fail(true);
+    h.service
+        .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    let stats = h.observer.stats();
+    assert_eq!(stats.failures, 1);
+    assert_eq!(
+        stats.last_error.as_deref(),
+        Some("the broadcast transport failed")
+    );
+    h.bc.fail(false);
+    h.bc.panic_on_send(true);
+    h.service
+        .create("tasks", json!({"name": "y"}), &WriteOptions::trusted())
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        h.observer.stats().last_error.as_deref(),
+        Some("the broadcast transport panicked")
+    );
 }
 
 #[test]
@@ -447,6 +688,14 @@ mod wired {
         bc: Option<RecordingBroadcaster>,
         config: impl FnOnce(&mut laravel::config::Config) + 'static,
     ) -> Application {
+        build(bc, true, config)
+    }
+
+    fn build(
+        bc: Option<RecordingBroadcaster>,
+        ack: bool,
+        config: impl FnOnce(&mut laravel::config::Config) + 'static,
+    ) -> Application {
         Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_providers(move |providers| {
@@ -463,6 +712,9 @@ mod wired {
                     );
                     if let Some(bc) = bc {
                         reg.broadcaster(bc);
+                    }
+                    if ack {
+                        reg.acknowledge_in_memory_store();
                     }
                 }));
             })
@@ -558,6 +810,7 @@ mod wired {
                 .column(ColumnDef::new("id", ColumnType::Integer).nullable(false)),
         );
         let settings = ConsoleSettings {
+            audit_store_acknowledged: true,
             record: serde_record(),
             pgsql: pgsql(),
             audit: audit_cfg(),
@@ -728,6 +981,20 @@ mod wired {
             .await
             .assert_successful()
             .assert_error_output_contains("No audit logs found");
+    }
+
+    #[laravel::test]
+    async fn clean_audit_logs_refuses_a_store_it_cannot_really_prune() {
+        let app = build(None, false, |c| {
+            c.section_mut::<SpAuditConfig>().retention_days = 30;
+        });
+        for args in ["", "--dry-run", "--force", "--force --days 1"] {
+            app.command(&format!("sp-api-rust:clean-audit-logs {args}"))
+                .await
+                .assert_failed()
+                .assert_error_output_contains("Refusing to run")
+                .assert_error_output_missing("No audit logs found");
+        }
     }
 
     #[laravel::test]

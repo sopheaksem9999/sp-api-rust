@@ -24,7 +24,7 @@
 //! * [`authorize_tenant_channel`] answers a private-channel subscription only for the exact
 //!   channel of the caller's own tenant.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -179,7 +179,8 @@ impl Broadcaster for RecordingBroadcaster {
 
 /// PHP `empty($tenantId)`: null, `''`, `0` and `'0'` all mean "no tenant".
 fn is_no_tenant(tenant: Option<&str>) -> bool {
-    matches!(tenant.map(str::trim), None | Some("" | "0"))
+    // Not trimmed (PHP `empty()`, JS `channelName`): a blank tenant is not "no tenant".
+    matches!(tenant, None | Some("" | "0"))
 }
 
 fn is_channel_safe(tenant: &str) -> bool {
@@ -273,6 +274,9 @@ pub struct PusherBroadcaster {
     app_secret: String,
     base: String,
     timeout: Duration,
+    /// One client for every publish (shared connections); never follows a redirect, so the
+    /// signed body only goes to the configured host.
+    client: laravel::http::client::Client,
 }
 
 impl PusherBroadcaster {
@@ -289,6 +293,9 @@ impl PusherBroadcaster {
             app_secret: non_empty(&config.app_secret)?,
             base: format!("{scheme}://{}:{}", config.host.trim(), config.port),
             timeout: Duration::from_secs(config.timeout_seconds.max(1)),
+            client: laravel::http::client::Client::new().configure_transport(|transport| {
+                transport.redirect(laravel::http::client::reqwest::redirect::Policy::none())
+            }),
         })
     }
 
@@ -325,9 +332,9 @@ impl std::fmt::Debug for PusherBroadcaster {
 impl Broadcaster for PusherBroadcaster {
     fn broadcast(&self, message: BroadcastMessage) -> BoxFuture<'_, Result<(), BroadcastError>> {
         Box::pin(async move {
-            use laravel::http::client::Client;
             let request = self.build_request(&message, laravel::time::Timestamp::now().as_second());
-            let response = Client::new()
+            let response = self
+                .client
                 .post(request.url.as_str())
                 .timeout(self.timeout)
                 .body(request.body, "application/json")
@@ -365,6 +372,9 @@ pub struct RealtimeSettings {
     pub enabled: bool,
     /// Tables that broadcast; empty = all.
     pub tables: Vec<String>,
+    /// Attributes removed from every broadcast record (PHP `audit.excluded_attributes`, which
+    /// `stripHiddenColumns` applies). [`ALWAYS_EXCLUDED`] is removed whatever this holds.
+    pub excluded_attributes: Vec<String>,
 }
 
 impl RealtimeSettings {
@@ -372,8 +382,44 @@ impl RealtimeSettings {
         Self {
             enabled: record.broadcast_events,
             tables: realtime.tables.clone(),
+            excluded_attributes: Vec::new(),
         }
     }
+
+    /// Also removes `attributes` (the audit trail's `excluded_attributes`) from records.
+    #[must_use]
+    pub fn with_excluded_attributes(mut self, attributes: Vec<String>) -> Self {
+        self.excluded_attributes = attributes;
+        self
+    }
+}
+
+/// Attributes never broadcast, whatever the settings say (the audit and webhook modules do
+/// the same).
+pub const ALWAYS_EXCLUDED: [&str; 2] = ["password", "remember_token"];
+/// Largest serialized payload published (Reverb / Pusher reject a `data` over ~10 KB).
+pub const MAX_PAYLOAD_BYTES: usize = 10_000;
+
+/// Counters of one broadcaster (no payload data, no secrets).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BroadcastStats {
+    pub sent: usize,
+    /// Publishes the transport failed, timed out or panicked on.
+    pub failures: usize,
+    /// Events not published, all reasons.
+    pub dropped: usize,
+    /// ... of which: the payload was over [`MAX_PAYLOAD_BYTES`].
+    pub dropped_oversized: usize,
+    /// ... of which: unknown table or a tenant id that cannot be a safe channel suffix.
+    pub dropped_unroutable: usize,
+    /// Fixed text of the last publish failure (never a URL, key or payload).
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Drop {
+    Unroutable,
+    Oversized,
 }
 
 struct Inner {
@@ -383,6 +429,9 @@ struct Inner {
     sent: AtomicUsize,
     failures: AtomicUsize,
     dropped: AtomicUsize,
+    oversized: AtomicUsize,
+    unroutable: AtomicUsize,
+    last_error: Mutex<Option<String>>,
     pending: AtomicUsize,
     permits: tokio::sync::Semaphore,
     timeout: Duration,
@@ -409,6 +458,9 @@ impl RecordMutatedBroadcaster {
                 sent: AtomicUsize::new(0),
                 failures: AtomicUsize::new(0),
                 dropped: AtomicUsize::new(0),
+                oversized: AtomicUsize::new(0),
+                unroutable: AtomicUsize::new(0),
+                last_error: Mutex::new(None),
                 pending: AtomicUsize::new(0),
                 permits: tokio::sync::Semaphore::new(CONCURRENT_BATCHES),
                 timeout: Duration::from_secs(5),
@@ -426,10 +478,41 @@ impl RecordMutatedBroadcaster {
         self.inner.failures.load(Ordering::SeqCst)
     }
 
-    /// Events not published because a bound was hit, the table had no schema or the tenant id
-    /// was not a safe channel suffix.
+    /// Events not published because a bound was hit, the payload was too large, the table had
+    /// no schema or the tenant id was not a safe channel suffix.
     pub fn dropped_count(&self) -> usize {
         self.inner.dropped.load(Ordering::SeqCst)
+    }
+
+    /// All counters and the last failure text.
+    pub fn stats(&self) -> BroadcastStats {
+        let i = &self.inner;
+        BroadcastStats {
+            sent: i.sent.load(Ordering::SeqCst),
+            failures: i.failures.load(Ordering::SeqCst),
+            dropped: i.dropped.load(Ordering::SeqCst),
+            dropped_oversized: i.oversized.load(Ordering::SeqCst),
+            dropped_unroutable: i.unroutable.load(Ordering::SeqCst),
+            last_error: i
+                .last_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
+    }
+}
+
+/// Removes [`ALWAYS_EXCLUDED`] at every level of `value`.
+fn strip_always_excluded(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for key in ALWAYS_EXCLUDED {
+                map.remove(key);
+            }
+            map.values_mut().for_each(strip_always_excluded);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_always_excluded),
+        _ => {}
     }
 }
 
@@ -442,13 +525,29 @@ impl Inner {
             && (self.settings.tables.is_empty() || self.settings.tables.iter().any(|t| t == table))
     }
 
-    /// The message of `event`, or `None` to skip it (nested child, table opted out) or, with
-    /// `dropped` set, to drop it.
+    /// `record` without hidden columns, `deleted_at`, the audit-excluded attributes and
+    /// passwords / remember tokens.
+    fn clean(&self, record: Value, table: &str) -> Value {
+        let Ok(schema) = self.registry.get(table) else {
+            return Value::Null;
+        };
+        let mut record = sanitize_record(record, schema, &self.registry);
+        strip_always_excluded(&mut record);
+        if let Value::Object(map) = &mut record {
+            for key in &self.settings.excluded_attributes {
+                map.remove(key);
+            }
+        }
+        record
+    }
+
+    /// The message of `event`: `None` to skip it (nested child, table opted out), `Some(Err)` to
+    /// drop it and count why.
     fn message(
         &self,
         event: &RecordEvent,
         tenant: Option<&str>,
-    ) -> Option<Result<BroadcastMessage, ()>> {
+    ) -> Option<Result<BroadcastMessage, Drop>> {
         let (action, table, id, record, tenant_id) = match event {
             RecordEvent::RecordCreated { nested: true, .. } => return None,
             RecordEvent::RecordCreated {
@@ -457,14 +556,14 @@ impl Inner {
                 record,
                 tenant_id,
                 ..
-            } => ("created", table, id, Some(record), tenant_id),
+            } => ("created", table, id, Some(record.clone()), tenant_id),
             RecordEvent::RecordUpdated {
                 table,
                 id,
                 record,
                 tenant_id,
                 ..
-            } => ("updated", table, id, Some(record), tenant_id),
+            } => ("updated", table, id, Some(record.clone()), tenant_id),
             RecordEvent::RecordDeleted {
                 table,
                 id,
@@ -483,44 +582,99 @@ impl Inner {
                 tenant_id,
                 ..
             } => ("restored", table, id, None, tenant_id),
+            RecordEvent::RecordsUpserted {
+                table,
+                ids,
+                match_on,
+                keys,
+                tenant_id,
+            } => {
+                // PHP: one `upserted` event, record `{ count, match_on, keys }`, keys without
+                // hidden columns.
+                let summary = json!({
+                    "count": ids.len(),
+                    "match_on": match_on,
+                    "keys": keys.iter().map(|k| self.clean(k.clone(), table)).collect::<Vec<_>>(),
+                });
+                return self.finish("upserted", table, summary, tenant_id.as_deref().or(tenant));
+            }
         };
-        if !self.table_allowed(table) {
-            // An unknown table is dropped (nothing proves what is hidden); an opted-out or
-            // unlisted one is simply skipped.
-            return self.registry.get(table).is_err().then_some(Err(()));
-        }
-        let schema = self.registry.get(table).ok()?;
-        let tenant_id = tenant_id.as_deref().or(tenant);
-        let Some(channel) = channel_name(tenant_id) else {
-            return Some(Err(()));
-        };
-        let mut record = match (action, record) {
-            (_, Some(record)) => match sanitize_record(record.clone(), schema, &self.registry) {
+        let record = match (action, record) {
+            (_, Some(record)) => match self.clean(record, table) {
                 Value::Object(map) => map,
                 _ => Map::new(),
             },
             ("deleted", None) => Map::from_iter([("deleted".to_owned(), json!(1))]),
             (_, None) => Map::from_iter([("restored".to_owned(), json!(1))]),
         };
+        let mut record = record;
         if !record.contains_key("id") && !id.is_null() {
             record.insert("id".to_owned(), id.clone());
         }
+        self.finish(
+            action,
+            table,
+            Value::Object(record),
+            tenant_id.as_deref().or(tenant),
+        )
+    }
+
+    fn finish(
+        &self,
+        action: &str,
+        table: &str,
+        record: Value,
+        tenant_id: Option<&str>,
+    ) -> Option<Result<BroadcastMessage, Drop>> {
+        if !self.table_allowed(table) {
+            // An unknown table is dropped (nothing proves what is hidden); an opted-out or
+            // unlisted one is simply skipped.
+            return self
+                .registry
+                .get(table)
+                .is_err()
+                .then_some(Err(Drop::Unroutable));
+        }
+        let Some(channel) = channel_name(tenant_id) else {
+            return Some(Err(Drop::Unroutable));
+        };
         let tenant_value = if is_no_tenant(tenant_id) {
             Value::Null
         } else {
             json!(tenant_id)
         };
+        let payload = json!({
+            "table": table,
+            "action": action,
+            "record": record,
+            "tenant_id": tenant_value,
+            "timestamp": format_instant(laravel::time::Timestamp::now()),
+        });
+        // Reverb / Pusher refuse a larger `data`: it would fail every time.
+        if serde_json::to_string(&payload).map_or(usize::MAX, |s| s.len()) > MAX_PAYLOAD_BYTES {
+            return Some(Err(Drop::Oversized));
+        }
         Some(Ok(BroadcastMessage {
             event: event_name(table, action),
             channel,
-            payload: json!({
-                "table": table,
-                "action": action,
-                "record": Value::Object(record),
-                "tenant_id": tenant_value,
-                "timestamp": format_instant(laravel::time::Timestamp::now()),
-            }),
+            payload,
         }))
+    }
+
+    fn note_failure(&self, text: &str) {
+        self.failures.fetch_add(1, Ordering::SeqCst);
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
+    }
+
+    fn note_drop(&self, why: Drop) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        match why {
+            Drop::Unroutable => self.unroutable.fetch_add(1, Ordering::SeqCst),
+            Drop::Oversized => self.oversized.fetch_add(1, Ordering::SeqCst),
+        };
     }
 
     async fn publish(&self, message: BroadcastMessage) {
@@ -532,9 +686,9 @@ impl Inner {
             Ok(Ok(Ok(()))) => {
                 self.sent.fetch_add(1, Ordering::SeqCst);
             }
-            _ => {
-                self.failures.fetch_add(1, Ordering::SeqCst);
-            }
+            Ok(Ok(Err(error))) => self.note_failure(&error.to_string()),
+            Ok(Err(_)) => self.note_failure(&BroadcastError::Timeout.to_string()),
+            Err(()) => self.note_failure("the broadcast transport panicked"),
         }
     }
 }
@@ -553,18 +707,37 @@ impl RealtimeObserver for RecordMutatedBroadcaster {
                 return;
             }
             let permit = inner.permits.acquire().await;
+            // Rows of a bulk upsert are announced by its one `upserted` summary, not one by one.
+            let summarized: HashSet<(String, String)> = events
+                .iter()
+                .filter_map(|e| match e {
+                    RecordEvent::RecordsUpserted { table, ids, .. } => Some((table, ids)),
+                    _ => None,
+                })
+                .flat_map(|(table, ids)| ids.iter().map(|id| (table.clone(), id.to_string())))
+                .collect();
             // Messages are built one at a time: a bulk write never holds N payload copies.
             let mut published = 0usize;
             let mut queue: VecDeque<RecordEvent> = events.into();
             while let Some(event) = queue.pop_front() {
+                if let RecordEvent::RecordCreated { table, id, .. }
+                | RecordEvent::RecordUpdated { table, id, .. } = &event
+                    && summarized.contains(&(table.clone(), id.to_string()))
+                {
+                    continue;
+                }
                 let built = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     inner.message(&event, tenant.as_deref())
                 }));
                 let message = match built {
                     Ok(Some(Ok(message))) => message,
                     Ok(None) => continue,
-                    Ok(Some(Err(()))) | Err(_) => {
-                        inner.dropped.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Err(why))) => {
+                        inner.note_drop(why);
+                        continue;
+                    }
+                    Err(_) => {
+                        inner.note_drop(Drop::Unroutable);
                         continue;
                     }
                 };

@@ -918,7 +918,7 @@ impl<S: RecordStore + Clone + 'static> TriggerInner<S> {
                 ..
             } => (table, record, tenant_id, "deleted"),
             // PHP has no afterRestore webhook.
-            RecordEvent::RecordRestored { .. } => return,
+            RecordEvent::RecordRestored { .. } | RecordEvent::RecordsUpserted { .. } => return,
         };
         if is_webhook_table(table) {
             return;
@@ -1500,6 +1500,8 @@ pub fn redact_event(event: RecordEvent, registry: &TableRegistry) -> RecordEvent
         _ => record,
     };
     match event {
+        // Carries match-on keys of non-webhook-table columns only: nothing to redact.
+        summary @ RecordEvent::RecordsUpserted { .. } => summary,
         RecordEvent::RecordCreated {
             table,
             id,

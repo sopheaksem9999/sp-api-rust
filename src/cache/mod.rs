@@ -828,6 +828,13 @@ fn event_parts(event: &RecordEvent) -> (&str, &Value, Option<&str>) {
             tenant_id,
             ..
         } => (table, record, tenant_id.as_deref()),
+        // The per-row events of the same batch invalidate precisely; this only re-bumps.
+        RecordEvent::RecordsUpserted {
+            table, tenant_id, ..
+        } => {
+            static NO_ROW: Value = Value::Null;
+            (table, &NO_ROW, tenant_id.as_deref())
+        }
     }
 }
 

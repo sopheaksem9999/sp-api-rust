@@ -52,6 +52,17 @@ pub enum RecordEvent {
         record: Value,
         tenant_id: Option<String>,
     },
+    /// One bulk upsert (`POST {table}/bulk/upsert` or `upsert` operations of a mixed bulk): the
+    /// ids of the rows written and the `match_on` values of each. The per-row created / updated
+    /// events of the same batch are still emitted for the cache, audit and webhooks; the
+    /// realtime broadcast sends this one summary instead (PHP `upserted`).
+    RecordsUpserted {
+        table: String,
+        ids: Vec<Value>,
+        match_on: Vec<String>,
+        keys: Vec<Value>,
+        tenant_id: Option<String>,
+    },
 }
 
 /// Lifecycle hooks invoked around CRUD mutations inside the write transaction.

@@ -31,6 +31,7 @@ pub struct SpApiRegistry {
     webhook_resolver: Option<WebhookResolverHandle>,
     #[cfg(feature = "realtime")]
     broadcaster: Option<BroadcasterHandle>,
+    in_memory_store_acknowledged: bool,
     #[cfg(feature = "openapi")]
     openapi_contributions: crate::modules::openapi::OpenApiContributions,
     #[cfg(feature = "openapi")]
@@ -268,6 +269,15 @@ impl SpApiRegistry {
         resolver: impl crate::security::HostResolver + 'static,
     ) -> &mut Self {
         self.webhook_resolver = Some(WebhookResolverHandle(std::sync::Arc::new(resolver)));
+        self
+    }
+
+    /// Declares that the in-memory record store this crate ships is what the application really
+    /// uses (tests, demos). Maintenance commands that mutate stored rows, such as
+    /// `sp-api-rust:clean-audit-logs`, refuse to run without it: against a store that is not
+    /// the application's database they would report success and prune nothing.
+    pub fn acknowledge_in_memory_store(&mut self) -> &mut Self {
+        self.in_memory_store_acknowledged = true;
         self
     }
 
@@ -656,7 +666,17 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 if let Some(transport) = transport {
                     let observer = RecordMutatedBroadcaster::new(
                         tables.clone(),
-                        RealtimeSettings::from_config(&record, &realtime),
+                        {
+                            let settings = RealtimeSettings::from_config(&record, &realtime);
+                            #[cfg(feature = "audit")]
+                            let settings = settings.with_excluded_attributes(
+                                app.config()
+                                    .section::<crate::config::SpAuditConfig>()
+                                    .excluded_attributes
+                                    .clone(),
+                            );
+                            settings
+                        },
                         transport,
                     );
                     app.instance(observer.clone());
@@ -769,6 +789,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 .add::<crate::modules::exporters::commands::ExportPostman>();
         }
         app.instance(crate::console::ConsoleSettings {
+            audit_store_acknowledged: self.registry.in_memory_store_acknowledged,
             record: app.config().section::<SpRecordConfig>().clone(),
             pgsql: app
                 .config()
