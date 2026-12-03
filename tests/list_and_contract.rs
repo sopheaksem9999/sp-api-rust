@@ -1520,9 +1520,10 @@ mod http_list {
         assert_eq!(with_zero.json()["meta"]["direction"], "next");
     }
 
-    /// SPAPI-66: the query strings the JS client builds for `{ name: { ilike: 'cola' } }`,
-    /// `{ name: { like: 'Acme' } }` and `{ name: { not: { ilike: 'x' } } }` are contains
-    /// searches, as on the PHP host (`%v%`).
+    /// SPAPI-66: the query strings the JS client builds for `{ name: { ilike: 'cola' } }` and
+    /// `{ name: { like: 'Acme' } }` are contains searches, as on the PHP host (`%v%`). The JS
+    /// client only allows `not` on contains/starts_with/ends_with/date_*, so `not.ilike` here
+    /// stands for what it can send through `raw` (`{ raw: 'name=not.ilike.O' }`).
     #[laravel::test]
     async fn js_client_like_and_ilike_are_contains_searches() {
         let app = app_with("rpc");

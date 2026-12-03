@@ -396,6 +396,7 @@ fn compile_single_op(
             Ok(format!("{col_ref} NOT LIKE {p}"))
         }
         FilterOperator::Ilike => {
+            // PHP's relation-filter `ilike` keeps `*` literal; Rust shares this path, so `*` -> `%` there too.
             let pat = ilike_pattern(first_value(values, operator)?);
             let p = state.push_bind(BindValue::String(pat));
             match dialect {
