@@ -112,14 +112,16 @@ async fn read_body(request: Request, cap: usize) -> Option<Vec<u8>> {
 
 /// Refuses a browser request from an origin that is not allowed (before anything else, the
 /// token and the body included). The origin is never echoed back.
-fn origin_refused(
-    headers: &HeaderMap,
-    settings: &super::settings::McpSettings,
-) -> Option<Response> {
+fn origin_refused(request: &Request, settings: &super::settings::McpSettings) -> Option<Response> {
+    let headers = request.headers();
     let origin = headers
         .get(header::ORIGIN)
         .map(|v| v.to_str().unwrap_or("\u{0}"));
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    // HTTP/2 carries the host as the URI authority, not as a `Host` header.
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| request.uri().authority().map(|a| a.as_str()));
     if settings.origin_allowed(origin, host) {
         None
     } else {
@@ -137,7 +139,7 @@ pub async fn schema(
     if !runtime.settings.schema_enabled {
         return not_found(&req_id);
     }
-    if let Some(refused) = origin_refused(request.headers(), &runtime.settings) {
+    if let Some(refused) = origin_refused(&request, &runtime.settings) {
         return refused;
     }
     // A lockout after too many failed guesses applies before the token is even looked at.
@@ -191,7 +193,7 @@ pub async fn data(
     if !runtime.settings.data_enabled {
         return not_found(&req_id);
     }
-    if let Some(refused) = origin_refused(request.headers(), &runtime.settings) {
+    if let Some(refused) = origin_refused(&request, &runtime.settings) {
         return refused;
     }
     let principal: Option<AuthenticatedPrincipal> = principal.map(|Extension(p)| p);

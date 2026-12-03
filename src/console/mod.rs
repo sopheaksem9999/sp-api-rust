@@ -37,6 +37,8 @@ pub struct ConsoleSettings {
     pub realtime: crate::config::SpRealtimeConfig,
     #[cfg(feature = "webhooks")]
     pub webhooks: crate::config::SpWebhooksConfig,
+    #[cfg(feature = "mcp")]
+    pub mcp: crate::config::SpMcpConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +365,20 @@ pub fn validate(registry: &TableRegistry, settings: &ConsoleSettings) -> Vec<Fin
                 "Realtime is on but REVERB_APP_ID / REVERB_APP_KEY / REVERB_APP_SECRET are not all set: only a host-registered broadcaster publishes.",
             );
         }
+    }
+    #[cfg(feature = "mcp")]
+    if (settings.mcp.data_enabled || settings.mcp.schema_enabled)
+        && settings
+            .mcp
+            .allowed_origins
+            .iter()
+            .all(|o| o.trim().is_empty())
+    {
+        push(
+            &mut out,
+            Level::Warning,
+            "MCP is enabled over HTTP and SP_MCP_ALLOWED_ORIGINS is empty: browser requests are accepted only from the request's own host or a loopback origin. A single-page app on another origin, or a proxy that rewrites Host, needs its origin listed.",
+        );
     }
     #[cfg(feature = "audit")]
     if settings.audit.enabled && settings.audit.retention_days == 0 {

@@ -832,6 +832,8 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 .config()
                 .section::<crate::config::SpRealtimeConfig>()
                 .clone(),
+            #[cfg(feature = "mcp")]
+            mcp: app.config().section::<crate::config::SpMcpConfig>().clone(),
             #[cfg(feature = "webhooks")]
             webhooks: app
                 .config()

@@ -1021,6 +1021,7 @@ mod wired {
             realtime: realtime_cfg(),
             #[cfg(feature = "webhooks")]
             webhooks: Default::default(),
+            mcp: mcp_cfg(),
         };
         let findings = validate(&reg, &settings);
         assert!(
@@ -1046,6 +1047,7 @@ mod wired {
                 realtime,
                 #[cfg(feature = "webhooks")]
                 webhooks: Default::default(),
+                mcp: mcp_cfg(),
             }
         };
         let warns = |host: &str, scheme: &str| {
@@ -1095,6 +1097,43 @@ mod wired {
             events.iter().all(|e| !e.starts_with("sp_audit_logs.")),
             "{events:?}"
         );
+    }
+
+    fn mcp_cfg() -> sp_api_rust::SpMcpConfig {
+        app_with(None, |_| {})
+            .config()
+            .section::<sp_api_rust::SpMcpConfig>()
+            .clone()
+    }
+
+    #[laravel::test]
+    async fn validate_warns_when_mcp_is_enabled_without_allowed_origins() {
+        let settings = |enabled: bool, origins: Vec<String>| {
+            let mut mcp = mcp_cfg();
+            mcp.data_enabled = enabled;
+            mcp.allowed_origins = origins;
+            ConsoleSettings {
+                audit_store_acknowledged: true,
+                record: serde_record(),
+                pgsql: pgsql(),
+                audit: audit_cfg(),
+                realtime: realtime_cfg(),
+                #[cfg(feature = "webhooks")]
+                webhooks: Default::default(),
+                mcp,
+            }
+        };
+        let warns = |s: &ConsoleSettings| {
+            validate(&registry(), s)
+                .iter()
+                .any(|f| f.level == Level::Warning && f.message.contains("SP_MCP_ALLOWED_ORIGINS"))
+        };
+        assert!(warns(&settings(true, vec![])));
+        assert!(!warns(&settings(false, vec![])));
+        assert!(!warns(&settings(
+            true,
+            vec!["https://app.example.com".into()]
+        )));
     }
 
     fn serde_record() -> SpRecordConfig {

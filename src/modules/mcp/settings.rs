@@ -209,21 +209,22 @@ impl McpSettings {
         let Some(origin) = origin else {
             return true;
         };
-        let origin = origin.trim().to_ascii_lowercase();
-        let Some((_scheme, origin_host)) = split_origin(&origin) else {
+        let Some(parsed) = parse_origin(origin) else {
             return false;
         };
         if !self.allowed_origins.is_empty() {
+            let canonical = parsed.canonical();
             return self
                 .allowed_origins
                 .iter()
-                .any(|allowed| *allowed == origin.trim_end_matches('/'));
+                .filter_map(|allowed| parse_origin(allowed))
+                .any(|allowed| allowed.canonical() == canonical);
         }
-        if is_loopback_host(&origin_host) {
+        if is_loopback_host(&parsed.host) {
             return true;
         }
         host.map(|h| strip_port(&h.trim().to_ascii_lowercase()))
-            .is_some_and(|h| !h.is_empty() && h == origin_host)
+            .is_some_and(|h| !h.is_empty() && h == parsed.host)
     }
 
     /// Whether the key's scopes allow reading (the read or the write scope).
@@ -289,6 +290,7 @@ impl McpRateLimiter {
     }
 
     /// [`Self::hit`] at an explicit instant (a test hook; time must not go backwards).
+    #[doc(hidden)]
     pub fn hit_at(&self, key: &str, n: u32, per_minute: u32, now: Instant) -> Result<(), u64> {
         if per_minute == 0 {
             return Ok(());
@@ -387,18 +389,74 @@ impl FailureThrottle {
     }
 }
 
-/// `(scheme, host)` of an `http(s)://host[:port]` origin; `None` for anything else.
-fn split_origin(origin: &str) -> Option<(&str, String)> {
+/// A parsed `http(s)://host[:port]` origin.
+struct Origin {
+    scheme: &'static str,
+    host: String,
+    port: Option<u16>,
+}
+
+impl Origin {
+    /// `scheme://host[:port]` with the scheme's default port dropped.
+    fn canonical(&self) -> String {
+        let default = if self.scheme == "https" { 443 } else { 80 };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match self.port.filter(|p| *p != default) {
+            Some(port) => format!("{}://{host}:{port}", self.scheme),
+            None => format!("{}://{host}", self.scheme),
+        }
+    }
+}
+
+/// Parses an origin; `None` (refuse) for anything malformed: another scheme, a path, user
+/// info, an unclosed IPv6 bracket, an empty or non-numeric port.
+fn parse_origin(origin: &str) -> Option<Origin> {
+    let origin = origin.trim().to_ascii_lowercase();
     let (scheme, rest) = origin.split_once("://")?;
-    if !matches!(scheme, "http" | "https") {
-        return None;
-    }
+    let scheme = match scheme {
+        "http" => "http",
+        "https" => "https",
+        _ => return None,
+    };
     let rest = rest.trim_end_matches('/');
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ', '\\']) {
         return None;
     }
-    let host = strip_port(rest);
-    (!host.is_empty()).then_some((scheme, host))
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        (
+            host,
+            after.strip_prefix(':').or(after.is_empty().then_some(""))?,
+        )
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) => (host, port),
+            None => (rest, ""),
+        }
+    };
+    if host.is_empty() || (!rest.starts_with('[') && host.contains(':')) {
+        return None;
+    }
+    let port = if port.is_empty() {
+        // `host:` (a separator with nothing after it) is malformed.
+        if rest.ends_with(':') {
+            return None;
+        }
+        None
+    } else if port.bytes().all(|b| b.is_ascii_digit()) {
+        Some(port.parse::<u16>().ok()?)
+    } else {
+        return None;
+    };
+    Some(Origin {
+        scheme,
+        host: host.to_owned(),
+        port,
+    })
 }
 
 /// `host` without a `:port`; an IPv6 literal keeps its brackets removed.

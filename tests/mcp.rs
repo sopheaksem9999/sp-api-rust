@@ -2320,8 +2320,13 @@ async fn a_browser_origin_must_be_same_host_or_loopback_by_default() {
     with_origin(&app, Some("http://[::1]:3000"), Some("api.example.com"))
         .await
         .assert_status(200);
-    // Fail closed on anything that is not an http(s) origin.
+    // Fail closed on anything that is not a well-formed http(s) origin.
     for bad in [
+        "http://[::1",
+        "http://host:",
+        "http://[::1]:",
+        "http://host:80a",
+        "http://h:99999",
         "null",
         "",
         "file://x",
@@ -2342,6 +2347,35 @@ async fn a_browser_origin_must_be_same_host_or_loopback_by_default() {
         .json(msg(1, "ping", json!({})))
         .await;
     schema.assert_status(403);
+}
+
+#[laravel::test]
+async fn a_missing_host_header_does_not_open_the_default_guard() {
+    let app = build(enabled);
+    // No Host (and no URI authority in the test client): a non-loopback origin has nothing to
+    // match and is refused; loopback still passes.
+    with_origin(&app, Some("https://api.example.com"), None)
+        .await
+        .assert_status(403);
+    with_origin(&app, Some("http://localhost:1"), None)
+        .await
+        .assert_status(200);
+}
+
+#[test]
+fn origin_allowed_uses_the_uri_authority_when_given_and_normalises_default_ports() {
+    let mut settings = McpSettings::default();
+    assert!(settings.origin_allowed(Some("https://api.example.com"), Some("api.example.com")));
+    assert!(!settings.origin_allowed(Some("https://api.example.com"), None));
+    settings.allowed_origins = vec![
+        "https://x.example.com:443".to_owned(),
+        "HTTP://y.example.com:80/".to_owned(),
+    ];
+    assert!(settings.origin_allowed(Some("https://x.example.com"), None));
+    assert!(settings.origin_allowed(Some("https://x.example.com:443"), None));
+    assert!(settings.origin_allowed(Some("http://y.example.com"), None));
+    assert!(!settings.origin_allowed(Some("http://x.example.com"), None));
+    assert!(!settings.origin_allowed(Some("https://x.example.com:8443"), None));
 }
 
 #[laravel::test]
@@ -3168,6 +3202,9 @@ mod ai_fixes {
         );
         assert!(vault.names().contains(&"list_invoices".to_owned()));
         assert!(tools(&app).await.for_tables(["vault"]).unwrap().is_empty());
+        // `audit_view` allows `list` only (mcp_actions): that is all its tools, as in the schema.
+        let view = tools(&app).await.for_tables(["audit_view"]).unwrap();
+        assert_eq!(view.names(), vec!["list_audit_view"]);
 
         let schema = tools(&app)
             .await

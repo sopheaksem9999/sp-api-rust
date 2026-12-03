@@ -48,7 +48,8 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
 
     /// list, read, create, update and delete tools for `tables`. An action a table does not
     /// allow (its `can_*` flags) is left out, and a table that sets `mcp(false)` gets no tool
-    /// at all (the `mcp` allowlist and `mcp_actions` are the developer's call here).
+    /// at all. A table's `mcp_actions` bounds its tools (as it bounds the AI schema tools); the
+    /// `mcp` allowlist is the developer's call here.
     pub fn for_tables<T: AsRef<str>>(
         &self,
         tables: impl IntoIterator<Item = T>,
@@ -72,7 +73,19 @@ impl<S: RecordStore + Clone + 'static> RecordTools<S> {
             if hidden {
                 continue;
             }
-            for definition in all.iter().filter(|d| d.table.as_deref() == Some(table)) {
+            let allowed_actions = self
+                .shared
+                .service
+                .registry()
+                .get(table)
+                .ok()
+                .and_then(|schema| schema.mcp_actions.clone());
+            for definition in all.iter().filter(|d| {
+                d.table.as_deref() == Some(table)
+                    && allowed_actions
+                        .as_ref()
+                        .is_none_or(|a| a.iter().any(|x| x == d.action.as_str()))
+            }) {
                 assert_name(definition)?;
                 definitions.push(definition.clone());
             }

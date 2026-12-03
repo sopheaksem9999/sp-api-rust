@@ -141,7 +141,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             return Ok(self.call_schema_tool(name, args));
         }
         if self.schema_only {
-            return Err(ToolError::not_found(name));
+            return Err(ToolError::not_found());
         }
         match self.call_data_tool(name, args, caller).await {
             Ok(result) => Ok(result),
@@ -179,16 +179,14 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         args: &Value,
         caller: &McpCaller,
     ) -> Result<ToolResult, Stop> {
-        let (word, table) = name
-            .split_once('_')
-            .ok_or_else(|| ToolError::not_found(name))?;
-        let action = ToolAction::parse(word).ok_or_else(|| ToolError::not_found(name))?;
+        let (word, table) = name.split_once('_').ok_or_else(ToolError::not_found)?;
+        let action = ToolAction::parse(word).ok_or_else(ToolError::not_found)?;
         if self.honour_mcp && self.settings.read_only && action.changes_data() {
-            return Err(ToolError::not_found(name).into());
+            return Err(ToolError::not_found().into());
         }
         // A table named like a reserved route group is a 404 over REST: no tool either.
         if !usable_table_name(table) || reserved_table_name(table, &self.settings.rpc_prefix) {
-            return Err(ToolError::not_found(name).into());
+            return Err(ToolError::not_found().into());
         }
         // An unknown table, one the registry flags off, and one agents may not see are one
         // answer: nothing tells them apart.
@@ -196,7 +194,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             .service
             .registry()
             .get(table)
-            .map_err(|_| ToolError::not_found(name))?
+            .map_err(|_| ToolError::not_found())?
             .clone();
         let enabled = match action {
             ToolAction::List | ToolAction::Read => schema.can_read,
@@ -206,10 +204,10 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             ToolAction::Schema => false,
         };
         if !enabled {
-            return Err(ToolError::not_found(name).into());
+            return Err(ToolError::not_found().into());
         }
         if self.honour_mcp && !self.settings.mode.allows(&schema, action.as_str()) {
-            return Err(ToolError::not_found(name).into());
+            return Err(ToolError::not_found().into());
         }
         self.require_scope(action.changes_data(), caller)?;
 
@@ -315,7 +313,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
                     .map_err(map_error)?;
                 envelope(sanitize_record(deleted, &schema, registry), Map::new())
             }
-            ToolAction::Schema => return Err(ToolError::not_found(name).into()),
+            ToolAction::Schema => return Err(ToolError::not_found().into()),
         };
         let envelope = if action.changes_data() {
             self.bounded_write_envelope(&schema, envelope)
