@@ -996,6 +996,9 @@ pub struct RecordService<S: RecordStore = InMemoryRecordStore> {
     realtime: Option<Arc<dyn crate::modules::realtime::RealtimeObserver>>,
 }
 
+/// Rows of one bulk upsert sharing a `match_on`: `(match_on, [(id, key row)])`.
+type UpsertGroup = (Vec<String>, Vec<(Value, Value)>);
+
 impl<S: RecordStore> RecordService<S> {
     pub fn new(store: S, registry: TableRegistry) -> Self {
         Self {
@@ -1693,8 +1696,8 @@ impl<S: RecordStore> RecordService<S> {
         let mut tx = self.store.begin_tx().await?;
         let mut pending_events = Vec::new();
         let mut outcomes = Vec::with_capacity(ops.len());
-        let mut upserted: Vec<(Value, Value)> = Vec::new();
-        let mut upsert_keys: Vec<String> = Vec::new();
+        // One group per distinct `match_on`: (match_on, [(id, key row)]).
+        let mut upserted: Vec<UpsertGroup> = Vec::new();
         let res: Result<(), SpApiError> = async {
             for (index, op) in ops.into_iter().enumerate() {
                 let outcome = match op {
@@ -1774,8 +1777,10 @@ impl<S: RecordStore> RecordService<S> {
                             .get(&schema.primary_key)
                             .cloned()
                             .unwrap_or(Value::Null);
-                        upserted.push((id, Value::Object(key_row)));
-                        upsert_keys = match_on;
+                        match upserted.iter_mut().find(|(m, _)| *m == match_on) {
+                            Some((_, rows)) => rows.push((id, Value::Object(key_row))),
+                            None => upserted.push((match_on, vec![(id, Value::Object(key_row))])),
+                        }
                         BatchOutcome::Upserted { record, created }
                     }
                 };
@@ -1785,15 +1790,17 @@ impl<S: RecordStore> RecordService<S> {
         }
         .await;
 
-        if res.is_ok() && !upserted.is_empty() {
-            let (ids, keys) = upserted.into_iter().unzip();
-            pending_events.push(RecordEvent::RecordsUpserted {
-                table: schema.name.clone(),
-                ids,
-                match_on: upsert_keys,
-                keys,
-                tenant_id: opts.tenant_id.clone(),
-            });
+        if res.is_ok() {
+            for (match_on, rows) in upserted {
+                let (ids, keys) = rows.into_iter().unzip();
+                pending_events.push(RecordEvent::RecordsUpserted {
+                    table: schema.name.clone(),
+                    ids,
+                    match_on,
+                    keys,
+                    tenant_id: opts.tenant_id.clone(),
+                });
+            }
         }
         self.finish_tx(tx, res, pending_events, opts).await?;
         Ok(outcomes)

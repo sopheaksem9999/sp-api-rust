@@ -14,6 +14,7 @@ pub type TriggerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SpApiError>>
 /// Domain events emitted after a record write commits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RecordEvent {
     RecordCreated {
         table: String,

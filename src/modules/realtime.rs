@@ -347,7 +347,17 @@ impl Broadcaster for PusherBroadcaster {
                         BroadcastError::Transport
                     }
                 })?;
-            if response.status().is_success() {
+            let ok = response.status().is_success();
+            // Read the (small) answer so the connection can go back to the pool.
+            let mut chunks = response.chunks();
+            let mut read = 0usize;
+            while read < 64 * 1024 {
+                match futures_util::StreamExt::next(&mut chunks).await {
+                    Some(Ok(chunk)) => read += chunk.len(),
+                    _ => break,
+                }
+            }
+            if ok {
                 Ok(())
             } else {
                 Err(BroadcastError::Transport)
@@ -506,9 +516,7 @@ impl RecordMutatedBroadcaster {
 fn strip_always_excluded(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            for key in ALWAYS_EXCLUDED {
-                map.remove(key);
-            }
+            map.retain(|key, _| !ALWAYS_EXCLUDED.iter().any(|a| a.eq_ignore_ascii_case(key)));
             map.values_mut().for_each(strip_always_excluded);
         }
         Value::Array(items) => items.iter_mut().for_each(strip_always_excluded),
@@ -534,9 +542,13 @@ impl Inner {
         let mut record = sanitize_record(record, schema, &self.registry);
         strip_always_excluded(&mut record);
         if let Value::Object(map) = &mut record {
-            for key in &self.settings.excluded_attributes {
-                map.remove(key);
-            }
+            map.retain(|key, _| {
+                !self
+                    .settings
+                    .excluded_attributes
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(key))
+            });
         }
         record
     }
@@ -590,13 +602,43 @@ impl Inner {
                 tenant_id,
             } => {
                 // PHP: one `upserted` event, record `{ count, match_on, keys }`, keys without
-                // hidden columns.
-                let summary = json!({
-                    "count": ids.len(),
-                    "match_on": match_on,
-                    "keys": keys.iter().map(|k| self.clean(k.clone(), table)).collect::<Vec<_>>(),
-                });
-                return self.finish("upserted", table, summary, tenant_id.as_deref().or(tenant));
+                // hidden columns. When it would exceed the payload cap the keys are cut
+                // (`keys_truncated`), so clients always learn the table changed; if even no keys
+                // fit the summary is dropped (and the rows are then announced one by one).
+                let clean: Vec<Value> = keys.iter().map(|k| self.clean(k.clone(), table)).collect();
+                let tenant = tenant_id.as_deref().or(tenant);
+                let summary = |n: usize, truncated: bool| {
+                    let mut record = json!({
+                        "count": ids.len(),
+                        "match_on": match_on,
+                        "keys": &clean[..n],
+                    });
+                    if truncated {
+                        record["keys_truncated"] = json!(true);
+                    }
+                    self.finish("upserted", table, record, tenant)
+                };
+                let full = summary(clean.len(), false);
+                if !matches!(full, Some(Err(Drop::Oversized))) {
+                    return full;
+                }
+                // Largest prefix of keys that still fits.
+                let (mut lo, mut hi) = (0usize, clean.len());
+                let mut best = summary(0, true);
+                if !matches!(best, Some(Ok(_))) {
+                    return best;
+                }
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    match summary(mid, true) {
+                        Some(Ok(message)) => {
+                            best = Some(Ok(message));
+                            lo = mid;
+                        }
+                        _ => hi = mid - 1,
+                    }
+                }
+                return best;
             }
         };
         let record = match (action, record) {
@@ -707,28 +749,40 @@ impl RealtimeObserver for RecordMutatedBroadcaster {
                 return;
             }
             let permit = inner.permits.acquire().await;
-            // Rows of a bulk upsert are announced by its one `upserted` summary, not one by one.
-            let summarized: HashSet<(String, String)> = events
-                .iter()
-                .filter_map(|e| match e {
-                    RecordEvent::RecordsUpserted { table, ids, .. } => Some((table, ids)),
-                    _ => None,
-                })
-                .flat_map(|(table, ids)| ids.iter().map(|id| (table.clone(), id.to_string())))
-                .collect();
+            // Rows of a bulk upsert are announced by its one `upserted` summary, not one by one:
+            // but only when that summary can actually be published (else the rows are the signal).
+            let mut summaries: std::collections::HashMap<usize, BroadcastMessage> =
+                std::collections::HashMap::new();
+            let mut summarized: HashSet<(String, String)> = HashSet::new();
+            for (index, event) in events.iter().enumerate() {
+                let RecordEvent::RecordsUpserted { table, ids, .. } = event else {
+                    continue;
+                };
+                let built = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    inner.message(event, tenant.as_deref())
+                }));
+                if let Ok(Some(Ok(message))) = built {
+                    summarized.extend(ids.iter().map(|id| (table.clone(), id.to_string())));
+                    summaries.insert(index, message);
+                }
+            }
             // Messages are built one at a time: a bulk write never holds N payload copies.
             let mut published = 0usize;
-            let mut queue: VecDeque<RecordEvent> = events.into();
-            while let Some(event) = queue.pop_front() {
+            let mut queue: VecDeque<(usize, RecordEvent)> =
+                events.into_iter().enumerate().collect();
+            while let Some((index, event)) = queue.pop_front() {
                 if let RecordEvent::RecordCreated { table, id, .. }
                 | RecordEvent::RecordUpdated { table, id, .. } = &event
                     && summarized.contains(&(table.clone(), id.to_string()))
                 {
                     continue;
                 }
-                let built = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    inner.message(&event, tenant.as_deref())
-                }));
+                let built = match summaries.remove(&index) {
+                    Some(message) => Ok(Some(Ok(message))),
+                    None => std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        inner.message(&event, tenant.as_deref())
+                    })),
+                };
                 let message = match built {
                     Ok(Some(Ok(message))) => message,
                     Ok(None) => continue,

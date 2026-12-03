@@ -666,17 +666,12 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 if let Some(transport) = transport {
                     let observer = RecordMutatedBroadcaster::new(
                         tables.clone(),
-                        {
-                            let settings = RealtimeSettings::from_config(&record, &realtime);
-                            #[cfg(feature = "audit")]
-                            let settings = settings.with_excluded_attributes(
-                                app.config()
-                                    .section::<crate::config::SpAuditConfig>()
-                                    .excluded_attributes
-                                    .clone(),
-                            );
-                            settings
-                        },
+                        RealtimeSettings::from_config(&record, &realtime).with_excluded_attributes(
+                            app.config()
+                                .section::<crate::config::SpAuditConfig>()
+                                .excluded_attributes
+                                .clone(),
+                        ),
                         transport,
                     );
                     app.instance(observer.clone());

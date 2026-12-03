@@ -8,9 +8,9 @@ use sp_api_rust::config::SpRealtimeConfig;
 use sp_api_rust::crud::service::{BatchOp, InMemoryRecordStore, RecordService};
 use sp_api_rust::crud::validation::WriteOptions;
 use sp_api_rust::modules::realtime::{
-    BroadcastMessage, Broadcaster, MAX_MESSAGES_PER_BATCH, PusherBroadcaster, RealtimeObserver,
-    RealtimeSettings, RecordMutatedBroadcaster, RecordingBroadcaster, authorize_subscription,
-    authorize_tenant_channel, channel_name,
+    BroadcastMessage, Broadcaster, MAX_MESSAGES_PER_BATCH, MAX_PAYLOAD_BYTES, PusherBroadcaster,
+    RealtimeObserver, RealtimeSettings, RecordMutatedBroadcaster, RecordingBroadcaster,
+    authorize_subscription, authorize_tenant_channel, channel_name,
 };
 use sp_api_rust::schema::{
     ColumnDef, ColumnType, RelationDef, RelationKind, TableRegistry, TableSchema,
@@ -534,6 +534,156 @@ async fn upserted_keys_are_stripped_of_hidden_columns() {
     assert_eq!(m[0].event, "notes.upserted");
     assert_eq!(m[0].channel, "private-tenant.acme");
     assert!(!serde_json::to_string(&m).unwrap().contains("S3"));
+}
+
+#[tokio::test]
+async fn an_oversized_upsert_summary_is_truncated_never_lost() {
+    let h = harness(true, &[]);
+    let o = WriteOptions::trusted();
+    let keys = vec!["name".to_owned()];
+    let ops: Vec<BatchOp> = (0..600)
+        .map(|i| BatchOp::Upsert {
+            payload: json!({"name": format!("customer-number-{i:05}")}),
+            conflict_keys: keys.clone(),
+        })
+        .collect();
+    h.service
+        .batch("tasks", ops, &o, |_, _| None)
+        .await
+        .unwrap();
+    settle().await;
+    let m = h.bc.messages();
+    assert_eq!(m.len(), 1, "one upserted, no per-row events: {}", m.len());
+    assert_eq!(m[0].event, "tasks.upserted");
+    assert!(serde_json::to_string(&m[0].payload).unwrap().len() <= MAX_PAYLOAD_BYTES);
+    let record = &m[0].payload["record"];
+    assert_eq!(record["count"], 600);
+    assert_eq!(record["match_on"], json!(["name"]));
+    assert_eq!(record["keys_truncated"], true);
+    let kept = record["keys"].as_array().unwrap().len();
+    assert!(kept > 0 && kept < 600, "{kept}");
+    assert_eq!(h.observer.stats().dropped_oversized, 0);
+}
+
+#[tokio::test]
+async fn a_summary_that_cannot_fit_never_suppresses_the_rows() {
+    let bc = RecordingBroadcaster::new();
+    let observer = RecordMutatedBroadcaster::new(
+        registry(),
+        RealtimeSettings {
+            enabled: true,
+            tables: vec![],
+            excluded_attributes: vec![],
+        },
+        Arc::new(bc.clone()),
+    );
+    let huge: Vec<String> = (0..20)
+        .map(|i| format!("{i}{}", "c".repeat(1000)))
+        .collect();
+    let row = |i: i64| RecordEvent::RecordCreated {
+        table: "tasks".into(),
+        id: json!(i),
+        record: json!({"id": i, "name": "x"}),
+        tenant_id: None,
+        nested: false,
+    };
+    observer
+        .observe(
+            vec![
+                row(1),
+                row(2),
+                RecordEvent::RecordsUpserted {
+                    table: "tasks".into(),
+                    ids: vec![json!(1), json!(2)],
+                    match_on: huge,
+                    keys: vec![json!({"name": "x"})],
+                    tenant_id: None,
+                },
+            ],
+            None,
+        )
+        .await;
+    let events: Vec<String> = bc.messages().into_iter().map(|m| m.event).collect();
+    assert_eq!(events, ["tasks.created", "tasks.created"]);
+    assert_eq!(observer.stats().dropped_oversized, 1);
+}
+
+#[tokio::test]
+async fn column_stripping_ignores_case() {
+    let mut reg = registry();
+    reg.register_table(
+        TableSchema::new("legacy")
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("Password", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("REMEMBER_TOKEN", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("Api_Token", ColumnType::String).nullable(true))
+            .column(ColumnDef::new("name", ColumnType::String).nullable(true)),
+    );
+    let bc = RecordingBroadcaster::new();
+    let observer = RecordMutatedBroadcaster::new(
+        reg.clone(),
+        RealtimeSettings {
+            enabled: true,
+            tables: vec![],
+            excluded_attributes: vec!["API_TOKEN".into()],
+        },
+        Arc::new(bc.clone()),
+    );
+    let service = RecordService::new(InMemoryRecordStore::new(), reg)
+        .with_realtime_observer(Arc::new(observer));
+    service
+        .create(
+            "legacy",
+            json!({"name": "n", "Password": "P1", "REMEMBER_TOKEN": "R1", "Api_Token": "A1"}),
+            &WriteOptions::trusted(),
+        )
+        .await
+        .unwrap();
+    settle().await;
+    let text = serde_json::to_string(&bc.messages()).unwrap();
+    for leaked in ["P1", "R1", "A1", "Password", "REMEMBER_TOKEN", "Api_Token"] {
+        assert!(!text.contains(leaked), "{leaked}: {text}");
+    }
+    assert!(text.contains("\"name\":\"n\""));
+}
+
+#[tokio::test]
+async fn mixed_conflict_keys_give_one_consistent_upserted_per_match_on() {
+    let h = harness(true, &[]);
+    let ops = vec![
+        BatchOp::Upsert {
+            payload: json!({"name": "a"}),
+            conflict_keys: vec!["name".into()],
+        },
+        BatchOp::Upsert {
+            payload: json!({"id": 77, "name": "b"}),
+            conflict_keys: vec![],
+        },
+        BatchOp::Upsert {
+            payload: json!({"name": "c"}),
+            conflict_keys: vec!["name".into()],
+        },
+    ];
+    h.service
+        .batch("tasks", ops, &WriteOptions::trusted(), |_, _| None)
+        .await
+        .unwrap();
+    settle().await;
+    let m = h.bc.messages();
+    assert_eq!(m.len(), 2, "{m:?}");
+    let by = |match_on: Value| {
+        m.iter()
+            .find(|m| m.payload["record"]["match_on"] == match_on)
+            .unwrap_or_else(|| panic!("no event for {match_on}"))
+            .payload["record"]
+            .clone()
+    };
+    let named = by(json!(["name"]));
+    assert_eq!(named["count"], 2);
+    assert_eq!(named["keys"], json!([{"name": "a"}, {"name": "c"}]));
+    let by_id = by(json!(["id"]));
+    assert_eq!(by_id["count"], 1);
+    assert_eq!(by_id["keys"], json!([{"id": 77}]));
 }
 
 #[test]
