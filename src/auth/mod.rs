@@ -533,6 +533,9 @@ type PrincipalKey = (String, Option<String>);
 struct PermissionCache {
     /// Store version the entries were loaded at.
     version: u64,
+    /// Bumped by [`PermissionService::flush`]: a load that began before a flush must not
+    /// cache its (possibly pre-change) result, whatever the store's `version()` says.
+    generation: u64,
     roles: Option<(Instant, Arc<RolePermissionMap>)>,
     principals: HashMap<PrincipalKey, (Instant, Arc<BTreeSet<String>>)>,
 }
@@ -591,9 +594,15 @@ impl PermissionService {
         at.elapsed() < self.ttl
     }
 
-    /// Drops every cached role map and principal permission set.
+    /// Drops every cached role map and principal permission set, and discards the result of
+    /// any load already in flight (it may hold the pre-change data).
+    ///
+    /// Process-local: another instance of the host keeps its own cache. A multi-instance
+    /// deployment needs a store whose [`PermissionStore::version`] tracks the shared
+    /// database (so every instance notices), or a TTL short enough to tolerate the lag.
     pub fn flush(&self) {
         let mut cache = self.cache();
+        cache.generation = cache.generation.wrapping_add(1);
         cache.roles = None;
         cache.principals.clear();
     }
@@ -601,15 +610,23 @@ impl PermissionService {
     /// The cached role => permissions map.
     pub async fn role_permission_map(&self) -> Result<Arc<RolePermissionMap>, SpApiError> {
         let version = self.store.version();
-        if let Some((at, map)) = &self.current_cache(version).roles
-            && self.fresh(*at)
-        {
-            return Ok(Arc::clone(map));
-        }
+        let generation = {
+            let cache = self.current_cache(version);
+            if let Some((at, map)) = &cache.roles
+                && self.fresh(*at)
+            {
+                return Ok(Arc::clone(map));
+            }
+            cache.generation
+        };
         let map = Arc::new(self.store.role_permissions().await?);
-        // Cache only what is still current: a change during the load must not be hidden.
+        // Cache only what is still current: a change or flush during the load must not be
+        // hidden.
         if self.store.version() == version {
-            self.current_cache(version).roles = Some((Instant::now(), Arc::clone(&map)));
+            let mut cache = self.current_cache(version);
+            if cache.generation == generation {
+                cache.roles = Some((Instant::now(), Arc::clone(&map)));
+            }
         }
         Ok(map)
     }
@@ -622,11 +639,15 @@ impl PermissionService {
     ) -> Result<Arc<BTreeSet<String>>, SpApiError> {
         let key = (principal_id.to_owned(), tenant.map(str::to_owned));
         let version = self.store.version();
-        if let Some((at, set)) = self.current_cache(version).principals.get(&key)
-            && self.fresh(*at)
-        {
-            return Ok(Arc::clone(set));
-        }
+        let generation = {
+            let cache = self.current_cache(version);
+            if let Some((at, set)) = cache.principals.get(&key)
+                && self.fresh(*at)
+            {
+                return Ok(Arc::clone(set));
+            }
+            cache.generation
+        };
 
         let roles = self.role_permission_map().await?;
         let mut perms: BTreeSet<String> = self
@@ -646,6 +667,9 @@ impl PermissionService {
             return Ok(perms);
         }
         let mut cache = self.current_cache(version);
+        if cache.generation != generation {
+            return Ok(perms);
+        }
         if cache.principals.len() >= MAX_CACHED_PRINCIPALS {
             let ttl = self.ttl;
             cache.principals.retain(|_, (at, _)| at.elapsed() < ttl);

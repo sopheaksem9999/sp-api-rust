@@ -25,7 +25,7 @@ use crate::crud::validation::{
     DefaultValidator, RecordPayloadExtractor, RecordValidator, WriteAction, WriteOptions,
 };
 use crate::error::{HttpErrorCode, SpApiError};
-use crate::helpers::{PaginatedQueryPlan, paginate_query_scoped};
+use crate::helpers::{PaginatedQueryPlan, paginate_query_scoped, parse_relation_surface};
 use crate::query::aggregates::TrashedMode;
 use crate::query::catalog::DbDialect;
 use crate::query::cursor::{CursorMeta, CursorOptions, CursorPaginator};
@@ -1281,6 +1281,17 @@ impl<S: RecordStore> RecordService<S> {
         };
 
         let tenant_id = opts.tenant_id.as_deref();
+        // Relation targets (includes and relation filters) are authorized before the query
+        // is checked against the schema: no `422` shape error for a caller who may not read
+        // the target.
+        if opts.enforce_access {
+            let (select, filter) =
+                parse_relation_surface(params, DbDialect::Postgres, list_opts.max_depth)?;
+            self.authorize_access_includes(&select, &schema, opts)
+                .await?;
+            self.authorize_access_relation_filters(filter.as_ref(), &schema, opts)
+                .await?;
+        }
         // Own-records restrictions of the root and of relation-filter targets, compiled into
         // the plan; included tables join them once the select tree is parsed.
         let scopes = self
@@ -1304,14 +1315,10 @@ impl<S: RecordStore> RecordService<S> {
                 "The `distinct` query parameter is not supported by this list endpoint",
             ));
         }
-        self.authorize_access_relation_filters(plan.list_query.filter.as_ref(), &schema, opts)
-            .await?;
         if let Some(expr) = &plan.list_query.filter {
             validate_filter(expr, &schema)?;
         }
         self.validate_includes(&plan.list_query.select, &schema)?;
-        self.authorize_access_includes(&plan.list_query.select, &schema, opts)
-            .await?;
         let scopes = if plan.list_query.select.relations.is_empty() {
             scopes
         } else {
@@ -1853,10 +1860,10 @@ impl<S: RecordStore> RecordService<S> {
             return Ok(None);
         }
 
+        Self::ensure_role_deletable(schema, &current)?;
         if let Some(expected) = expected_version {
             ensure_version_matches(&current, schema, expected)?;
         }
-        Self::ensure_role_deletable(schema, &current)?;
 
         let force = !schema.soft_deletes;
         for trigger in self.triggers.for_table(&schema.name) {
@@ -2481,7 +2488,12 @@ impl<S: RecordStore> RecordService<S> {
 
     /// PHP `Role::creating` on `sp_roles`: a role naming no guard gets the default one, and
     /// one without a `key` gets the slug of its name, suffixed `-1`, `-2`, ... until it is
-    /// unique (within the role's tenant when it has one). An explicit value is kept.
+    /// unique (within the role's tenant when it has one; a role without a tenant value is
+    /// checked against every role, like PHP). An explicit value is kept. An empty slug is an
+    /// empty key, as in PHP.
+    ///
+    /// The rules key on the table name: a host table registered as `sp_roles` replaces the
+    /// built-in one and gets them too.
     async fn apply_role_create_rules(
         &self,
         tx: &mut S::Tx,
@@ -2505,38 +2517,95 @@ impl<S: RecordStore> RecordService<S> {
         let Some(name) = data.get("name").and_then(Value::as_str) else {
             return Ok(());
         };
-        let slug = laravel::str::Str::slug(name);
-        let base = if slug.is_empty() {
-            "role".to_owned()
-        } else {
-            slug
-        };
-        // Only the role's own tenant counts (PHP filters when its tenant value is set).
+        let base = laravel::str::Str::slug(name);
+        // The tenant value as typed in the row (a number stays a number): matched by value
+        // equality, so a non-string tenant never turns the probe global.
         let tenant = schema
             .tenant_column
             .as_deref()
-            .and_then(|column| data.get(column))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let keys = ["key".to_owned()];
-        let mut candidate = base.clone();
-        let mut suffix = 1u32;
-        loop {
-            let mut probe = Map::new();
-            probe.insert("key".to_owned(), Value::String(candidate.clone()));
-            let taken = self
-                .store
-                .find_by_keys(tx, schema, &probe, &keys, tenant.as_deref())
-                .await?
-                .is_some();
-            if !taken {
-                break;
+            .and_then(|column| data.get(column).map(|v| (column, v.clone())))
+            .filter(|(_, v)| !v.is_null());
+        let taken = self
+            .role_keys_like(tx, schema, &base, tenant.as_ref())
+            .await?;
+        let key = match taken {
+            // One read gave every candidate: pick the first free suffix in memory.
+            Some(taken) => {
+                let mut candidate = base.clone();
+                let mut suffix = 1u32;
+                while taken.contains(&candidate) {
+                    candidate = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+                candidate
             }
-            candidate = format!("{base}-{suffix}");
-            suffix += 1;
-        }
-        data.insert("key".to_owned(), Value::String(candidate));
+            // Too many rows (or an empty base) for one read: probe candidate by candidate.
+            None => {
+                let mut keys = vec!["key".to_owned()];
+                if let Some((column, _)) = &tenant {
+                    keys.push((*column).to_owned());
+                }
+                let mut candidate = base.clone();
+                let mut suffix = 1u32;
+                loop {
+                    let mut probe = Map::new();
+                    probe.insert("key".to_owned(), Value::String(candidate.clone()));
+                    if let Some((column, value)) = &tenant {
+                        probe.insert((*column).to_owned(), value.clone());
+                    }
+                    if self
+                        .store
+                        .find_by_keys(tx, schema, &probe, &keys, None)
+                        .await?
+                        .is_none()
+                    {
+                        break candidate;
+                    }
+                    candidate = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+            }
+        };
+        data.insert("key".to_owned(), Value::String(key));
         Ok(())
+    }
+
+    /// The role keys that contain `base` (one read), restricted to `tenant`'s roles when it
+    /// is set. `None` when the read cannot be trusted to be complete (an empty `base`, or a
+    /// full page).
+    async fn role_keys_like(
+        &self,
+        tx: &mut S::Tx,
+        schema: &TableSchema,
+        base: &str,
+        tenant: Option<&(&str, Value)>,
+    ) -> Result<Option<BTreeSet<String>>, SpApiError> {
+        if base.is_empty() {
+            return Ok(None);
+        }
+        let like = format!("like.{base}");
+        let plan = paginate_query_scoped(
+            &[("key", like.as_str())],
+            schema,
+            Some(&self.registry),
+            DbDialect::Postgres,
+            1,
+            false,
+            None,
+            &CursorOptions::default(),
+            None,
+        )?;
+        let page = self.store.list(tx, schema, &plan, None).await?;
+        if page.rows.len() >= usize::try_from(plan.limit).unwrap_or(usize::MAX) {
+            return Ok(None);
+        }
+        Ok(Some(
+            page.rows
+                .iter()
+                .filter(|row| tenant.is_none_or(|(column, value)| row.get(*column) == Some(value)))
+                .filter_map(|row| row.get("key").and_then(Value::as_str).map(str::to_owned))
+                .collect(),
+        ))
     }
 
     /// PHP `Role::deleting`: a system role cannot be deleted. (PHP throws a bare

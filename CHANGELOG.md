@@ -13,9 +13,12 @@ Pre-1.0 minor release: it collects the breaking changes made since 0.1.0 while t
 - **`ConsoleSettings`** gained fields (`audit_store_acknowledged`, and the `audit` / `realtime` sections behind their features). Take it from the container; do not build it with a struct literal.
 - **`RecordTools::schema()`** now takes the tables the agent is handed: `schema(tables)` instead of `schema()`. Schema discovery describes only those tables and never one with `mcp(false)`.
 
+- **Includes and relation filters need `read` on the target table, and refuse a target with `can_read = false` (`403`).** PHP never checks either; this is a deliberate deviation. Hosts that use `?select=*,child(*)` (or `?child.col=eq.x`) on a child table that is write-only (`can_read(false)`) now get `403`; give the table a readable endpoint or stop including it.
+- **`SpApiRegistry::table_names()` / `table_registry()`** (read from the container) now include the built-in tables the enabled features add (`sp_roles`, `sp_permissions`, `sp_audit_logs`, attachment and webhook tables). A host that iterates `table_names()` to build its own list, export or agent surface must filter them out (they are `mcp(false)` where sensitive).
+- **`PermissionService::flush()`** now also discards loads in flight (generation counter) and is documented as process-local.
+
 ### Behavior changes
 
-- `SpApiRegistry` read from the container lists the built-in tables the provider adds (`table_names()`, `table_registry()`).
-- `sp_roles` follows PHP `Role`: default `guard_name` `api`, slug `key` unique per tenant, system roles cannot be deleted (`403`).
-- Includes and relation filters need `read` on the target table and refuse a target with `can_read = false` (`403`); mixed `/bulk` `upsert` items honour `can_upsert` (`404`).
+- `sp_roles` follows PHP `Role`: default `guard_name` `api`, slug `key` unique per tenant (empty slug stays empty, as PHP), system roles cannot be deleted (`403`, before any `If-Match` check). `is_system` stays client-settable (PHP `$fillable`).
+- Mixed `/bulk` `upsert` items honour `can_upsert` (`404`).
 - Documented, not changed: RLS has no `FORCE`, fails open without a tenant setting and errors on an empty-string setting for integer/uuid tenant columns; SQL-store prerequisites; PATCH may set `created_by_id` (PHP parity); the foreign-upsert `403` one-bit leak (PHP parity). See `docs/rust/api-rust/modules-and-cli.md`, "SPAPI-70 rulings".

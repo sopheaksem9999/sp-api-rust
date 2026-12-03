@@ -270,21 +270,41 @@ async fn committed_role_and_permission_writes_flush_the_permission_cache() {
     );
 }
 
+/// Fails after the transaction opened and the row was inserted: a real rollback.
+struct FailAfterCreate;
+
+impl sp_api_rust::triggers::RecordTrigger for FailAfterCreate {
+    fn after_create<'a>(
+        &'a self,
+        _table: &'a str,
+        _record: &'a Value,
+    ) -> sp_api_rust::triggers::TriggerFuture<'a> {
+        Box::pin(async {
+            Err(SpApiError::new(
+                500,
+                sp_api_rust::error::HttpErrorCode::InternalServerError,
+                "boom",
+            ))
+        })
+    }
+}
+
 #[tokio::test]
 async fn a_rolled_back_role_write_does_not_flush() {
     let store = Arc::new(UntrackedStore {
         roles: RwLock::default(),
     });
     let permissions = PermissionService::new(store.clone());
-    let service = service(None)
+    let mut service = service(None)
         .with_access_control(AccessControl::new().with_permission_service(permissions.clone()));
+    service.register_trigger("sp_roles", Arc::new(FailAfterCreate));
     assert!(!can_view(&permissions).await);
     grant_view(&store, true);
-    // `name` is required: validation fails before anything commits.
     let _ = service
-        .create("sp_roles", Value::Object(Default::default()), &trusted())
+        .create("sp_roles", json!({"name": "Editor"}), &trusted())
         .await
-        .expect_err("invalid");
+        .expect_err("trigger fails after the insert");
+    assert_eq!(service.store().count("sp_roles").await, 0, "rolled back");
     assert!(
         !can_view(&permissions).await,
         "nothing committed, cache kept"
@@ -530,4 +550,228 @@ fn transaction_statement_is_local_even_for_an_off_context() {
     let statement = context.transaction_statement();
     assert!(statement.sql.ends_with("true)"), "{}", statement.sql);
     assert_eq!(context.reset_statement(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes
+// ---------------------------------------------------------------------------
+
+/// A store whose role read can be paused mid-flight.
+struct GatedStore {
+    roles: RwLock<RolePermissionMap>,
+    gated: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl PermissionStore for GatedStore {
+    fn role_permissions(&self) -> BoxFuture<'_, Result<RolePermissionMap, SpApiError>> {
+        let snapshot = self.roles.read().unwrap().clone();
+        Box::pin(async move {
+            if self.gated.load(std::sync::atomic::Ordering::SeqCst) {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok(snapshot)
+        })
+    }
+    fn principal_roles<'a>(
+        &'a self,
+        _id: &'a str,
+        _tenant: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>> {
+        Box::pin(async { Ok(vec!["editor".to_owned()]) })
+    }
+    fn principal_permissions<'a>(
+        &'a self,
+        _id: &'a str,
+        _tenant: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<String>, SpApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn version(&self) -> u64 {
+        0
+    }
+}
+
+#[tokio::test]
+async fn a_load_in_flight_during_a_flush_is_not_cached() {
+    let mut roles = BTreeMap::new();
+    roles.insert(
+        "editor".to_owned(),
+        BTreeSet::from(["view:note".to_owned()]),
+    );
+    let store = Arc::new(GatedStore {
+        roles: RwLock::new(roles),
+        gated: std::sync::atomic::AtomicBool::new(true),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let permissions = PermissionService::new(store.clone());
+
+    let loader = permissions.clone();
+    let load = tokio::spawn(async move { can_view(&loader).await });
+    store.started.notified().await;
+
+    // The revoke commits and flushes while the load still holds the old snapshot.
+    store.roles.write().unwrap().clear();
+    store
+        .gated
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    permissions.flush();
+    store.release.notify_one();
+    assert!(load.await.unwrap(), "the in-flight request saw the old set");
+
+    assert!(
+        !can_view(&permissions).await,
+        "the stale result must not have been cached after the flush"
+    );
+}
+
+#[tokio::test]
+async fn relation_target_read_is_checked_before_any_filter_or_include_shape_error() {
+    let list = ListOptions::default();
+    let service = reader_service(true, &["view:doc"]);
+    for params in [
+        vec![("comments.no_such_column", "eq.x")],
+        vec![("comments.body", "eq.x"), ("comments.also_missing", "eq.y")],
+        vec![("select", "*,comments(no_such_column)")],
+    ] {
+        let err = service
+            .list("docs", &params, &caller(), &list)
+            .await
+            .expect_err("no view:comment");
+        assert_eq!(err.status_code(), 403, "{params:?}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn system_role_403_comes_before_the_if_match_check() {
+    let service = service(None);
+    let system = service
+        .create(
+            "sp_roles",
+            json!({"name": "root", "is_system": true}),
+            &trusted(),
+        )
+        .await
+        .unwrap();
+    let err = service
+        .delete("sp_roles", &system["id"], &trusted(), Some("\"99\""))
+        .await
+        .expect_err("protected");
+    assert_eq!(err.status_code(), 403, "{err}");
+}
+
+#[tokio::test]
+async fn an_empty_slug_is_an_empty_key_like_php() {
+    let service = service(None);
+    let a = service
+        .create("sp_roles", json!({"name": "!!!"}), &trusted())
+        .await
+        .unwrap();
+    assert_eq!(a["key"], "");
+    let b = service
+        .create("sp_roles", json!({"name": "???"}), &trusted())
+        .await
+        .unwrap();
+    assert_eq!(b["key"], "-1");
+}
+
+#[tokio::test]
+async fn many_same_name_roles_get_consecutive_suffixes() {
+    let service = service(None);
+    let mut keys = Vec::new();
+    for _ in 0..6 {
+        let role = service
+            .create("sp_roles", json!({"name": "Ops"}), &trusted())
+            .await
+            .unwrap();
+        keys.push(role["key"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(keys, ["ops", "ops-1", "ops-2", "ops-3", "ops-4", "ops-5"]);
+}
+
+#[cfg(feature = "permissions")]
+#[laravel::test]
+async fn only_update_role_may_flip_is_system_on_a_system_role() {
+    use laravel::testing::prelude::*;
+    use sp_api_rust::auth::AuthenticatedPrincipal;
+    use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+    use sp_api_rust::http::middleware::RequestIdMiddleware;
+    use sp_api_rust::http::router::register_api_routes;
+    use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
+
+    struct Auth;
+    impl laravel::http::Middleware for Auth {
+        async fn handle(
+            &self,
+            mut request: laravel::http::Request,
+            next: laravel::http::Next,
+        ) -> laravel::Result<laravel::http::Response> {
+            if let Some(id) = request.header("x-test-principal").map(str::to_owned) {
+                request
+                    .extensions_mut()
+                    .insert(AuthenticatedPrincipal { id });
+            }
+            Ok(next.run(request).await)
+        }
+    }
+
+    let store = Arc::new(sp_api_rust::auth::InMemoryPermissionStore::new());
+    store.give_permission("admin", "update:role");
+    store.give_permission("admin", "delete:role");
+    store.give_permission("admin", "create:role");
+    store.give_permission("viewer", "view:role");
+    let access = AccessControl::new().with_permission_service(PermissionService::new(store));
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(move |providers| {
+            providers.add(SpApiRustServiceProvider::new(move |reg| {
+                reg.access_control(access.clone());
+            }));
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(RequestIdMiddleware);
+            middleware.append(Auth);
+            middleware.append(PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| register_api_routes(route, &cfg));
+        })
+        .create();
+
+    let created = app
+        .post("/api/v1/sp_roles")
+        .header("X-Test-Principal", "admin")
+        .json(json!({"name": "Root", "is_system": true}))
+        .await;
+    created.assert_status(201);
+    let id = created.json()["data"]["id"].as_i64().unwrap();
+
+    // Without update:role the flip is refused.
+    let denied = app
+        .patch(format!("/api/v1/sp_roles/{id}"))
+        .header("X-Test-Principal", "viewer")
+        .json(json!({"is_system": false}))
+        .await;
+    assert_eq!(denied.status().as_u16(), 403, "{}", denied.json());
+    // The system role cannot be deleted while the flag stands, even by an admin.
+    let del = app
+        .delete(format!("/api/v1/sp_roles/{id}"))
+        .header("X-Test-Principal", "admin")
+        .await;
+    assert_eq!(del.status().as_u16(), 403, "{}", del.json());
+    // With update:role the flag is client-settable (PHP `$fillable` parity), then delete works.
+    app.patch(format!("/api/v1/sp_roles/{id}"))
+        .header("X-Test-Principal", "admin")
+        .json(json!({"is_system": false}))
+        .await
+        .assert_ok();
+    let del = app
+        .delete(format!("/api/v1/sp_roles/{id}"))
+        .header("X-Test-Principal", "admin")
+        .await;
+    assert!(del.status().is_success(), "{}", del.json());
 }

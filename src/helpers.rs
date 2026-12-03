@@ -34,6 +34,38 @@ const RESERVED_QUERY_KEYS: &[&str] = &[
     "page",
 ];
 
+/// The relation surface of a list request, parsed for syntax only (no schema, no registry):
+/// the `select` / `with` include tree and the filter tree. A caller authorizes the relation
+/// targets it names *before* [`apply_request_filters`] checks them against the schema, so
+/// a caller without read access to a target never learns, through a `422`, which of its
+/// columns or operators exist. Syntax errors still answer `422` first; they say nothing
+/// about the schema.
+#[allow(clippy::result_large_err)]
+pub fn parse_relation_surface(
+    params: &[(&str, &str)],
+    dialect: DbDialect,
+    max_depth: usize,
+) -> Result<(SelectTree, Option<FilterExpr>), SpApiError> {
+    let mut select_param: Option<&str> = None;
+    let mut with_param: Option<&str> = None;
+    let mut filter_params: Vec<(&str, &str)> = Vec::new();
+    for &(raw_key, value) in params {
+        match raw_key.trim() {
+            "select" => select_param = Some(value),
+            "with" => with_param = Some(value),
+            "total" if !value.trim().is_empty() && boolean_like(value).is_none() => {
+                filter_params.push((raw_key, value));
+            }
+            k if RESERVED_QUERY_KEYS.contains(&k) => {}
+            _ => filter_params.push((raw_key, value)),
+        }
+    }
+    Ok((
+        SelectParser::parse(select_param, with_param, max_depth)?,
+        parse_query_filters(&filter_params, dialect)?,
+    ))
+}
+
 /// Fully parsed list/aggregate request query state produced by [`apply_request_filters`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedListQuery {
