@@ -7,10 +7,14 @@
 //! without a live PostgreSQL. A command runs them on the host's `pgsql` connection.
 //!
 //! The policy reads the setting [`crate::http::middleware::pg_tenant`] places on the
-//! connection (`app.tenant_id`); with no setting every row is visible, as in PHP (fails
-//! open). There is no `FORCE ROW LEVEL SECURITY`, so the table owner bypasses the policy, and
-//! an empty-string setting makes the `::bigint` / `::uuid` cast error. See the SPAPI-70
-//! rulings in `docs/rust/api-rust/modules-and-cli.md`.
+//! connection (`app.tenant_id`). PostgreSQL reads a custom setting back as NULL only until it
+//! has been set or reset once on a connection; after that it is `''`, also after a
+//! `transaction_local` value ends and after the crate binds `NULL` for a blank tenant. So the
+//! policy treats an unset and an empty setting alike (`NULLIF(.., '')`) and only casts a real
+//! value: with no tenant every row is visible, as in PHP (fails open), on a fresh and on a reused
+//! pooled connection, whatever the tenant column type. There is no `FORCE ROW LEVEL SECURITY`,
+//! so the table owner and superusers bypass the policy. See the SPAPI-70 and SPAPI-92 rulings in
+//! `docs/rust/api-rust/modules-and-cli.md`.
 
 #![allow(clippy::result_large_err)]
 
@@ -99,8 +103,11 @@ impl PgRlsInspector {
         Ok(vec![
             format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;"),
             format!("DROP POLICY IF EXISTS {TENANT_ISOLATION_POLICY} ON {table};"),
+            // `''` is what the setting reads back as after any set or reset, and `''::bigint` /
+            // `''::uuid` raise 22P02 (a `text` column would match no row), so the cast only ever
+            // sees a non-empty value. The PHP package has the same policy since 1.2.4 (SPAPI-91).
             format!(
-                "CREATE POLICY {TENANT_ISOLATION_POLICY} ON {table} USING ({tenant_column} = current_setting('{TENANT_SETTING}', true)::{cast} OR current_setting('{TENANT_SETTING}', true) IS NULL);"
+                "CREATE POLICY {TENANT_ISOLATION_POLICY} ON {table} USING (NULLIF(current_setting('{TENANT_SETTING}', true), '') IS NULL OR {tenant_column} = NULLIF(current_setting('{TENANT_SETTING}', true), '')::{cast});"
             ),
         ])
     }

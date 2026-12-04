@@ -41,7 +41,7 @@ A `RecordStore` over a database must keep data in the form the query compiler bi
 
 - Run the tenant context statement first, inside the request transaction, on the transaction's own connection. This includes read paths, because list and show also open a transaction. A bare connection applies it to its own one-statement transaction and fails open.
 - Session modes also reset the setting before the connection returns to the pool.
-- Bind `NULL`, never an empty string, for a blank tenant. An empty string raises a cast error for integer and uuid tenant columns.
+- Bind `NULL` (as the crate does) or an empty string for a blank tenant: PostgreSQL stores the same empty string and the policy treats it as no tenant (`NULLIF(.., '')`). Any policy you write yourself must use the same `NULLIF` form; casting the raw setting raises a cast error on a reused connection.
 - RLS is defence in depth behind the application tenant filter. It is enabled without `FORCE`, and a missing tenant setting sees every row.
 
 ### Writes and locking

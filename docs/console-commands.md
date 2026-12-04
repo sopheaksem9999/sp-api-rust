@@ -56,7 +56,7 @@ Because the only record store today is in memory, both refuse to run unless the 
 
 ## PostgreSQL RLS
 
-`sp-api:enable-pgsql-rls` accepts `--connection`, `--dry-run` and repeated `--table`. It refuses non-PostgreSQL connections, applies every table in one transaction (all or none) and is idempotent. It runs `ENABLE ROW LEVEL SECURITY` and never `FORCE ROW LEVEL SECURITY`; see [Modules](/rust/modules#permissions) for what that means.
+`sp-api:enable-pgsql-rls` accepts `--connection`, `--dry-run` and repeated `--table`. It refuses non-PostgreSQL connections, applies every table in one transaction (all or none) and is idempotent. It runs `ENABLE ROW LEVEL SECURITY` and never `FORCE ROW LEVEL SECURITY`; see [Modules](/rust/modules#permissions) for what that means. Run it again after upgrading from 0.2.0 to replace the older `tenant_isolation` policy, which fails on a reused connection (SPAPI-92).
 
 ## MCP over stdio
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The `tenant_isolation` policy no longer breaks on a reused connection** (SPAPI-92). PostgreSQL reads `current_setting('app.tenant_id', true)` back as `''`, not NULL, once the setting has been set or reset on a connection: after the crate's `NULL` bind for a blank tenant, after a `transaction_local` value ended, after a session value was reset. The old policy then failed with `invalid input syntax` for `bigint` and `uuid` tenant columns, and matched no row for `text` columns. Confirmed on PostgreSQL 18.4 as a non-owner role. The policy built by `PgRlsInspector::enable_statements` now treats `''` like unset (`NULLIF(current_setting(..), '')`) and casts only a non-empty value. **Run `sp-api:enable-pgsql-rls` again** to replace an existing policy (it drops and recreates it). The tenant statements are unchanged. Same fix as `sopheak/sp-laravel-api` 1.2.4 (SPAPI-91).
+- Documented in the SPAPI-70 rulings: the earlier ruling (bind `NULL`, an empty setting is a loud failure) assumed a reset gives NULL; it was never run on a live server.
+
+### Tests
+
+- `tests/rls_postgres_live.rs`: the policy and the tenant statements on one reused connection, as a non-owner role, for `bigint`, `uuid` and `text`, in the session and `transaction_local` modes. Ignored unless `SP_API_TEST_PG_URL` points at a throwaway database; run with `--features "permissions postgres" -- --ignored`.
+
 ## 0.2.0
 
 Pre-1.0 minor release: it collects the breaking changes made since 0.1.0 while the crate has no consumers beyond the workspace. Upgrade notes first, then behavior changes.

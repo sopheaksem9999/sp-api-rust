@@ -2256,9 +2256,24 @@ mod own_records_and_rls {
             vec![
                 "ALTER TABLE orders ENABLE ROW LEVEL SECURITY;".to_owned(),
                 "DROP POLICY IF EXISTS tenant_isolation ON orders;".to_owned(),
-                "CREATE POLICY tenant_isolation ON orders USING (tenant_id = current_setting('app.tenant_id', true)::uuid OR current_setting('app.tenant_id', true) IS NULL);".to_owned(),
+                "CREATE POLICY tenant_isolation ON orders USING (NULLIF(current_setting('app.tenant_id', true), '') IS NULL OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);".to_owned(),
             ]
         );
+        // PostgreSQL reads the setting back as '' (not NULL) once it has been set or reset on a
+        // connection, so the policy treats '' and unset alike and never casts the raw setting.
+        for cast in ["bigint", "uuid", "text"] {
+            let policy = PgRlsInspector::enable_statements("orders", "tenant_id", cast)
+                .unwrap()
+                .remove(2);
+            assert!(
+                policy.contains("NULLIF(current_setting('app.tenant_id', true), '') IS NULL"),
+                "{policy}"
+            );
+            assert!(
+                !policy.contains("current_setting('app.tenant_id', true)::"),
+                "the raw setting must not be cast: {policy}"
+            );
+        }
         // Identifiers are never spliced unchecked.
         assert!(
             PgRlsInspector::enable_statements("orders; DROP TABLE x", "tenant_id", "text").is_err()

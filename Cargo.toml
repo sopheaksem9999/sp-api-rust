@@ -70,6 +70,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-
 name = "contract_server"
 required-features = ["testing"]
 
+# SPAPI-92: live PostgreSQL, ignored unless SP_API_TEST_PG_URL is set (see the file header).
+[[test]]
+name = "rls_postgres_live"
+required-features = ["permissions", "postgres"]
+
 [[test]]
 name = "bulk_and_rpc"
 required-features = ["bulk"]
