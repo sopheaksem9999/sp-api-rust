@@ -16,7 +16,7 @@ keywords:
 The same JavaScript, Dart and Flutter clients work against the PHP and the Rust backend. The PHP package and the JS client own the contract. Where the Rust crate differs, the difference is listed in [Differences from PHP](/rust/differences-from-php).
 
 ::: warning Pre-release
-The crate is at `0.2.0`. Only the in-memory record store exists, so it is not ready for production data. See [Store requirements](/rust/store-requirements).
+The crate is at `0.2.1`. Only the in-memory record store exists, so it is not ready for production data. See [Store requirements](/rust/store-requirements).
 :::
 
 ## PHP and Rust at a glance

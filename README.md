@@ -12,7 +12,7 @@ Links:
 - **Dart / Flutter SDK:** [pub.dev/packages/sp_laravel_api](https://pub.dev/packages/sp_laravel_api)
 - **JavaScript / TypeScript SDK:** [npmjs.com/package/@sokpheak/sp-laravel-api](https://www.npmjs.com/package/@sokpheak/sp-laravel-api)
 
-> **Status:** pre-release (`0.2.0`), tracked in the CRM SPAPI space. Only the in-memory record store exists so far; a SQL store is not built yet, so the crate is not ready for production data. See [Known limits](#known-limits).
+> **Status:** pre-release (`0.2.1`), tracked in the CRM SPAPI space. Only the in-memory record store exists so far; a SQL store is not built yet, so the crate is not ready for production data. See [Known limits](#known-limits).
 
 ---
 
