@@ -534,7 +534,7 @@ fn cursor_paginator_tie_breaking_next_and_prev_without_overlap_or_skips() {
     let wc2 = plan2.where_clause.expect("cursor should produce WHERE");
     assert_eq!(
         wc2.sql,
-        "(created_at < $1 OR (created_at = $2 AND id < $3))"
+        "(created_at < $1::timestamptz OR (created_at = $2::timestamptz AND id < $3))"
     );
     assert_eq!(
         wc2.binds,
@@ -697,7 +697,7 @@ fn paginate_query_combines_filters_and_keyset_with_postgres_reindexing() {
     let wc = plan.where_clause.expect("combined WHERE expected");
     assert_eq!(
         wc.sql,
-        "amount > $1 AND (created_at > $2 OR (created_at = $3 AND id > $4) OR created_at IS NULL)"
+        "amount > $1 AND (created_at > $2::timestamptz OR (created_at = $3::timestamptz AND id > $4) OR created_at IS NULL)"
     );
     assert_eq!(
         wc.binds,

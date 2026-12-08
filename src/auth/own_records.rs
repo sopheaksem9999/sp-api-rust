@@ -176,7 +176,9 @@ impl OwnRecordsScope {
             .map_or_else(|| BindValue::String(self.owner_id.clone()), BindValue::Int)
     }
 
-    /// `{qualifier.}{column} = <placeholder>` (PHP `apply` / `sqlCondition`).
+    /// `{qualifier.}{column} = <placeholder>` (PHP `apply` / `sqlCondition`). On PostgreSQL a
+    /// text owner id on a column not declared text compares as `column::text`, so the owner
+    /// column may be `uuid` or any type that prints as the id (PostgreSQL has no `uuid = text` operator).
     /// `binds_before` is the number of binds already placed, for Postgres `$n` numbering.
     pub fn sql_condition(
         &self,
@@ -192,15 +194,35 @@ impl OwnRecordsScope {
             DbDialect::Postgres => format!("${}", binds_before + 1),
             DbDialect::Mysql | DbDialect::Sqlite => "?".to_owned(),
         };
+        let bind = self.bind_value();
+        let column = owner_operand(&column, &bind, self.column_type, dialect);
         CompiledWhere {
             sql: format!("{column} = {placeholder}"),
-            binds: vec![self.bind_value()],
+            binds: vec![bind],
         }
     }
 
     /// Whether the owner column is a create-audit column the server stamps.
     pub fn is_audit_column(&self) -> bool {
         CREATE_AUDIT_COLUMNS.contains(&self.column.as_str())
+    }
+}
+
+/// The left side of an owner comparison: on PostgreSQL a text bind compares with a column that
+/// is not declared text cast to `text` (any other bind, and every other dialect, compares the column as is).
+pub(crate) fn owner_operand(
+    column: &str,
+    bind: &BindValue,
+    column_type: Option<ColumnType>,
+    dialect: DbDialect,
+) -> String {
+    if dialect == DbDialect::Postgres
+        && matches!(bind, BindValue::String(_))
+        && !matches!(column_type, Some(ColumnType::String | ColumnType::Text))
+    {
+        format!("{column}::text")
+    } else {
+        column.to_owned()
     }
 }
 
