@@ -12,7 +12,9 @@
 use laravel::foundation::Application;
 use serde_json::json;
 
-use crate::crud::service::{InMemoryRecordStore, RecordService};
+use crate::crud::active::ActiveRecordStore;
+
+use crate::crud::service::RecordService;
 use crate::crud::validation::WriteOptions;
 use crate::http::PackageEnvelopeErrorMiddleware;
 use crate::http::handlers::records::AuthenticatedPrincipal;
@@ -100,7 +102,7 @@ pub fn contract_app() -> Application {
 ///
 /// When a seed row is rejected (a harness bug).
 pub async fn seed_contract_data(app: &Application) {
-    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    let service = app.resolve::<RecordService<ActiveRecordStore>>().await;
     let opts = WriteOptions::trusted();
     for (name, total) in CONTRACT_SEED {
         service

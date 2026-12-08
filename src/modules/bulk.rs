@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::{Action, resource_not_available};
 use crate::config::SpRecordConfig;
+use crate::crud::active::ActiveRecordStore;
 use crate::crud::sanitize;
 use crate::crud::service::{
     BatchOp, BatchOutcome, InMemoryRecordStore, RecordService, RecordStore,
@@ -536,7 +537,7 @@ type BulkQuery = Result<Query<HashMap<String, String>>, QueryRejection>;
 pub async fn handle(
     action: BulkAction,
     Params(table): Params<String>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,

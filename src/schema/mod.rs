@@ -205,6 +205,10 @@ pub struct TableSchema {
     /// PHP `mcpActions`: the actions (`list`, `read`, `create`, `update`, `delete`) agents
     /// may call; `None` allows all of them.
     pub mcp_actions: Option<Vec<String>>,
+    /// Column sets the table upserts on (`INSERT .. ON CONFLICT (cols)`), declared with
+    /// [`TableSchema::conflict_key`]. The SQL store checks at startup that each is backed by a
+    /// unique index of the database, which is what makes `ON CONFLICT` safe.
+    pub conflict_keys: Vec<Vec<String>>,
 }
 
 impl TableSchema {
@@ -239,7 +243,20 @@ impl TableSchema {
             never_cached: false,
             mcp: None,
             mcp_actions: None,
+            conflict_keys: Vec::new(),
         }
+    }
+
+    /// Declares a column set this table upserts on; the SQL store validates it against the
+    /// database's unique indexes at startup.
+    pub fn conflict_key<I, S>(mut self, columns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.conflict_keys
+            .push(columns.into_iter().map(Into::into).collect());
+        self
     }
 
     pub fn primary_key(mut self, pk: impl Into<String>) -> Self {

@@ -6,7 +6,8 @@ use laravel::routing::{Params, Router};
 use serde_json::json;
 
 use crate::config::SpRecordConfig;
-use crate::crud::service::{InMemoryRecordStore, RecordService};
+use crate::crud::active::ActiveRecordStore;
+use crate::crud::service::RecordService;
 #[cfg(not(feature = "mcp"))]
 use crate::envelope::ApiResponse;
 use crate::envelope::MetaRegistry;
@@ -132,7 +133,7 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
                 route.get(
                     "/{table}",
                     move |Params(table): Params<String>,
-                          service: Inject<RecordService<InMemoryRecordStore>>,
+                          service: Inject<RecordService<ActiveRecordStore>>,
                           meta: Inject<MetaRegistry>,
                           req_id: Option<Extension<RequestId>>,
                           request: Request| {

@@ -64,10 +64,22 @@ use crate::schema::{ColumnType, IdType, RelationDef, RelationKind, TableSchema};
 /// The statement that renders every `timestamptz` of the transaction in UTC.
 const UTC_STATEMENT: &str = "SELECT set_config('TimeZone', 'UTC', true)";
 
+/// Where a store gets its connection.
+#[derive(Clone)]
+enum Source {
+    Fixed(Connection<Postgres>),
+    /// The application's default `laravel::db` connection, resolved when a transaction begins
+    /// (the store is built before the database manager is ready).
+    Default,
+}
+
 /// A [`RecordStore`] over a PostgreSQL connection.
+///
+/// A transaction holds one pooled connection for its whole life, so the connection's pool must
+/// have more than one (the host's own pool is used as it is).
 #[derive(Clone)]
 pub struct PgRecordStore {
-    connection: Connection<Postgres>,
+    connection: Source,
     log_statements: bool,
 }
 
@@ -76,8 +88,28 @@ impl PgRecordStore {
     /// fails when the connection is not PostgreSQL).
     pub fn new(connection: Connection<Postgres>) -> Self {
         Self {
-            connection,
+            connection: Source::Fixed(connection),
             log_statements: false,
+        }
+    }
+
+    /// A store on the application's default `laravel::db` connection, which must be PostgreSQL
+    /// (checked by [`Self::connection`] and at boot).
+    pub fn on_default_connection() -> Self {
+        Self {
+            connection: Source::Default,
+            log_statements: false,
+        }
+    }
+
+    /// The connection transactions run on; an error when the default connection is not
+    /// PostgreSQL.
+    pub fn connection(&self) -> Result<Connection<Postgres>, SpApiError> {
+        match &self.connection {
+            Source::Fixed(connection) => Ok(connection.clone()),
+            Source::Default => laravel::db::default_connection()
+                .and_then(|connection| connection.typed::<Postgres>())
+                .map_err(db_error),
         }
     }
 
@@ -91,6 +123,21 @@ impl PgRecordStore {
 }
 
 impl PgRecordStore {
+    /// The number of rows `table` holds as this connection's role sees them (a tenant-less
+    /// transaction: row-level security shows every row, trashed ones included).
+    pub async fn count(&self, table: &str) -> Result<usize, SpApiError> {
+        let sql = format!("SELECT count(*) AS n FROM {}", identifier(table, true)?);
+        let mut tx = self.begin_tx().await?;
+        let rows = tx.rows(sql, Vec::new()).await;
+        self.rollback(tx).await?;
+        let n: i64 = rows?
+            .first()
+            .ok_or_else(|| internal("The count returned no row."))?
+            .try_get("n")
+            .map_err(sqlx_error)?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// [`RecordStore::update`] that matches only a row still at `expected_version` (a number or
     /// digit string; `None` skips the check). `None` means no row matched: missing, another
     /// tenant's, trashed, or its version moved. The version check, the tenant predicate and the
@@ -148,7 +195,11 @@ impl PgTx {
         self.log.as_deref().unwrap_or_default()
     }
 
-    async fn rows(&mut self, sql: String, binds: Vec<BindValue>) -> Result<Vec<PgRow>, SpApiError> {
+    pub(crate) async fn rows(
+        &mut self,
+        sql: String,
+        binds: Vec<BindValue>,
+    ) -> Result<Vec<PgRow>, SpApiError> {
         if let Some(log) = &mut self.log {
             log.push(sql.clone());
         }
@@ -654,12 +705,83 @@ fn row_predicate(
     Ok(Some(predicate))
 }
 
+/// One row by id; with `lock` the row is locked (`FOR UPDATE`) and, under READ COMMITTED, read
+/// as the latest committed version after any concurrent writer finishes.
+async fn read_by_id(
+    tx: &mut PgTx,
+    schema: &TableSchema,
+    id: &Value,
+    tenant_id: Option<&str>,
+    include_trashed: bool,
+    lock: bool,
+) -> Result<Option<Value>, SpApiError> {
+    let mut predicate = Predicate::default();
+    let key = std::slice::from_ref(&schema.primary_key);
+    let data = Map::from_iter([(schema.primary_key.clone(), id.clone())]);
+    if !key_predicates(schema, &data, key, &mut predicate)?
+        || !tenant_predicate(schema, tenant_id, &mut predicate)?
+    {
+        return Ok(None);
+    }
+    if schema.soft_deletes && !include_trashed {
+        predicate.clauses.push("t.deleted_at IS NULL".to_owned());
+    }
+    let sql = format!(
+        "{}{} LIMIT 1{}",
+        select_row(schema)?,
+        predicate.sql(),
+        if lock { " FOR UPDATE OF t" } else { "" }
+    );
+    Ok(tx
+        .records(tenant_id, sql, predicate.binds)
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// The live row matching `conflict_keys` (the primary key when empty); see [`read_by_id`].
+async fn read_by_keys(
+    tx: &mut PgTx,
+    schema: &TableSchema,
+    data: &Map<String, Value>,
+    conflict_keys: &[String],
+    tenant_id: Option<&str>,
+    lock: bool,
+) -> Result<Option<Value>, SpApiError> {
+    let keys = if conflict_keys.is_empty() {
+        std::slice::from_ref(&schema.primary_key)
+    } else {
+        conflict_keys
+    };
+    let mut predicate = Predicate::default();
+    if !key_predicates(schema, data, keys, &mut predicate)?
+        || !tenant_predicate(schema, tenant_id, &mut predicate)?
+    {
+        return Ok(None);
+    }
+    if schema.soft_deletes {
+        predicate.clauses.push("t.deleted_at IS NULL".to_owned());
+    }
+    let pk = identifier(&schema.primary_key, false)?;
+    let sql = format!(
+        "{}{} ORDER BY t.{pk} LIMIT 1{}",
+        select_row(schema)?,
+        predicate.sql(),
+        if lock { " FOR UPDATE OF t" } else { "" }
+    );
+    Ok(tx
+        .records(tenant_id, sql, predicate.binds)
+        .await?
+        .into_iter()
+        .next())
+}
+
 impl RecordStore for PgRecordStore {
     type Tx = PgTx;
 
     fn begin_tx(&self) -> StoreFuture<'_, Self::Tx> {
         Box::pin(async move {
-            let tx = self.connection.begin().await.map_err(db_error)?;
+            let tx = self.connection()?.begin().await.map_err(db_error)?;
             Ok(PgTx {
                 tx,
                 tenant: None,
@@ -684,25 +806,25 @@ impl RecordStore for PgRecordStore {
         tenant_id: Option<&'a str>,
         include_trashed: bool,
     ) -> StoreFuture<'a, Option<Value>> {
-        Box::pin(async move {
-            let mut predicate = Predicate::default();
-            let key = std::slice::from_ref(&schema.primary_key);
-            let data = Map::from_iter([(schema.primary_key.clone(), id.clone())]);
-            if !key_predicates(schema, &data, key, &mut predicate)?
-                || !tenant_predicate(schema, tenant_id, &mut predicate)?
-            {
-                return Ok(None);
-            }
-            if schema.soft_deletes && !include_trashed {
-                predicate.clauses.push("t.deleted_at IS NULL".to_owned());
-            }
-            let sql = format!("{}{} LIMIT 1", select_row(schema)?, predicate.sql());
-            Ok(tx
-                .records(tenant_id, sql, predicate.binds)
-                .await?
-                .into_iter()
-                .next())
-        })
+        Box::pin(read_by_id(
+            tx,
+            schema,
+            id,
+            tenant_id,
+            include_trashed,
+            false,
+        ))
+    }
+
+    fn find_by_id_for_update<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        id: &'a Value,
+        tenant_id: Option<&'a str>,
+        include_trashed: bool,
+    ) -> StoreFuture<'a, Option<Value>> {
+        Box::pin(read_by_id(tx, schema, id, tenant_id, include_trashed, true))
     }
 
     fn find_by_keys<'a>(
@@ -713,33 +835,32 @@ impl RecordStore for PgRecordStore {
         conflict_keys: &'a [String],
         tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>> {
-        Box::pin(async move {
-            let keys = if conflict_keys.is_empty() {
-                std::slice::from_ref(&schema.primary_key)
-            } else {
-                conflict_keys
-            };
-            let mut predicate = Predicate::default();
-            if !key_predicates(schema, data, keys, &mut predicate)?
-                || !tenant_predicate(schema, tenant_id, &mut predicate)?
-            {
-                return Ok(None);
-            }
-            if schema.soft_deletes {
-                predicate.clauses.push("t.deleted_at IS NULL".to_owned());
-            }
-            let pk = identifier(&schema.primary_key, false)?;
-            let sql = format!(
-                "{}{} ORDER BY t.{pk} LIMIT 1",
-                select_row(schema)?,
-                predicate.sql()
-            );
-            Ok(tx
-                .records(tenant_id, sql, predicate.binds)
-                .await?
-                .into_iter()
-                .next())
-        })
+        Box::pin(read_by_keys(
+            tx,
+            schema,
+            data,
+            conflict_keys,
+            tenant_id,
+            false,
+        ))
+    }
+
+    fn find_by_keys_for_update<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        data: &'a Map<String, Value>,
+        conflict_keys: &'a [String],
+        tenant_id: Option<&'a str>,
+    ) -> StoreFuture<'a, Option<Value>> {
+        Box::pin(read_by_keys(
+            tx,
+            schema,
+            data,
+            conflict_keys,
+            tenant_id,
+            true,
+        ))
     }
 
     fn find_all_by_keys<'a>(

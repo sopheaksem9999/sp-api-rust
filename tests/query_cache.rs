@@ -1428,8 +1428,10 @@ mod http_layer {
     }
 
     /// A service over the app's rows without the cache: its writes never invalidate.
-    async fn raw(app: &Application) -> RecordService<InMemoryRecordStore> {
-        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    async fn raw(app: &Application) -> RecordService<sp_api_rust::crud::active::ActiveRecordStore> {
+        let service = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         RecordService::new(service.store().clone(), service.registry().clone())
     }
 

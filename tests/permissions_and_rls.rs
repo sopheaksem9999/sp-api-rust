@@ -1034,8 +1034,10 @@ async fn provider_registers_builtin_permission_tables_with_the_permissions_featu
 }
 
 async fn row_count(app: &Application, table: &str) -> usize {
-    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
-    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    use sp_api_rust::crud::service::RecordService;
+    let service = app
+        .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+        .await;
     service.store().count(table).await
 }
 
@@ -1136,10 +1138,12 @@ async fn bulk_nested_children_are_authorized_whatever_the_relation_is_named() {
 #[laravel::test]
 async fn included_relations_need_read_on_their_table() {
     async fn seeded(access: AccessControl) -> Application {
-        use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+        use sp_api_rust::crud::service::RecordService;
         use sp_api_rust::crud::validation::WriteOptions;
         let app = app(access);
-        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let service = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         service
             .create(
                 "notes",
@@ -1979,11 +1983,13 @@ mod own_records_and_rls {
 
     #[laravel::test]
     async fn trusted_service_calls_are_not_owner_scoped() {
-        use sp_api_rust::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
+        use sp_api_rust::crud::service::{ListOptions, RecordService};
         use sp_api_rust::crud::validation::WriteOptions;
         let app = own_app(task_access());
         let theirs = create_task(&app, "u-2", json!({"title": "theirs"})).await;
-        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let service = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         // Explicitly trusted calls (seeders, internal jobs) are unscoped...
         let trusted = WriteOptions {
             actor_id: Some("u-1".into()),

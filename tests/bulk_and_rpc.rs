@@ -314,7 +314,7 @@ impl laravel::http::Middleware for TestAuthMiddleware {
 fn test_app_with(
     bulk_operations: bool,
     bulk_max: u32,
-    service: Option<RecordService<InMemoryRecordStore>>,
+    service: Option<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>,
 ) -> Application {
     use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
     use sp_api_rust::http::middleware::RequestIdMiddleware;
@@ -352,7 +352,9 @@ fn test_app_with(
 
 /// Reads the committed row straight from the app's `RecordService` (unsanitized).
 async fn stored_row(app: &Application, tenant: &str, id: i64) -> Option<Value> {
-    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    let service = app
+        .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+        .await;
     let opts = WriteOptions {
         tenant_enabled: true,
         tenant_id: Some(tenant.to_owned()),
@@ -880,8 +882,11 @@ async fn http_bulk_update_stale_expected_version_aborts_with_409() {
 async fn http_bulk_denying_write_authorizer_returns_403_and_writes_nothing() {
     let mut registry = TableRegistry::default();
     registry.register_table(posts_schema());
-    let denying = RecordService::new(InMemoryRecordStore::new(), registry)
-        .with_authorizer(Arc::new(|table: &str, _: &WriteOptions| table != "posts"));
+    let denying = RecordService::new(
+        sp_api_rust::crud::active::ActiveRecordStore::default(),
+        registry,
+    )
+    .with_authorizer(Arc::new(|table: &str, _: &WriteOptions| table != "posts"));
     let app = test_app_with(true, 1000, Some(denying));
 
     for (path, body) in [
@@ -904,7 +909,9 @@ async fn http_bulk_denying_write_authorizer_returns_403_and_writes_nothing() {
         assert_eq!(json["error_code"], 10008, "{path}");
     }
 
-    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+    let service = app
+        .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+        .await;
     assert_eq!(service.store().count("posts").await, 0);
 }
 

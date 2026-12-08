@@ -21,7 +21,9 @@ use sp_api_rust::crud::service::{InMemoryRecordStore, RecordStore};
 use sp_api_rust::helpers::paginate_query_scoped;
 use sp_api_rust::query::catalog::DbDialect;
 use sp_api_rust::query::cursor::{CursorMeta, CursorOptions, CursorPaginator};
-use sp_api_rust::schema::{RelationDef, RelationKind, TableRegistry, TableSchema};
+use sp_api_rust::schema::{
+    ColumnDef, ColumnType, RelationDef, RelationKind, TableRegistry, TableSchema,
+};
 
 fn keys(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs
@@ -1392,4 +1394,425 @@ async fn force_delete_removes_the_row_and_returns_it() {
         raw(&db, "SELECT count(*)::text FROM store_orders").await[0][0].as_deref(),
         Some("5")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Task 6: startup validation, selection and the HTTP routes on the PostgreSQL store
+// ---------------------------------------------------------------------------
+
+use laravel::testing::prelude::*;
+use sp_api_rust::crud::pg_validate::validate_pg_schema;
+use sp_api_rust::{SpApiRustServiceProvider, SpRecordConfig};
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn validation_passes_for_the_declared_fixture_and_unique_conflict_keys() {
+    let db = fresh_database().await;
+    let mut registry = TableRegistry::default();
+    registry
+        .register_table(
+            harness::orders()
+                .conflict_key(["tenant_id", "number"])
+                .conflict_key(["external_ref"]),
+        )
+        .register_table(harness::order_lines())
+        .register_table(harness::docs().conflict_key(["tenant_id", "title"]));
+    validate_pg_schema(&db.store(), &registry)
+        .await
+        .expect("the fixture matches its declaration");
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn declared_conflict_key_without_unique_index_fails_validation() {
+    let db = fresh_database().await;
+    let mut registry = TableRegistry::default();
+    // `(status)` and `(number, status)` have no unique index; the column order of a real one
+    // does not matter, `(number, tenant_id)` is backed by the `(tenant_id, number)` index.
+    registry
+        .register_table(
+            harness::orders()
+                .conflict_key(["status"])
+                .conflict_key(["number", "status"])
+                .conflict_key(["number", "tenant_id"]),
+        )
+        .register_table(harness::order_lines())
+        .register_table(harness::docs());
+    let err = validate_pg_schema(&db.store(), &registry)
+        .await
+        .expect_err("a conflict key needs a unique index")
+        .to_string();
+    assert!(err.contains("store_orders"), "{err}");
+    assert!(err.contains("status"), "{err}");
+    assert!(err.contains("number, status"), "{err}");
+    assert!(err.contains("unique index"), "{err}");
+    assert!(
+        !err.contains("number, tenant_id") && !err.contains("tenant_id, number"),
+        "the backed key must not be reported: {err}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn missing_table_or_column_fails_validation_naming_it() {
+    let db = fresh_database().await;
+    let mut registry = TableRegistry::default();
+    registry
+        .register_table(harness::orders().column(ColumnDef::new("nickname", ColumnType::String)))
+        .register_table(harness::order_lines())
+        .register_table(
+            TableSchema::new("store_ghosts")
+                .column(ColumnDef::new("id", ColumnType::BigInt).nullable(false)),
+        );
+    let err = validate_pg_schema(&db.store(), &registry)
+        .await
+        .expect_err("a missing table and column are errors")
+        .to_string();
+    assert!(err.contains("store_ghosts"), "{err}");
+    assert!(err.contains("store_orders"), "{err}");
+    assert!(err.contains("nickname"), "{err}");
+    assert_eq!(err.matches("store_order_lines").count(), 0, "{err}");
+}
+
+/// The app's default connection is the throwaway schema, as the non-owner role (so row-level
+/// security applies), taken from the connection URL's startup options.
+fn pg_url(db: &harness::LiveDb) -> String {
+    let base = harness::url();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!(
+        "{base}{sep}options=-c%20search_path%3D{}%20-c%20role%3D{}",
+        db.schema,
+        harness::ROLE
+    )
+}
+
+fn pg_app(db: &harness::LiveDb, envs: &[(&str, &str)], ack: bool) -> Application {
+    let url = pg_url(db);
+    let mut all: Vec<(String, String)> = vec![
+        ("DATABASE_URL".into(), url),
+        ("SP_API_RECORD_STORE".into(), "postgres".into()),
+        ("SP_ENABLE_TENANT_ID".into(), "true".into()),
+    ];
+    all.extend(envs.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(all)
+        .with_providers(move |providers| {
+            providers.add(SpApiRustServiceProvider::new(move |reg| {
+                reg.register_table(
+                    harness::orders()
+                        .auth_read(false)
+                        .auth_write(false)
+                        .conflict_key(["tenant_id", "number"]),
+                );
+                reg.register_table(harness::order_lines().auth_read(false).auth_write(false));
+                reg.register_table(
+                    harness::docs()
+                        .auth_read(false)
+                        .auth_write(false)
+                        .conflict_key(["tenant_id", "title"]),
+                );
+                if ack {
+                    reg.acknowledge_in_memory_store();
+                }
+            }));
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(sp_api_rust::http::middleware::RequestIdMiddleware);
+            middleware.append(sp_api_rust::http::PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let sp_cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| {
+                sp_api_rust::http::router::register_api_routes(route, &sp_cfg);
+            });
+        })
+        .create()
+}
+
+/// The modules whose gate does not apply, so the tests below isolate one module at a time.
+/// The fixture has none of the package's own tables (`sp_roles`, `sp_audit_logs`, ...), so these
+/// tests also switch the schema check off; `boot_validates_the_schema_and_can_skip_it` covers it.
+const NO_GATED: [(&str, &str); 3] = [
+    ("SP_AUDIT_ENABLED", "false"),
+    ("SP_ATTACHMENTS_ENABLED", "false"),
+    ("SP_WEBHOOKS_ENABLED", "false"),
+];
+
+#[laravel::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn http_record_routes_serve_from_pg_store() {
+    let db = fresh_database().await;
+    let mut envs = NO_GATED.to_vec();
+    envs.push(("SP_API_RECORD_STORE_VALIDATE", "false"));
+    let app = pg_app(&db, &envs, false);
+    app.boot().await.expect("boots on the PostgreSQL store");
+
+    // Seeded by the fixture: tenant 1 owns A-001.. rows; the routes see only that tenant.
+    let list = app
+        .get("/api/v1/store_orders")
+        .header("X-Tenant-ID", "1")
+        .await;
+    list.assert_ok();
+    let rows = list.json()["data"].as_array().unwrap().clone();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r["tenant_id"] == 1), "{rows:?}");
+
+    // Writes go through a UUID-tenant table: the request validator takes the tenant header as a
+    // string, which an integer tenant column does not accept (the same on the in-memory store).
+    let created = app
+        .post("/api/v1/store_docs")
+        .header("X-Tenant-ID", UUID_A)
+        .json(json!({"title": "HTTP-1", "body": {"k": "v"}}))
+        .await;
+    created.assert_status(201);
+    let id = created.json()["data"]["id"].as_str().unwrap().to_owned();
+
+    // It is in the database, not in process memory.
+    let stored = raw(
+        &db,
+        &format!("SELECT title, tenant_id::text, version::text FROM store_docs WHERE id = '{id}'"),
+    )
+    .await;
+    assert_eq!(stored[0][0].as_deref(), Some("HTTP-1"));
+    assert_eq!(stored[0][1].as_deref(), Some(UUID_A));
+    assert_eq!(stored[0][2].as_deref(), Some("1"));
+
+    let shown = app
+        .get(format!("/api/v1/store_docs/{id}"))
+        .header("X-Tenant-ID", UUID_A)
+        .await;
+    shown.assert_ok();
+    assert_eq!(shown.json()["data"]["title"], "HTTP-1");
+    // Another tenant does not see it.
+    app.get(format!("/api/v1/store_docs/{id}"))
+        .header("X-Tenant-ID", UUID_B)
+        .await
+        .assert_status(404);
+
+    app.patch(format!("/api/v1/store_docs/{id}"))
+        .header("X-Tenant-ID", UUID_A)
+        .json(json!({"title": "HTTP-2"}))
+        .await
+        .assert_ok();
+    assert_eq!(
+        raw(
+            &db,
+            &format!("SELECT title, version::text FROM store_docs WHERE id = '{id}'")
+        )
+        .await[0],
+        vec![Some("HTTP-2".to_owned()), Some("2".to_owned())]
+    );
+
+    app.delete(format!("/api/v1/store_docs/{id}"))
+        .header("X-Tenant-ID", UUID_A)
+        .await
+        .assert_successful();
+    assert!(
+        raw(
+            &db,
+            &format!("SELECT deleted_at::text FROM store_docs WHERE id = '{id}'")
+        )
+        .await[0][0]
+            .is_some()
+    );
+}
+
+#[laravel::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn boot_validates_the_schema_and_can_skip_it() {
+    let db = fresh_database().await;
+    // An unknown column in a declared table: the boot names it.
+    let url = pg_url(&db);
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(
+            NO_GATED
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .chain([
+                    ("DATABASE_URL".to_owned(), url),
+                    ("SP_API_RECORD_STORE".to_owned(), "postgres".to_owned()),
+                ])
+                .collect::<Vec<_>>(),
+        )
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::new(|reg| {
+                reg.register_table(
+                    harness::orders().column(ColumnDef::new("nickname", ColumnType::String)),
+                );
+            }));
+        })
+        .create();
+    let err = app
+        .boot()
+        .await
+        .expect_err("nickname is not a column")
+        .to_string();
+    assert!(
+        err.contains("store_orders") && err.contains("nickname"),
+        "{err}"
+    );
+
+    // The same declaration boots with the check switched off.
+    let url = pg_url(&db);
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(
+            NO_GATED
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .chain([
+                    ("DATABASE_URL".to_owned(), url),
+                    ("SP_API_RECORD_STORE".to_owned(), "postgres".to_owned()),
+                    (
+                        "SP_API_RECORD_STORE_VALIDATE".to_owned(),
+                        "false".to_owned(),
+                    ),
+                ])
+                .collect::<Vec<_>>(),
+        )
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::new(|reg| {
+                reg.register_table(
+                    harness::orders().column(ColumnDef::new("nickname", ColumnType::String)),
+                );
+            }));
+        })
+        .create();
+    app.boot().await.expect("validation is off");
+}
+
+// Task 7: gating of the modules that keep an in-memory store.
+
+fn without(skip: &str) -> Vec<(&'static str, &'static str)> {
+    NO_GATED
+        .iter()
+        .map(|(k, v)| if *k == skip { (*k, "true") } else { (*k, *v) })
+        .chain([("SP_API_RECORD_STORE_VALIDATE", "false")])
+        .collect()
+}
+
+#[cfg(feature = "audit")]
+#[laravel::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn postgres_store_with_audit_enabled_requires_acknowledgement() {
+    let db = fresh_database().await;
+    let err = pg_app(&db, &without("SP_AUDIT_ENABLED"), false)
+        .boot()
+        .await
+        .expect_err("audit is in memory")
+        .to_string();
+    assert!(err.contains("audit"), "{err}");
+    assert!(err.contains("acknowledge_in_memory_store"), "{err}");
+    pg_app(&db, &without("SP_AUDIT_ENABLED"), true)
+        .boot()
+        .await
+        .expect("acknowledged");
+}
+
+#[cfg(feature = "attachments")]
+#[laravel::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn postgres_store_with_attachments_enabled_requires_acknowledgement() {
+    let db = fresh_database().await;
+    let err = pg_app(&db, &without("SP_ATTACHMENTS_ENABLED"), false)
+        .boot()
+        .await
+        .expect_err("attachments are gated")
+        .to_string();
+    assert!(err.contains("attachments"), "{err}");
+    pg_app(&db, &without("SP_ATTACHMENTS_ENABLED"), true)
+        .boot()
+        .await
+        .expect("acknowledged");
+}
+
+#[cfg(feature = "webhooks")]
+#[laravel::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn postgres_store_with_webhooks_enabled_requires_acknowledgement() {
+    let db = fresh_database().await;
+    let err = pg_app(&db, &without("SP_WEBHOOKS_ENABLED"), false)
+        .boot()
+        .await
+        .expect_err("webhooks are in memory")
+        .to_string();
+    assert!(err.contains("webhooks"), "{err}");
+    pg_app(&db, &without("SP_WEBHOOKS_ENABLED"), true)
+        .boot()
+        .await
+        .expect("acknowledged");
+}
+
+#[laravel::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn acknowledged_boot_warns_listing_gated_modules() {
+    // The warning text is built by the same function the boot prints; the gated list of an
+    // all-enabled boot names every compiled module.
+    let db = fresh_database().await;
+    let app = pg_app(
+        &db,
+        &[
+            ("SP_API_RECORD_STORE_VALIDATE", "false"),
+            ("SP_AUDIT_ENABLED", "true"),
+            ("SP_WEBHOOKS_ENABLED", "true"),
+        ],
+        true,
+    );
+    app.boot().await.expect("acknowledged");
+    let gated = sp_api_rust::provider::gated_modules(app.config(), true);
+    let warning = gated.warning();
+    assert!(warning.starts_with("warning:"), "{warning}");
+    for (name, _) in &gated.listed {
+        assert!(warning.contains(name), "{warning}");
+    }
+    #[cfg(feature = "audit")]
+    assert!(warning.contains("audit"), "{warning}");
+    #[cfg(feature = "webhooks")]
+    assert!(warning.contains("webhooks"), "{warning}");
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn find_by_id_for_update_holds_the_row_until_the_transaction_ends() {
+    use std::time::Duration;
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let store = db.store();
+
+    let mut first = store.begin_tx().await.unwrap();
+    store
+        .find_by_id_for_update(&mut first, orders, &json!(1), Some("1"), false)
+        .await
+        .unwrap()
+        .expect("locked");
+
+    // A second transaction's locking read of the same row waits (a plain read does not).
+    let mut second = store.begin_tx().await.unwrap();
+    store
+        .find_by_id(&mut second, orders, &json!(1), Some("1"), false)
+        .await
+        .unwrap()
+        .expect("a plain read is not blocked");
+    let waited = tokio::time::timeout(
+        Duration::from_millis(300),
+        store.find_by_id_for_update(&mut second, orders, &json!(1), Some("1"), false),
+    )
+    .await;
+    assert!(waited.is_err(), "the locking read must wait for the first");
+    // The abandoned statement leaves `second` unusable; the first commit frees the row.
+    drop(second);
+    store.commit(first).await.unwrap();
+
+    let mut third = store.begin_tx().await.unwrap();
+    assert!(
+        store
+            .find_by_id_for_update(&mut third, orders, &json!(1), Some("1"), false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store.rollback(third).await.unwrap();
 }

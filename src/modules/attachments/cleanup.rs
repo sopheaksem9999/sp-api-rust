@@ -12,7 +12,8 @@ use super::{
     AttachmentRuntime, SP_ATTACHMENT_LINKS, SP_ATTACHMENTS, handlers::is_safe_relative_path,
     is_temp_visibility,
 };
-use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
+use crate::crud::active::ActiveRecordStore;
+use crate::crud::service::{ListOptions, RecordService};
 use crate::crud::validation::WriteOptions;
 use crate::error::SpApiError;
 use crate::query::datetime::parse_instant;
@@ -68,7 +69,7 @@ pub(super) fn is_expired(
 /// `minutes` overrides the fallback lifetime of rows without a `temp_timeout`.
 pub async fn clean_temp_attachments(
     rt: &AttachmentRuntime,
-    records: &RecordService<InMemoryRecordStore>,
+    records: &RecordService<ActiveRecordStore>,
     dry_run: bool,
     minutes: Option<u64>,
 ) -> Result<CleanReport, SpApiError> {
@@ -123,7 +124,7 @@ pub async fn clean_temp_attachments(
 /// `Ok(true)` removed, `Ok(false)` skipped (vanished or no longer expired), `Err` failed.
 async fn remove_one(
     rt: &AttachmentRuntime,
-    records: &RecordService<InMemoryRecordStore>,
+    records: &RecordService<ActiveRecordStore>,
     global: &WriteOptions,
     id: &str,
     now: i64,
@@ -213,7 +214,7 @@ impl CleanTempAttachments {
         self,
         console: &mut Console,
         runtime: Inject<AttachmentRuntime>,
-        records: Inject<RecordService<InMemoryRecordStore>>,
+        records: Inject<RecordService<ActiveRecordStore>>,
     ) -> laravel::Result<u8> {
         if self.minutes == Some(0) {
             console.error("Retention minutes must be greater than 0.");

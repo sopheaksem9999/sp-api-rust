@@ -6,6 +6,7 @@ use laravel::foundation::ServiceProvider;
 use crate::auth::AccessControl;
 use crate::cache::{LaravelCacheStore, QueryCacheService};
 use crate::config::{SpCacheConfig, SpRecordConfig};
+use crate::crud::active::ActiveRecordStore;
 use crate::crud::service::{InMemoryRecordStore, RecordService};
 use crate::envelope::MetaRegistry;
 use crate::modules::rpc::{RpcFunction, RpcRegistry};
@@ -565,7 +566,18 @@ impl ServiceProvider for SpApiRustServiceProvider {
         app.instance(self.meta_registry.clone());
         #[allow(unused_mut)]
         let mut rpc = self.registry.rpc_registry().clone();
+        // The in-memory store: the record store itself in `memory` mode, and what audit and
+        // webhooks keep using in `postgres` mode (they are gated then, see `boot`).
         let record_store = InMemoryRecordStore::new();
+        let active_store =
+            match RecordStoreKind::parse(&app.config().section::<SpRecordConfig>().store) {
+                #[cfg(feature = "postgres")]
+                Some(RecordStoreKind::Postgres) => ActiveRecordStore::Postgres(
+                    crate::crud::pg_store::PgRecordStore::on_default_connection(),
+                ),
+                // Unknown, or postgres without the feature: `boot` refuses to start.
+                _ => ActiveRecordStore::Memory(record_store.clone()),
+            };
         // Query cache over the application's `laravel::cache` store (PHP binds
         // `QueryCacheService` and listens with `InvalidateRecordCacheListener`): the record
         // service reads through it and runs the listener after every committed write.
@@ -574,7 +586,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let query_cache = QueryCacheService::new(cache_config, store);
         app.instance(query_cache.clone());
         #[allow(unused_mut)]
-        let mut records = RecordService::new(record_store.clone(), tables.clone())
+        let mut records = RecordService::new(active_store, tables.clone())
             .with_access_control(self.registry.access().clone())
             .with_query_cache(query_cache);
         #[cfg(feature = "audit")]
@@ -753,7 +765,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
                         5.minutes(),
                         |runtime: laravel::container::Inject<AttachmentRuntime>,
                          records: laravel::container::Inject<
-                            RecordService<InMemoryRecordStore>,
+                            RecordService<ActiveRecordStore>,
                         >| async move {
                             let _ = clean_temp_attachments(&runtime, &records, false, None).await;
                         },
@@ -878,6 +890,159 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 "SpApiRustServiceProvider: default_per_page must be between 1 and per_page_max.",
             ));
         }
+        match RecordStoreKind::parse(&cfg.store) {
+            None => {
+                return Err(laravel::abort_with(
+                    500,
+                    format!(
+                        "SpApiRustServiceProvider: SP_API_RECORD_STORE `{}` is not a record store; use `memory` or `postgres`.",
+                        cfg.store
+                    ),
+                ));
+            }
+            Some(RecordStoreKind::Memory) => {}
+            Some(RecordStoreKind::Postgres) => {
+                self.boot_postgres_store(app).await?;
+                let gated = gated_modules(app.config(), self.registry.in_memory_store_acknowledged);
+                if !gated.listed.is_empty() {
+                    if !gated.acknowledged {
+                        return Err(laravel::abort_with(500, gated.error()));
+                    }
+                    eprintln!("{}", gated.warning());
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+/// Which record store `SP_API_RECORD_STORE` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordStoreKind {
+    Memory,
+    Postgres,
+}
+
+impl RecordStoreKind {
+    /// `None` for a name that is not a store.
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "memory" => Some(Self::Memory),
+            "postgres" | "pgsql" | "postgresql" => Some(Self::Postgres),
+            _ => None,
+        }
+    }
+}
+
+impl SpApiRustServiceProvider {
+    /// With `SP_API_RECORD_STORE=postgres`: the default connection must be PostgreSQL (a
+    /// startup error naming both otherwise), and the declared tables, columns and conflict keys
+    /// must exist in it.
+    #[cfg(feature = "postgres")]
+    async fn boot_postgres_store(&self, app: &Container) -> laravel::Result<()> {
+        let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
+        let name = manager.default_connection_name();
+        let connection = manager.default_connection()?;
+        if connection.driver() != laravel::db::Driver::Postgres {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "SpApiRustServiceProvider: SP_API_RECORD_STORE=postgres, but the default database connection `{name}` uses {}. Select the PostgreSQL connection or set SP_API_RECORD_STORE=memory.",
+                    connection.driver()
+                ),
+            ));
+        }
+        if !app
+            .config()
+            .section::<SpRecordConfig>()
+            .validate_store_schema
+        {
+            return Ok(());
+        }
+        let records = app.resolve::<RecordService<ActiveRecordStore>>().await?;
+        if let Some(store) = records.store().postgres() {
+            crate::crud::pg_validate::validate_pg_schema(store, records.registry())
+                .await
+                .map_err(|e| laravel::abort_with(500, format!("SpApiRustServiceProvider: {e}")))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    async fn boot_postgres_store(&self, _app: &Container) -> laravel::Result<()> {
+        Err(laravel::abort_with(
+            500,
+            "SpApiRustServiceProvider: SP_API_RECORD_STORE=postgres, but this build has no `postgres` feature.",
+        ))
+    }
+}
+
+/// The modules that keep an in-memory (or not yet PostgreSQL-verified) store while the
+/// PostgreSQL record store is active (SPAPI-109 gating).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatedModules {
+    /// `(module, why)` of every enabled gated module.
+    pub listed: Vec<(&'static str, &'static str)>,
+    pub acknowledged: bool,
+}
+
+impl GatedModules {
+    fn names(&self) -> String {
+        self.listed
+            .iter()
+            .map(|(name, why)| format!("{name} ({why})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The startup error when the host has not acknowledged.
+    pub fn error(&self) -> String {
+        format!(
+            "SpApiRustServiceProvider: SP_API_RECORD_STORE=postgres, but these enabled modules do not use it: {}. Disable them, or declare that you accept it with SpApiRegistry::acknowledge_in_memory_store().",
+            self.names()
+        )
+    }
+
+    /// The startup warning when the host has acknowledged.
+    pub fn warning(&self) -> String {
+        format!(
+            "warning: sp-api-rust runs on the PostgreSQL record store, but these modules do not persist there (acknowledged with acknowledge_in_memory_store): {}.",
+            self.names()
+        )
+    }
+}
+
+/// The enabled modules the PostgreSQL record store does not back: audit and webhooks keep an
+/// in-memory store, and attachments are not verified against it.
+pub fn gated_modules(config: &Config, acknowledged: bool) -> GatedModules {
+    #[allow(unused_mut)]
+    let mut listed: Vec<(&'static str, &'static str)> = Vec::new();
+    #[cfg(feature = "audit")]
+    if config.section::<crate::config::SpAuditConfig>().enabled {
+        listed.push(("audit", "audit rows are kept in memory"));
+    }
+    #[cfg(feature = "webhooks")]
+    if config
+        .section::<crate::config::SpWebhooksConfig>()
+        .clone()
+        .effective()
+        .enabled
+    {
+        listed.push(("webhooks", "endpoints and deliveries are kept in memory"));
+    }
+    #[cfg(feature = "attachments")]
+    if config
+        .section::<crate::config::SpAttachmentsConfig>()
+        .enabled
+    {
+        listed.push((
+            "attachments",
+            "not verified against the PostgreSQL store, its tables are served without the in-memory guarantees",
+        ));
+    }
+    let _ = config;
+    GatedModules {
+        listed,
+        acknowledged,
     }
 }

@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use crate::auth::{Action, resource_not_available};
 use crate::cache::CacheRequestContext;
 use crate::config::SpRecordConfig;
+use crate::crud::active::ActiveRecordStore;
 use crate::crud::sanitize;
-use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
+use crate::crud::service::{ListOptions, RecordService};
 use crate::crud::validation::WriteOptions;
 use crate::envelope::{ApiResponse, MetaRegistry};
 use crate::error::{HttpErrorCode, SpApiError};
@@ -52,7 +53,7 @@ pub(crate) fn actor_of(principal: Option<&AuthenticatedPrincipal>) -> Option<Str
 /// of `actions` must pass [`crate::auth::AccessControl::authorize_action`] (`401` / `403`).
 /// Runs after the table is resolved and before the tenant context is checked.
 pub(crate) async fn authorize(
-    service: &RecordService<InMemoryRecordStore>,
+    service: &RecordService<ActiveRecordStore>,
     schema: &TableSchema,
     enabled: bool,
     actions: &[Action],
@@ -139,7 +140,7 @@ pub(crate) fn guard_reserved(
 /// the configured tenant header. Every error is an envelope carrying the request id.
 pub(crate) async fn index(
     table: &str,
-    service: &RecordService<InMemoryRecordStore>,
+    service: &RecordService<ActiveRecordStore>,
     meta: &MetaRegistry,
     headers: &HeaderMap,
     uri: &Uri,
@@ -215,7 +216,7 @@ pub(crate) async fn index(
 /// (authorization first).
 pub async fn show(
     Params((table, raw_id)): Params<(String, String)>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     uri: Uri,
@@ -269,7 +270,7 @@ pub async fn show(
 /// `POST /{table}`
 pub async fn create(
     Params(table): Params<String>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
@@ -313,7 +314,7 @@ pub async fn create(
 /// `PUT /{table}/{id}`
 pub async fn update(
     Params((table, raw_id)): Params<(String, String)>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
@@ -359,7 +360,7 @@ pub async fn update(
 /// `PATCH /{table}/{id}`
 pub async fn patch(
     Params((table, raw_id)): Params<(String, String)>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
@@ -405,7 +406,7 @@ pub async fn patch(
 /// `DELETE /{table}/{id}`
 pub async fn delete(
     Params((table, raw_id)): Params<(String, String)>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
@@ -449,7 +450,7 @@ pub async fn delete(
 /// `POST /{table}/{id}/restore`
 pub async fn restore(
     Params((table, raw_id)): Params<(String, String)>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
@@ -492,7 +493,7 @@ pub async fn restore(
 /// `DELETE /{table}/{id}/force`
 pub async fn force_delete(
     Params((table, raw_id)): Params<(String, String)>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,
@@ -535,7 +536,7 @@ pub async fn force_delete(
 /// `POST /{table}/upsert`
 pub async fn upsert(
     Params(table): Params<String>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     headers: HeaderMap,
     req_id: Option<Extension<RequestId>>,

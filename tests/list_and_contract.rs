@@ -1124,7 +1124,7 @@ mod http_list {
     use laravel::testing::TestResponse;
     use laravel::testing::prelude::*;
     use serde_json::{Value, json};
-    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::crud::service::RecordService;
     use sp_api_rust::crud::validation::WriteOptions;
     use sp_api_rust::query::cursor::CursorToken;
     use sp_api_rust::schema::{ColumnDef, ColumnType, RelationDef, RelationKind, TableSchema};
@@ -1322,7 +1322,9 @@ mod http_list {
     ];
 
     async fn seed(app: &Application) -> Seed {
-        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let service = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         let mut ids = std::collections::BTreeMap::new();
         let rows: [(&str, &'static str, Value); 10] = [
             ("t-2", "Two A", json!(150)),
@@ -1537,7 +1539,9 @@ mod http_list {
     async fn js_client_like_and_ilike_are_contains_searches() {
         let app = app_with("rpc");
         let seed = seed(&app).await;
-        let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let service = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         let cola = service
             .create(
                 "customers",

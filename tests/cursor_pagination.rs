@@ -149,6 +149,8 @@ fn parse_cursor_params_validates_direction_per_page_and_totals() {
         broadcast_events: false,
         docs_private: false,
         docs_enabled: true,
+        store: "memory".to_owned(),
+        validate_store_schema: true,
     };
     let opts = CursorOptions::from_config(&cfg);
 

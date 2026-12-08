@@ -57,8 +57,9 @@ use serde_json::Value;
 
 use crate::auth::Action;
 use crate::config::SpRecordConfig;
+use crate::crud::active::ActiveRecordStore;
 use crate::crud::sanitize;
-use crate::crud::service::{InMemoryRecordStore, RecordService};
+use crate::crud::service::RecordService;
 use crate::crud::validation::WriteOptions;
 use crate::envelope::{ApiResponse, MetaRegistry};
 use crate::error::{HttpErrorCode, SpApiError};
@@ -165,12 +166,12 @@ pub struct RpcContext {
     pub user: Option<AuthUser>,
     pub request_id: String,
     tenant_enabled: bool,
-    records: Inject<RecordService<InMemoryRecordStore>>,
+    records: Inject<RecordService<ActiveRecordStore>>,
 }
 
 impl RpcContext {
     /// The application's [`RecordService`], for reads and writes from the handler.
-    pub fn records(&self) -> &RecordService<InMemoryRecordStore> {
+    pub fn records(&self) -> &RecordService<ActiveRecordStore> {
         &self.records
     }
 
@@ -673,7 +674,7 @@ async fn dispatch(
     scope: Scope<'_>,
     requested: &str,
     rpc: &RpcRegistry,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: &MetaRegistry,
     request_id: String,
     principal: Option<AuthenticatedPrincipal>,
@@ -917,7 +918,7 @@ fn principal_of(ext: Option<Extension<AuthenticatedPrincipal>>) -> Option<Authen
 pub async fn global(
     Params(function): Params<String>,
     rpc: Inject<RpcRegistry>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
@@ -943,7 +944,7 @@ pub async fn global(
 pub async fn table(
     Params((table, function)): Params<(String, String)>,
     rpc: Inject<RpcRegistry>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
@@ -969,7 +970,7 @@ pub async fn table(
 pub async fn record(
     Params((table, id, function)): Params<(String, String, String)>,
     rpc: Inject<RpcRegistry>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
@@ -1007,7 +1008,7 @@ async fn json_body(request: Request) -> Result<Json<Value>, JsonRejection> {
 pub async fn bare_root(
     Params(segment): Params<String>,
     rpc: Inject<RpcRegistry>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
@@ -1068,7 +1069,7 @@ pub async fn bare_root(
 pub async fn bare_table(
     Params((table, segment)): Params<(String, String)>,
     rpc: Inject<RpcRegistry>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
@@ -1144,7 +1145,7 @@ pub async fn bare_table(
 pub async fn bare_record(
     Params((table, segment, rest)): Params<(String, String, String)>,
     rpc: Inject<RpcRegistry>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     meta: Inject<MetaRegistry>,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,

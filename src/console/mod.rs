@@ -675,7 +675,8 @@ mod audit_cleanup {
     use serde_json::Value;
 
     use super::ConsoleSettings;
-    use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService};
+    use crate::crud::active::ActiveRecordStore;
+    use crate::crud::service::{ListOptions, RecordService};
     use crate::crud::validation::WriteOptions;
     use crate::error::SpApiError;
     use crate::query::datetime::format_instant;
@@ -695,7 +696,7 @@ mod audit_cleanup {
     /// time (PHP `CleanAuditLogsCommand`). A row is deleted under its own tenant. Entries
     /// that fail to delete are counted and left for the next run.
     pub async fn clean_audit_logs(
-        records: &RecordService<InMemoryRecordStore>,
+        records: &RecordService<ActiveRecordStore>,
         table: &str,
         days: u32,
         batch_size: u32,
@@ -789,7 +790,7 @@ mod audit_cleanup {
             self,
             console: &mut Console,
             settings: Inject<ConsoleSettings>,
-            records: Inject<RecordService<InMemoryRecordStore>>,
+            records: Inject<RecordService<ActiveRecordStore>>,
         ) -> laravel::Result<u8> {
             // The record store this crate wires is in memory: against any other database the
             // command would report "nothing to delete" and prune nothing. Refuse, never lie.
@@ -888,7 +889,8 @@ mod webhook_cleanup {
     use laravel::container::Inject;
 
     use super::ConsoleSettings;
-    use crate::crud::service::{InMemoryRecordStore, RecordService};
+    use crate::crud::active::ActiveRecordStore;
+    use crate::crud::service::RecordService;
     use crate::modules::webhooks::{SP_WEBHOOK_DELIVERIES, purge_deliveries};
 
     /// Clean `sp_webhook_deliveries` rows older than the retention period.
@@ -915,7 +917,7 @@ mod webhook_cleanup {
             self,
             console: &mut Console,
             settings: Inject<ConsoleSettings>,
-            records: Inject<RecordService<InMemoryRecordStore>>,
+            records: Inject<RecordService<ActiveRecordStore>>,
         ) -> laravel::Result<u8> {
             // The record store this crate wires is in memory: against any other database the
             // command would report "nothing to delete" and prune nothing. Refuse, never lie.
