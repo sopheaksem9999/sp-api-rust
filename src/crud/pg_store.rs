@@ -14,6 +14,24 @@
 //! has been set. A call with no tenant sets it to `NULL`, so the policy shows every row
 //! (the own-records upsert probe needs that) and never casts an empty setting.
 //!
+//! # Writes
+//!
+//! Finding on the Laravel snapshot fixture (`tests/fixtures/laravel_snapshot.sql`, which mirrors
+//! what the PHP migrations create): nothing in the database maintains `version`, `created_at`,
+//! `updated_at` or `deleted_at`. There are no triggers, and the only default is `version`
+//! `DEFAULT 1`. Laravel/Eloquent keeps the timestamps in PHP, so the store does it the way
+//! [`InMemoryRecordStore`](crate::crud::service::InMemoryRecordStore) does: an insert fills
+//! `created_at`/`updated_at` (`now()`, session zone UTC) and `version = 1` when the caller did
+//! not send them; an update, restore or upsert-update sets `updated_at = now()` and bumps
+//! `version` by one in the same statement; a soft delete sets `deleted_at = now()`. Timestamp
+//! and version columns are touched only when the schema declares them.
+//!
+//! Every write is ONE statement with the tenant in its own `WHERE` (`UPDATE .. WHERE id AND
+//! tenant [AND version] RETURNING`, `DELETE .. RETURNING`, `INSERT .. ON CONFLICT .. DO UPDATE
+//! .. WHERE tenant RETURNING`), so the row lock and the tenant predicate are the same
+//! statement. The trait carries no owner scope, so own-records restrictions stay with the
+//! service's read before the write (Task 8 revisits the race between them).
+//!
 //! # Rows
 //!
 //! Rows are read as `to_jsonb(row)`, so UUID, `jsonb`, `timestamptz` and `timestamp` values
@@ -29,6 +47,8 @@ use laravel::db::sqlx::{AssertSqlSafe, Postgres, Row};
 use laravel::db::{Connection, Transaction};
 use serde_json::{Map, Value};
 
+use crate::auth::forbidden;
+use crate::auth::own_records::CREATE_AUDIT_COLUMNS;
 use crate::crud::service::{RecordStore, StoreFuture, StoreListPage, related_join_columns};
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::helpers::PaginatedQueryPlan;
@@ -36,6 +56,7 @@ use crate::http::middleware::pg_tenant::{PgTenantContextMode, tenant_context_sta
 use crate::query::catalog::DbDialect;
 use crate::query::compiler::BindValue;
 use crate::query::cursor::{CursorPaginator, json_to_bind};
+use crate::query::datetime;
 use crate::query::relations::RelationLoader;
 use crate::query::select::SelectTree;
 use crate::schema::{ColumnType, IdType, RelationDef, RelationKind, TableSchema};
@@ -66,6 +87,49 @@ impl PgRecordStore {
     pub fn with_statement_log(mut self) -> Self {
         self.log_statements = true;
         self
+    }
+}
+
+impl PgRecordStore {
+    /// [`RecordStore::update`] that matches only a row still at `expected_version` (a number or
+    /// digit string; `None` skips the check). `None` means no row matched: missing, another
+    /// tenant's, trashed, or its version moved. The version check, the tenant predicate and the
+    /// row lock are one `UPDATE`, so two updates expecting the same version cannot both win.
+    pub async fn update_if_version(
+        &self,
+        tx: &mut PgTx,
+        schema: &TableSchema,
+        id: &Value,
+        data: Map<String, Value>,
+        tenant_id: Option<&str>,
+        expected_version: Option<&Value>,
+    ) -> Result<Option<Value>, SpApiError> {
+        let set = update_assignments(schema, &data)?;
+        let Some(mut predicate) = row_predicate(schema, id, tenant_id, set.binds.len())? else {
+            return Ok(None);
+        };
+        if schema.soft_deletes {
+            predicate.clauses.push("t.deleted_at IS NULL".to_owned());
+        }
+        if let (Some(version), Some(expected)) =
+            (schema.version_column.as_deref(), expected_version)
+        {
+            let Some(text) = text_of(expected, false).filter(|t| castable(Some("bigint"), t))
+            else {
+                return Ok(None);
+            };
+            predicate.equals(identifier(version, false)?, Some("bigint"), text);
+        }
+        let sql = format!(
+            "UPDATE {} AS t SET {}{} RETURNING {} AS record",
+            identifier(&schema.name, true)?,
+            set.set_list(schema),
+            predicate.sql(),
+            row_expr(schema, "t")?
+        );
+        let mut binds = set.binds;
+        binds.extend(predicate.binds);
+        Ok(tx.records(tenant_id, sql, binds).await?.into_iter().next())
     }
 }
 
@@ -123,6 +187,25 @@ impl PgTx {
         Ok(())
     }
 
+    /// For an insert (which carries no tenant argument): keeps a tenant the transaction already
+    /// runs under, so row-level security refuses a row for another tenant; with none applied
+    /// yet it applies the tenant of the row being written.
+    async fn apply_insert_tenant(
+        &mut self,
+        schema: &TableSchema,
+        data: &Map<String, Value>,
+    ) -> Result<(), SpApiError> {
+        if matches!(self.tenant, Some(Some(_))) {
+            return Ok(());
+        }
+        let tenant = schema
+            .tenant_column
+            .as_ref()
+            .and_then(|column| data.get(column))
+            .and_then(|value| text_of(value, false));
+        self.apply_tenant(tenant.as_deref()).await
+    }
+
     /// Applies the tenant context, then reads `record` rows (`to_jsonb`) of one statement.
     async fn records(
         &mut self,
@@ -150,14 +233,6 @@ fn db_error(_: laravel::Error) -> SpApiError {
 
 fn sqlx_error(_: laravel::db::sqlx::Error) -> SpApiError {
     internal("Database error.")
-}
-
-fn not_implemented(what: &str) -> SpApiError {
-    SpApiError::new(
-        501,
-        HttpErrorCode::InternalServerError,
-        format!("PgRecordStore::{what} is not implemented yet."),
-    )
 }
 
 /// A name spliced into SQL unquoted (as the query compiler does): a plain identifier, or
@@ -242,20 +317,39 @@ fn text_of(value: &Value, json_column: bool) -> Option<String> {
     }
 }
 
-/// `WHERE` clauses and binds of one read, placeholders numbered as PostgreSQL wants (`$n`).
-#[derive(Default)]
+/// `WHERE` clauses and binds of one statement, placeholders numbered as PostgreSQL wants
+/// (`$n`), continuing after `offset` binds the statement already holds.
 struct Predicate {
+    qualifier: String,
+    offset: usize,
     clauses: Vec<String>,
     binds: Vec<BindValue>,
 }
 
+impl Default for Predicate {
+    fn default() -> Self {
+        Self::after(0, "t")
+    }
+}
+
 impl Predicate {
+    /// A predicate over columns read through `qualifier`, numbered after `offset` binds.
+    fn after(offset: usize, qualifier: &str) -> Self {
+        Self {
+            qualifier: qualifier.to_owned(),
+            offset,
+            clauses: Vec::new(),
+            binds: Vec::new(),
+        }
+    }
+
     fn equals(&mut self, column: &str, cast: Option<&str>, text: String) {
         self.binds.push(BindValue::String(text));
-        let placeholder = format!("${}", self.binds.len());
+        let placeholder = format!("${}", self.offset + self.binds.len());
+        let q = &self.qualifier;
         self.clauses.push(match cast {
-            Some(cast) => format!("t.{column} = {placeholder}::{cast}"),
-            None => format!("t.{column} = {placeholder}"),
+            Some(cast) => format!("{q}.{column} = {placeholder}::{cast}"),
+            None => format!("{q}.{column} = {placeholder}"),
         });
     }
 
@@ -352,6 +446,212 @@ fn key_predicates(
         predicate.equals(column, cast, text);
     }
     Ok(true)
+}
+
+fn first_record(rows: &[PgRow]) -> Result<Option<Value>, SpApiError> {
+    rows.first()
+        .map(|row| row.try_get::<Value, _>("record").map_err(sqlx_error))
+        .transpose()
+}
+
+fn invalid(message: impl Into<String>) -> SpApiError {
+    SpApiError::new(422, HttpErrorCode::InvalidRequest, message)
+}
+
+/// The declared type of `column` (the primary key is typed by the id type when undeclared).
+fn column_type_of(schema: &TableSchema, column: &str) -> Result<ColumnType, SpApiError> {
+    if let Some(def) = schema.columns.get(column) {
+        return Ok(def.col_type);
+    }
+    if column == schema.primary_key {
+        return Ok(match schema.id_type {
+            IdType::Integer => ColumnType::BigInt,
+            IdType::Uuid => ColumnType::Uuid,
+        });
+    }
+    Err(invalid(format!(
+        "Unknown column `{column}` on table `{}`",
+        schema.name
+    )))
+}
+
+/// A value to write to `column`: the bind (text, or NULL) and the cast its placeholder needs.
+fn write_value(
+    schema: &TableSchema,
+    column: &str,
+    value: &Value,
+) -> Result<(BindValue, Option<&'static str>), SpApiError> {
+    let col_type = column_type_of(schema, column)?;
+    let cast = cast_for(col_type);
+    if value.is_null() {
+        return Ok((BindValue::Null, cast));
+    }
+    let bad = || invalid(format!("Invalid value for column `{column}`."));
+    let mut text = match (col_type, value) {
+        (ColumnType::Json, value) => value.to_string(),
+        (ColumnType::Boolean, Value::Bool(b)) => b.to_string(),
+        (ColumnType::Boolean, Value::Number(n)) if n.as_i64().is_some_and(|n| n == 0 || n == 1) => {
+            (n.as_i64() == Some(1)).to_string()
+        }
+        (_, Value::String(s)) => s.clone(),
+        (_, Value::Number(n)) => n.to_string(),
+        _ => return Err(bad()),
+    };
+    if col_type == ColumnType::DateTime {
+        text = datetime::normalize_for(&text, DbDialect::Postgres).ok_or_else(bad)?;
+    }
+    if !castable(cast, &text) {
+        return Err(bad());
+    }
+    Ok((BindValue::String(text), cast))
+}
+
+/// `column = expression` pairs of an `INSERT` or `UPDATE` and the binds the expressions use.
+#[derive(Default)]
+struct Assignments {
+    columns: Vec<String>,
+    exprs: Vec<String>,
+    binds: Vec<BindValue>,
+}
+
+impl Assignments {
+    fn value(
+        &mut self,
+        schema: &TableSchema,
+        column: &str,
+        value: &Value,
+    ) -> Result<(), SpApiError> {
+        let column = identifier(column, false)?;
+        let (bind, cast) = write_value(schema, column, value)?;
+        self.binds.push(bind);
+        let placeholder = format!("${}", self.binds.len());
+        self.columns.push(column.to_owned());
+        self.exprs.push(match cast {
+            Some(cast) => format!("{placeholder}::{cast}"),
+            None => placeholder,
+        });
+        Ok(())
+    }
+
+    fn raw(&mut self, column: &str, expr: String) {
+        self.columns.push(column.to_owned());
+        self.exprs.push(expr);
+    }
+
+    fn has(&self, column: &str) -> bool {
+        self.columns.iter().any(|c| c == column)
+    }
+
+    /// `col = expr, ..` for an `UPDATE .. SET` (a no-op assignment when nothing changes, so the
+    /// statement stays valid and still locks and returns the row).
+    fn set_list(&self, schema: &TableSchema) -> String {
+        if self.columns.is_empty() {
+            let pk = &schema.primary_key;
+            return format!("{pk} = t.{pk}");
+        }
+        self.columns
+            .iter()
+            .zip(&self.exprs)
+            .map(|(column, expr)| format!("{column} = {expr}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The columns an update touches besides the caller's data: `updated_at = now()` and the
+/// version bump, only when the schema declares them.
+fn stamp_update(schema: &TableSchema, set: &mut Assignments) -> Result<(), SpApiError> {
+    if schema.columns.contains_key("updated_at") && !set.has("updated_at") {
+        set.raw("updated_at", "now()".to_owned());
+    }
+    if let Some(version) = schema.version_column.as_deref() {
+        let version = identifier(version, false)?;
+        set.raw(version, format!("COALESCE(t.{version}, 0) + 1"));
+    }
+    Ok(())
+}
+
+/// The assignments of an `UPDATE` from `data`: the caller's columns, except the primary key,
+/// the version and `updated_at` (the store owns those), then the stamps.
+fn update_assignments(
+    schema: &TableSchema,
+    data: &Map<String, Value>,
+) -> Result<Assignments, SpApiError> {
+    let mut set = Assignments::default();
+    for (column, value) in data {
+        if *column == schema.primary_key
+            || schema.version_column.as_deref() == Some(column)
+            || column == "updated_at"
+        {
+            continue;
+        }
+        set.value(schema, column, value)?;
+    }
+    stamp_update(schema, &mut set)?;
+    Ok(set)
+}
+
+/// The columns and values of an `INSERT` from `data`: the caller's columns, a generated uuid
+/// key (an integer key is left to the column's sequence), `created_at`/`updated_at` and the
+/// version when the schema declares them and the caller sent none.
+fn insert_assignments(
+    schema: &TableSchema,
+    data: &Map<String, Value>,
+) -> Result<Assignments, SpApiError> {
+    let mut set = Assignments::default();
+    let pk = &schema.primary_key;
+    if data.get(pk).is_none_or(Value::is_null) && schema.id_type == IdType::Uuid {
+        let id = Value::String(laravel::str::uuid().to_string());
+        set.value(schema, pk, &id)?;
+    }
+    for (column, value) in data {
+        if column == pk && value.is_null() {
+            continue;
+        }
+        set.value(schema, column, value)?;
+    }
+    for column in ["created_at", "updated_at"] {
+        if schema.columns.contains_key(column) && !data.contains_key(column) {
+            set.raw(column, "now()".to_owned());
+        }
+    }
+    if let Some(version) = schema.version_column.as_deref()
+        && !data.contains_key(version)
+    {
+        set.raw(identifier(version, false)?, "1".to_owned());
+    }
+    Ok(set)
+}
+
+fn insert_statement(schema: &TableSchema, set: &Assignments) -> Result<String, SpApiError> {
+    let table = identifier(&schema.name, true)?;
+    if set.columns.is_empty() {
+        return Ok(format!("INSERT INTO {table} AS t DEFAULT VALUES"));
+    }
+    Ok(format!(
+        "INSERT INTO {table} AS t ({}) VALUES ({})",
+        set.columns.join(", "),
+        set.exprs.join(", ")
+    ))
+}
+
+/// `id` (and `tenant`, when given) predicates of a write; `Ok(None)` when the id or the tenant
+/// cannot belong to any row.
+fn row_predicate(
+    schema: &TableSchema,
+    id: &Value,
+    tenant_id: Option<&str>,
+    offset: usize,
+) -> Result<Option<Predicate>, SpApiError> {
+    let mut predicate = Predicate::after(offset, "t");
+    let data = Map::from_iter([(schema.primary_key.clone(), id.clone())]);
+    let key = std::slice::from_ref(&schema.primary_key);
+    if !key_predicates(schema, &data, key, &mut predicate)?
+        || !tenant_predicate(schema, tenant_id, &mut predicate)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(predicate))
 }
 
 impl RecordStore for PgRecordStore {
@@ -472,65 +772,214 @@ impl RecordStore for PgRecordStore {
 
     fn insert<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _schema: &'a TableSchema,
-        _data: Map<String, Value>,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        data: Map<String, Value>,
     ) -> StoreFuture<'a, Value> {
-        Box::pin(async { Err(not_implemented("insert")) })
+        Box::pin(async move {
+            let set = insert_assignments(schema, &data)?;
+            let sql = format!(
+                "{} RETURNING {} AS record",
+                insert_statement(schema, &set)?,
+                row_expr(schema, "t")?
+            );
+            tx.apply_insert_tenant(schema, &data).await?;
+            let rows = tx.rows(sql, set.binds).await?;
+            first_record(&rows)?.ok_or_else(|| internal("The insert returned no row."))
+        })
     }
 
     fn update<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _schema: &'a TableSchema,
-        _id: &'a Value,
-        _data: Map<String, Value>,
-        _tenant_id: Option<&'a str>,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        id: &'a Value,
+        data: Map<String, Value>,
+        tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>> {
-        Box::pin(async { Err(not_implemented("update")) })
+        Box::pin(async move {
+            self.update_if_version(tx, schema, id, data, tenant_id, None)
+                .await
+        })
     }
 
     fn upsert<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _schema: &'a TableSchema,
-        _data: Map<String, Value>,
-        _conflict_keys: &'a [String],
-        _tenant_id: Option<&'a str>,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        data: Map<String, Value>,
+        conflict_keys: &'a [String],
+        tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, (Value, bool)> {
-        Box::pin(async { Err(not_implemented("upsert")) })
+        Box::pin(async move {
+            let keys = if conflict_keys.is_empty() {
+                std::slice::from_ref(&schema.primary_key)
+            } else {
+                conflict_keys
+            };
+            let target = keys
+                .iter()
+                .map(|key| identifier(key, false))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ");
+            let insert = insert_assignments(schema, &data)?;
+
+            // On a conflict the row takes the caller's other columns, never its key, tenant or
+            // author, and is stamped like an update.
+            let mut update = Assignments::default();
+            for column in data.keys() {
+                let version = schema.version_column.as_deref() == Some(column);
+                if keys.contains(column)
+                    || *column == schema.primary_key
+                    || schema.tenant_column.as_ref() == Some(column)
+                    || CREATE_AUDIT_COLUMNS.contains(&column.as_str())
+                    || column == "created_at"
+                    || column == "updated_at"
+                    || version
+                {
+                    continue;
+                }
+                let column = identifier(column, false)?;
+                update.raw(column, format!("EXCLUDED.{column}"));
+            }
+            stamp_update(schema, &mut update)?;
+
+            // A conflict with another tenant's row (a key that does not include the tenant)
+            // updates nothing: the `WHERE` keeps the update inside the caller's tenant.
+            let mut guard = Predicate::after(insert.binds.len(), "t");
+            if !tenant_predicate(schema, tenant_id, &mut guard)? {
+                return Err(forbidden());
+            }
+            let sql = format!(
+                "{} ON CONFLICT ({target}) DO UPDATE SET {}{} RETURNING {} AS record, (t.xmax = 0) AS inserted",
+                insert_statement(schema, &insert)?,
+                update.set_list(schema),
+                guard.sql(),
+                row_expr(schema, "t")?
+            );
+            let mut binds = insert.binds;
+            binds.extend(guard.binds);
+            tx.apply_tenant(tenant_id).await?;
+            let rows = tx.rows(sql, binds).await?;
+            let Some(row) = rows.first() else {
+                return Err(forbidden());
+            };
+            let inserted: bool = row.try_get("inserted").map_err(sqlx_error)?;
+            let record =
+                first_record(&rows)?.ok_or_else(|| internal("The upsert returned no row."))?;
+            Ok((record, inserted))
+        })
     }
 
     fn soft_delete<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _schema: &'a TableSchema,
-        _id: &'a Value,
-        _deleted_by: Option<&'a str>,
-        _tenant_id: Option<&'a str>,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        id: &'a Value,
+        deleted_by: Option<&'a str>,
+        tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>> {
-        Box::pin(async { Err(not_implemented("soft_delete")) })
+        Box::pin(async move {
+            let table = identifier(&schema.name, true)?;
+            let row = row_expr(schema, "t")?;
+            if !schema.soft_deletes {
+                // Without soft deletes the row is removed (as the in-memory store does).
+                let Some(predicate) = row_predicate(schema, id, tenant_id, 0)? else {
+                    return Ok(None);
+                };
+                let sql = format!(
+                    "DELETE FROM {table} AS t{} RETURNING {row} AS record",
+                    predicate.sql()
+                );
+                return Ok(tx
+                    .records(tenant_id, sql, predicate.binds)
+                    .await?
+                    .into_iter()
+                    .next());
+            }
+            let mut set = Assignments::default();
+            set.raw("deleted_at", "now()".to_owned());
+            if schema.userstamps
+                && let Some(actor) = deleted_by
+                && schema.columns.contains_key("deleted_by")
+            {
+                set.value(schema, "deleted_by", &Value::String(actor.to_owned()))?;
+            }
+            let Some(mut predicate) = row_predicate(schema, id, tenant_id, set.binds.len())? else {
+                return Ok(None);
+            };
+            predicate.clauses.push("t.deleted_at IS NULL".to_owned());
+            let sql = format!(
+                "UPDATE {table} AS t SET {}{} RETURNING {row} AS record",
+                set.set_list(schema),
+                predicate.sql()
+            );
+            let mut binds = set.binds;
+            binds.extend(predicate.binds);
+            Ok(tx.records(tenant_id, sql, binds).await?.into_iter().next())
+        })
     }
 
     fn restore<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _schema: &'a TableSchema,
-        _id: &'a Value,
-        _updated_by: Option<&'a str>,
-        _tenant_id: Option<&'a str>,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        id: &'a Value,
+        updated_by: Option<&'a str>,
+        tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>> {
-        Box::pin(async { Err(not_implemented("restore")) })
+        Box::pin(async move {
+            let mut set = Assignments::default();
+            if schema.soft_deletes {
+                set.raw("deleted_at", "NULL".to_owned());
+            }
+            if schema.userstamps
+                && let Some(actor) = updated_by
+                && schema.columns.contains_key("updated_by")
+            {
+                set.value(schema, "updated_by", &Value::String(actor.to_owned()))?;
+            }
+            stamp_update(schema, &mut set)?;
+            // Trashed or not: restoring a live row only stamps it (as the in-memory store does).
+            let Some(predicate) = row_predicate(schema, id, tenant_id, set.binds.len())? else {
+                return Ok(None);
+            };
+            let sql = format!(
+                "UPDATE {} AS t SET {}{} RETURNING {} AS record",
+                identifier(&schema.name, true)?,
+                set.set_list(schema),
+                predicate.sql(),
+                row_expr(schema, "t")?
+            );
+            let mut binds = set.binds;
+            binds.extend(predicate.binds);
+            Ok(tx.records(tenant_id, sql, binds).await?.into_iter().next())
+        })
     }
 
     fn force_delete<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _schema: &'a TableSchema,
-        _id: &'a Value,
-        _tenant_id: Option<&'a str>,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        id: &'a Value,
+        tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>> {
-        Box::pin(async { Err(not_implemented("force_delete")) })
+        Box::pin(async move {
+            let Some(predicate) = row_predicate(schema, id, tenant_id, 0)? else {
+                return Ok(None);
+            };
+            let sql = format!(
+                "DELETE FROM {} AS t{} RETURNING {} AS record",
+                identifier(&schema.name, true)?,
+                predicate.sql(),
+                row_expr(schema, "t")?
+            );
+            Ok(tx
+                .records(tenant_id, sql, predicate.binds)
+                .await?
+                .into_iter()
+                .next())
+        })
     }
 
     fn list<'a>(
@@ -552,20 +1001,14 @@ impl RecordStore for PgRecordStore {
             let scoped = |where_clause: Option<&crate::query::compiler::CompiledWhere>| {
                 let mut sql = where_clause.map(|w| w.sql.clone());
                 let mut binds = where_clause.map(|w| w.binds.clone()).unwrap_or_default();
-                let mut predicate = Predicate {
-                    clauses: Vec::new(),
-                    binds: Vec::new(),
-                };
+                let mut predicate = Predicate::after(binds.len(), name);
                 let castable = tenant_predicate(schema, tenant_id, &mut predicate)?;
                 if castable && let Some(clause) = predicate.clauses.first() {
-                    // `tenant_predicate` numbered its single bind `$1`: renumber it.
-                    let placeholder = format!("${}", binds.len() + 1);
-                    let clause = clause.replacen("$1", &placeholder, 1).replacen("t.", "", 1);
-                    binds.extend(predicate.binds);
                     sql = Some(match sql {
                         Some(existing) => format!("({existing}) AND {clause}"),
-                        None => clause,
+                        None => clause.clone(),
                     });
+                    binds.extend(predicate.binds);
                 }
                 Ok::<_, SpApiError>((castable, sql, binds))
             };

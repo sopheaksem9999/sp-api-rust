@@ -744,3 +744,652 @@ async fn timestamp_text_form_is_pinned() {
     assert_eq!(whole["placed_at"], "2026-12-03T10:00:00+00:00"); // no fraction when there is none
     store.rollback(tx).await.unwrap();
 }
+
+// ---- Task 5: writes -------------------------------------------------------------------------
+
+/// Columns of one row as the database prints them (`::text`), read as the owner (RLS bypassed).
+async fn raw(db: &harness::LiveDb, sql: &str) -> Vec<Vec<Option<String>>> {
+    let mut conn = db.owner_conn().await;
+    let rows = laravel::db::sqlx::query(laravel::db::sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|i| row.get::<Option<String>, _>(i))
+                .collect()
+        })
+        .collect()
+}
+
+const FROZEN: &str = "SELECT payload::text, placed_at::text, shipped_at::text, total::text, created_at::text, number, external_ref, created_by::text, tenant_id::text FROM store_orders WHERE id = 1";
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn insert_fills_defaults_ids_timestamps_and_version() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let docs = registry.get("store_docs").unwrap();
+    let store = db.store();
+
+    let mut tx = store.begin_tx().await.unwrap();
+    let order = store
+        .insert(
+            &mut tx,
+            orders,
+            keys(&[
+                ("tenant_id", json!(1)),
+                ("number", json!("N-100")),
+                ("status", json!("draft")),
+                ("total", json!("10.50")),
+                ("payload", json!({"k": [1, 2]})),
+                ("placed_at", json!("2026-12-07T01:02:03.250Z")),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(order["id"], 7, "the sequence generated the id");
+    assert_eq!(order["version"], 1);
+    assert_eq!(order["total"], "10.50");
+    assert_eq!(order["payload"], json!({"k": [1, 2]}));
+    assert_eq!(order["placed_at"], "2026-12-07T01:02:03.25+00:00");
+    assert!(
+        order["created_at"].is_string() && order["updated_at"].is_string(),
+        "{order}"
+    );
+    assert_eq!(order["deleted_at"], Value::Null);
+
+    // One tenant id type per transaction: the uuid tenant table gets its own.
+    store.commit(tx).await.unwrap();
+    let mut tx = store.begin_tx().await.unwrap();
+    let doc = store
+        .insert(
+            &mut tx,
+            docs,
+            keys(&[("tenant_id", json!(UUID_A)), ("title", json!("Fresh"))]),
+        )
+        .await
+        .unwrap();
+    let id = doc["id"].as_str().expect("a uuid was generated");
+    assert_eq!(id.len(), 36);
+    assert_eq!(doc["version"], 1);
+    // The caller's own id and version are kept.
+    let kept = store
+        .insert(
+            &mut tx,
+            docs,
+            keys(&[
+                ("id", json!("cccccccc-0000-4000-8000-000000000001")),
+                ("tenant_id", json!(UUID_A)),
+                ("title", json!("Kept")),
+                ("version", json!(5)),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept["id"], "cccccccc-0000-4000-8000-000000000001");
+    assert_eq!(kept["version"], 5);
+    store.commit(tx).await.unwrap();
+    assert_eq!(
+        raw(&db, "SELECT count(*)::text FROM store_orders").await[0][0].as_deref(),
+        Some("7")
+    );
+
+    // A unique violation is an error, and the transaction rolls back.
+    let mut tx = store.begin_tx().await.unwrap();
+    let dup = store
+        .insert(
+            &mut tx,
+            orders,
+            keys(&[
+                ("tenant_id", json!(1)),
+                ("number", json!("N-100")),
+                ("status", json!("x")),
+                ("total", json!(1)),
+            ]),
+        )
+        .await;
+    assert!(dup.is_err());
+    store.rollback(tx).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn update_changes_only_sent_columns_and_leaves_json_and_timestamps_byte_equal() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let store = db.store();
+    let before = raw(&db, FROZEN).await;
+    assert_eq!(before[0][0].as_deref(), Some(r#"{"a": [1, 2, 3], "b": 1}"#));
+
+    let mut tx = store.begin_tx().await.unwrap();
+    let updated = store
+        .update(
+            &mut tx,
+            orders,
+            &json!(1),
+            keys(&[("status", json!("shipped"))]),
+            Some("1"),
+        )
+        .await
+        .unwrap()
+        .expect("own order");
+    assert_eq!(updated["status"], "shipped");
+    assert_eq!(updated["version"], 4, "3 + 1");
+    assert_ne!(
+        updated["updated_at"], "2026-12-02T09:00:00",
+        "updated_at moved"
+    );
+    assert_eq!(updated["total"], "120.50");
+    store.commit(tx).await.unwrap();
+
+    // Every other column prints exactly as before: jsonb text, both timestamp kinds, numeric.
+    assert_eq!(raw(&db, FROZEN).await, before);
+    let after = raw(
+        &db,
+        "SELECT status, version::text FROM store_orders WHERE id = 1",
+    )
+    .await;
+    assert_eq!(
+        after[0],
+        vec![Some("shipped".to_owned()), Some("4".to_owned())]
+    );
+    // A sent jsonb value and a sent timestamp are stored as sent.
+    let mut tx = store.begin_tx().await.unwrap();
+    store
+        .update(
+            &mut tx,
+            orders,
+            &json!(1),
+            keys(&[
+                ("payload", json!({"z": null})),
+                ("placed_at", json!("2026-12-08T00:00:00Z")),
+            ]),
+            Some("1"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store.commit(tx).await.unwrap();
+    let sent = raw(
+        &db,
+        "SELECT payload::text, placed_at::text FROM store_orders WHERE id = 1",
+    )
+    .await;
+    assert_eq!(sent[0][0].as_deref(), Some(r#"{"z": null}"#));
+    assert_eq!(sent[0][1].as_deref(), Some("2026-12-08 00:00:00+00"));
+    // A trashed row is not updated.
+    let mut tx = store.begin_tx().await.unwrap();
+    assert!(
+        store
+            .update(
+                &mut tx,
+                orders,
+                &json!(3),
+                keys(&[("status", json!("x"))]),
+                Some("1")
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store.rollback(tx).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn update_with_stale_version_changes_nothing() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let store = db.store();
+    let before = raw(
+        &db,
+        "SELECT status, version::text, updated_at::text FROM store_orders WHERE id = 1",
+    )
+    .await;
+
+    let mut tx = store.begin_tx().await.unwrap();
+    // The row is at version 3: an expected version of 2 matches nothing.
+    let stale = store
+        .update_if_version(
+            &mut tx,
+            orders,
+            &json!(1),
+            keys(&[("status", json!("x"))]),
+            Some("1"),
+            Some(&json!(2)),
+        )
+        .await
+        .unwrap();
+    assert!(stale.is_none());
+    store.commit(tx).await.unwrap();
+    assert_eq!(
+        raw(
+            &db,
+            "SELECT status, version::text, updated_at::text FROM store_orders WHERE id = 1"
+        )
+        .await,
+        before
+    );
+
+    let mut tx = store.begin_tx().await.unwrap();
+    // The digit-string form a header carries matches version 3.
+    let ok = store
+        .update_if_version(
+            &mut tx,
+            orders,
+            &json!(1),
+            keys(&[("status", json!("x"))]),
+            Some("1"),
+            Some(&json!("3")),
+        )
+        .await
+        .unwrap()
+        .expect("the current version matches");
+    assert_eq!(ok["version"], 4);
+    store.commit(tx).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn tenant_a_cannot_update_delete_restore_or_force_delete_tenant_b_row() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let docs = registry.get("store_docs").unwrap();
+    let store = db.store();
+    let snapshot =
+        "SELECT id::text, status, version::text, deleted_at::text FROM store_orders ORDER BY id";
+    let before = raw(&db, snapshot).await;
+
+    let mut tx = store.begin_tx().await.unwrap();
+    // Tenant 2 owns orders 4 (live), 5 (live), 6 (trashed).
+    assert!(
+        store
+            .update(
+                &mut tx,
+                orders,
+                &json!(4),
+                keys(&[("status", json!("hacked"))]),
+                Some("1")
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .soft_delete(&mut tx, orders, &json!(4), Some("7"), Some("1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .restore(&mut tx, orders, &json!(6), Some("7"), Some("1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .force_delete(&mut tx, orders, &json!(4), Some("1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .force_delete(&mut tx, orders, &json!(6), Some("1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The same by a numeric-string id, and on the uuid table.
+    assert!(
+        store
+            .update(
+                &mut tx,
+                orders,
+                &json!("4"),
+                keys(&[("status", json!("hacked"))]),
+                Some("1")
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let other = json!("bbbbbbbb-0000-4000-8000-000000000001");
+    assert!(
+        store
+            .update(
+                &mut tx,
+                docs,
+                &other,
+                keys(&[("title", json!("hacked"))]),
+                Some(UUID_A)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .force_delete(&mut tx, docs, &other, Some(UUID_A))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Writing a row INTO another tenant's scope is refused by row-level security.
+    let foreign = store
+        .insert(
+            &mut tx,
+            orders,
+            keys(&[
+                ("tenant_id", json!(2)),
+                ("number", json!("X-1")),
+                ("status", json!("x")),
+                ("total", json!(1)),
+            ]),
+        )
+        .await;
+    assert!(
+        foreign.is_err(),
+        "an insert for tenant 2 inside tenant 1's context must fail"
+    );
+    store.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        raw(&db, snapshot).await,
+        before,
+        "nothing of tenant 2 changed"
+    );
+    assert_eq!(
+        raw(&db, "SELECT count(*)::text FROM store_docs").await[0][0].as_deref(),
+        Some("3")
+    );
+
+    // Tenant 2 itself can do all four.
+    let mut tx = store.begin_tx().await.unwrap();
+    assert!(
+        store
+            .update(
+                &mut tx,
+                orders,
+                &json!(4),
+                keys(&[("status", json!("ok"))]),
+                Some("2")
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .soft_delete(&mut tx, orders, &json!(5), Some("9"), Some("2"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .restore(&mut tx, orders, &json!(6), Some("9"), Some("2"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .force_delete(&mut tx, orders, &json!(5), Some("2"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store.commit(tx).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn upsert_uses_declared_conflict_keys_and_reports_created_vs_updated() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let store = db.store();
+    let composite = ["tenant_id".to_owned(), "number".to_owned()];
+
+    let mut tx = store.begin_tx().await.unwrap();
+    // Existing (tenant 1, A-001): updated, same id, version bumped, other columns kept.
+    let (row, created) = store
+        .upsert(
+            &mut tx,
+            orders,
+            keys(&[
+                ("tenant_id", json!(1)),
+                ("number", json!("A-001")),
+                ("status", json!("upserted")),
+                ("total", json!("1.00")),
+            ]),
+            &composite,
+            Some("1"),
+        )
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(
+        (
+            row["id"].clone(),
+            row["version"].clone(),
+            row["status"].clone()
+        ),
+        (json!(1), json!(4), json!("upserted"))
+    );
+    assert_eq!(
+        row["payload"],
+        json!({"b": 1, "a": [1, 2, 3]}),
+        "an unsent column is untouched"
+    );
+    // A new key is inserted.
+    let (row, created) = store
+        .upsert(
+            &mut tx,
+            orders,
+            keys(&[
+                ("tenant_id", json!(1)),
+                ("number", json!("A-NEW")),
+                ("status", json!("n")),
+                ("total", json!(2)),
+            ]),
+            &composite,
+            Some("1"),
+        )
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(row["version"], 1);
+    // The same number under tenant 2 is a different row (the composite key includes the tenant).
+    let (row, created) = store
+        .upsert(
+            &mut tx,
+            orders,
+            keys(&[
+                ("tenant_id", json!(2)),
+                ("number", json!("A-001")),
+                ("status", json!("t2")),
+                ("total", json!(2)),
+            ]),
+            &composite,
+            Some("2"),
+        )
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(row["id"], 5);
+    // A conflict key without the tenant can collide with another tenant's row: refused, and
+    // that row is untouched.
+    let external = ["external_ref".to_owned()];
+    let foreign = store
+        .upsert(
+            &mut tx,
+            orders,
+            keys(&[
+                ("tenant_id", json!(1)),
+                ("number", json!("Q-1")),
+                ("external_ref", json!("ext-b-1")),
+                ("status", json!("steal")),
+                ("total", json!(1)),
+            ]),
+            &external,
+            Some("1"),
+        )
+        .await;
+    assert!(
+        foreign.is_err(),
+        "a collision with tenant 2's row must be refused"
+    );
+    store.rollback(tx).await.unwrap();
+    assert_eq!(
+        raw(&db, "SELECT status FROM store_orders WHERE id = 4").await[0][0].as_deref(),
+        Some("paid")
+    );
+
+    // A null conflict key never collides (as in a unique index): both rows are new.
+    let mut tx = store.begin_tx().await.unwrap();
+    for number in ["N-1", "N-2"] {
+        let (_, created) = store
+            .upsert(
+                &mut tx,
+                orders,
+                keys(&[
+                    ("tenant_id", json!(1)),
+                    ("number", json!(number)),
+                    ("external_ref", Value::Null),
+                    ("status", json!("n")),
+                    ("total", json!(1)),
+                ]),
+                &external,
+                Some("1"),
+            )
+            .await
+            .unwrap();
+        assert!(created, "{number}");
+    }
+    store.commit(tx).await.unwrap();
+    assert_eq!(
+        raw(
+            &db,
+            "SELECT count(*)::text FROM store_orders WHERE external_ref IS NULL AND tenant_id = 1"
+        )
+        .await[0][0]
+            .as_deref(),
+        Some("3")
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn soft_delete_sets_deleted_at_and_deleted_by() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let lines = registry.get("store_order_lines").unwrap();
+    let store = db.store();
+
+    let mut tx = store.begin_tx().await.unwrap();
+    let gone = store
+        .soft_delete(&mut tx, orders, &json!(2), Some("42"), Some("1"))
+        .await
+        .unwrap()
+        .expect("own order");
+    assert!(gone["deleted_at"].is_string(), "{gone}");
+    assert_eq!(gone["deleted_by"], 42);
+    // Already trashed: nothing more to delete.
+    assert!(
+        store
+            .soft_delete(&mut tx, orders, &json!(2), Some("42"), Some("1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .find_by_id(&mut tx, orders, &json!(2), Some("1"), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Restore clears it, bumps the version and stamps the restorer.
+    let back = store
+        .restore(&mut tx, orders, &json!(2), Some("43"), Some("1"))
+        .await
+        .unwrap()
+        .expect("trashed order");
+    assert_eq!(back["deleted_at"], Value::Null);
+    assert_eq!(back["updated_by"], 43);
+    assert_eq!(back["version"], 2);
+    // A table without userstamps ignores the actor.
+    let line = store
+        .soft_delete(&mut tx, lines, &json!(1), Some("42"), Some("1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(line["deleted_at"].is_string());
+    store.commit(tx).await.unwrap();
+    assert_eq!(
+        raw(
+            &db,
+            "SELECT deleted_by::text FROM store_orders WHERE id = 2"
+        )
+        .await[0][0]
+            .as_deref(),
+        Some("42"),
+        "restore leaves the deleted_by it was given"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn force_delete_removes_the_row_and_returns_it() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let store = db.store();
+
+    let mut tx = store.begin_tx().await.unwrap();
+    // Trashed or not, own tenant: removed and returned.
+    let removed = store
+        .force_delete(&mut tx, orders, &json!(3), Some("1"))
+        .await
+        .unwrap()
+        .expect("trashed row");
+    assert_eq!(removed["number"], "A-003");
+    assert!(
+        store
+            .force_delete(&mut tx, orders, &json!(3), Some("1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store.commit(tx).await.unwrap();
+    assert_eq!(
+        raw(&db, "SELECT count(*)::text FROM store_orders").await[0][0].as_deref(),
+        Some("5")
+    );
+
+    // A row with children is refused by the foreign key, and nothing is deleted.
+    let mut tx = store.begin_tx().await.unwrap();
+    assert!(
+        store
+            .force_delete(&mut tx, orders, &json!(1), Some("1"))
+            .await
+            .is_err()
+    );
+    store.rollback(tx).await.unwrap();
+    assert_eq!(
+        raw(&db, "SELECT count(*)::text FROM store_orders").await[0][0].as_deref(),
+        Some("5")
+    );
+}

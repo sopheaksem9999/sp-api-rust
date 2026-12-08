@@ -20,6 +20,8 @@ CREATE TABLE store_orders (
     placed_at    timestamptz(6),
     shipped_at   timestamp(3) without time zone,
     created_by   bigint,
+    updated_by   bigint,
+    deleted_by   bigint,
     version      integer       NOT NULL DEFAULT 1,
     created_at   timestamp(0) without time zone,
     updated_at   timestamp(0) without time zone,
