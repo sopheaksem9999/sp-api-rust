@@ -17,6 +17,7 @@ mod harness;
 use harness::{UUID_A, UUID_B, fresh_database};
 use laravel::db::sqlx::Row;
 use serde_json::{Map, Value, json};
+use sp_api_rust::crud::pg_store::PgRecordStore;
 use sp_api_rust::crud::service::{InMemoryRecordStore, RecordStore};
 use sp_api_rust::helpers::paginate_query_scoped;
 use sp_api_rust::query::catalog::DbDialect;
@@ -1815,4 +1816,618 @@ async fn find_by_id_for_update_holds_the_row_until_the_transaction_ends() {
             .is_some()
     );
     store.rollback(third).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Task 8: concurrency, isolation, scale, restart and round trips through RecordService
+// ---------------------------------------------------------------------------
+
+use sp_api_rust::auth::{AccessControl, Action, AuthenticatedPrincipal};
+use sp_api_rust::crud::active::ActiveRecordStore;
+use sp_api_rust::crud::service::RecordService;
+use sp_api_rust::crud::validation::WriteOptions;
+use sp_api_rust::modules::bulk::BulkService;
+
+fn service_on(store: PgRecordStore, registry: TableRegistry) -> RecordService<ActiveRecordStore> {
+    RecordService::new(ActiveRecordStore::from(store), registry)
+}
+
+fn service(db: &harness::LiveDb) -> RecordService<ActiveRecordStore> {
+    service_on(PgRecordStore::new(db.connection.clone()), db_registry(db))
+}
+
+fn db_registry(db: &harness::LiveDb) -> TableRegistry {
+    db.registry()
+}
+
+fn tenant(id: &str) -> WriteOptions {
+    WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some(id.to_owned()),
+        ..WriteOptions::trusted()
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn bigint_tenant_orders_create_and_update_through_the_service() {
+    let db = fresh_database().await;
+    let service = service(&db);
+    let opts = WriteOptions {
+        actor_id: Some("7".to_owned()),
+        ..tenant("1")
+    };
+    let created = service
+        .create(
+            "store_orders",
+            json!({"number": "BIG-1", "status": "new", "total": 12.5}),
+            &opts,
+        )
+        .await
+        .expect("a bigint tenant column takes the numeric header");
+    assert_eq!(created["tenant_id"], json!(1));
+    assert_eq!(created["created_by"], json!(7));
+    let id = created["id"].clone();
+    let patched = service
+        .patch(
+            "store_orders",
+            &id,
+            json!({"status": "paid", "tenant_id": 2}),
+            &opts,
+            None,
+        )
+        .await
+        .expect("patch");
+    assert_eq!(patched["status"], "paid");
+    assert_eq!(patched["version"], json!(2));
+    // The tenant column cannot be moved by a payload.
+    assert_eq!(
+        raw(
+            &db,
+            &format!("SELECT tenant_id::text, total::text FROM store_orders WHERE id = {id}")
+        )
+        .await[0],
+        vec![Some("1".to_owned()), Some("12.50".to_owned())]
+    );
+    // Another tenant can neither read nor change it.
+    for result in [
+        service
+            .show("store_orders", &id, &tenant("2"), false)
+            .await
+            .map(|_| ()),
+        service
+            .patch(
+                "store_orders",
+                &id,
+                json!({"status": "x"}),
+                &tenant("2"),
+                None,
+            )
+            .await
+            .map(|_| ()),
+        service
+            .delete("store_orders", &id, &tenant("2"), None)
+            .await
+            .map(|_| ()),
+    ] {
+        assert_eq!(result.expect_err("cross-tenant").status_code(), 404);
+    }
+    // A non-numeric tenant is refused before any SQL.
+    let err = service
+        .create(
+            "store_orders",
+            json!({"number": "BIG-2", "status": "new", "total": 1}),
+            &tenant("acme"),
+        )
+        .await
+        .expect_err("acme is not a bigint");
+    assert_eq!(err.status_code(), 422);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn two_concurrent_updates_same_expected_version_one_wins() {
+    let db = fresh_database().await;
+    let service = service(&db);
+    for round in 0..8 {
+        let created = service
+            .create(
+                "store_orders",
+                json!({"number": format!("RACE-{round}"), "status": "new", "total": 1}),
+                &tenant("1"),
+            )
+            .await
+            .unwrap();
+        let id = created["id"].clone();
+        let version = created["version"].clone();
+        let opts = tenant("1");
+        let (a, b) = tokio::join!(
+            service.patch(
+                "store_orders",
+                &id,
+                json!({"status": "a", "expected_version": version}),
+                &opts,
+                None
+            ),
+            service.patch(
+                "store_orders",
+                &id,
+                json!({"status": "b", "expected_version": version}),
+                &opts,
+                None
+            ),
+        );
+        let outcomes = [a, b];
+        let wins = outcomes.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 1, "round {round}: exactly one update wins");
+        let loser = outcomes.iter().find_map(|r| r.as_ref().err()).unwrap();
+        assert_eq!(loser.status_code(), 409, "round {round}");
+        assert_eq!(
+            raw(
+                &db,
+                &format!("SELECT version::text FROM store_orders WHERE id = {id}")
+            )
+            .await[0][0]
+                .as_deref(),
+            Some("2"),
+            "the version moved once"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn concurrent_upserts_of_same_key_create_one_row() {
+    let db = fresh_database().await;
+    let service = service(&db);
+    let keys = ["tenant_id".to_owned(), "number".to_owned()];
+    let run = |status: &'static str| {
+        let service = &service;
+        let keys = &keys;
+        async move {
+            service
+                .upsert(
+                    "store_orders",
+                    json!({"number": "UP-1", "status": status, "total": 1}),
+                    keys,
+                    &tenant("1"),
+                )
+                .await
+        }
+    };
+    let (a, b, c, d) = tokio::join!(run("a"), run("b"), run("c"), run("d"));
+    let results = [a, b, c, d];
+    for result in &results {
+        assert!(result.is_ok(), "{:?}", result.as_ref().err());
+    }
+    let created: usize = results
+        .iter()
+        .map(|r| r.as_ref().unwrap().created_count)
+        .sum();
+    assert_eq!(created, 1, "exactly one upsert inserts");
+    assert_eq!(
+        raw(
+            &db,
+            "SELECT count(*)::text FROM store_orders WHERE tenant_id = 1 AND number = 'UP-1'"
+        )
+        .await[0][0]
+            .as_deref(),
+        Some("1")
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn bulk_across_tenants_stays_isolated() {
+    let db = fresh_database().await;
+    let service = service(&db);
+    let bulk = BulkService::new(&service, 100);
+    let items = |n: usize| {
+        Value::Array(
+            (0..n)
+                .map(|i| json!({"title": format!("doc-{i}")}))
+                .collect(),
+        )
+    };
+    let a = bulk
+        .create("store_docs", items(3), &tenant(UUID_A))
+        .await
+        .expect("tenant A");
+    let before_a = raw(
+        &db,
+        &format!("SELECT count(*)::text FROM store_docs WHERE tenant_id = '{UUID_A}'"),
+    )
+    .await[0][0]
+        .clone();
+    let b = bulk
+        .create("store_docs", items(2), &tenant(UUID_B))
+        .await
+        .expect("the same titles in another tenant");
+    assert_eq!((a.records.len(), b.records.len()), (3, 2));
+    assert!(a.records.iter().all(|r| r["tenant_id"] == UUID_A));
+    assert!(b.records.iter().all(|r| r["tenant_id"] == UUID_B));
+
+    // Tenant B updating tenant A's ids fails the whole batch and changes nothing.
+    let foreign = json!([
+        {"id": b.records[0]["id"], "title": "mine"},
+        {"id": a.records[0]["id"], "title": "stolen"},
+    ]);
+    assert!(
+        bulk.update("store_docs", foreign, &tenant(UUID_B))
+            .await
+            .is_err()
+    );
+    let titles = raw(
+        &db,
+        "SELECT title FROM store_docs ORDER BY title, tenant_id",
+    )
+    .await;
+    assert!(titles.iter().all(|t| t[0].as_deref() != Some("stolen")));
+    assert!(titles.iter().all(|t| t[0].as_deref() != Some("mine")));
+    // An upsert in B on a title A owns creates B's own row.
+    bulk.upsert(
+        "store_docs",
+        json!([{"title": "doc-0", "body": {"x": 1}}]),
+        Some("title"),
+        &tenant(UUID_B),
+    )
+    .await
+    .expect("upsert in B");
+    assert_eq!(
+        raw(
+            &db,
+            &format!("SELECT count(*)::text FROM store_docs WHERE tenant_id = '{UUID_A}'")
+        )
+        .await[0][0]
+            .as_deref(),
+        before_a.as_deref(),
+        "A's rows are untouched"
+    );
+    // The upsert changed B's own "doc-0" and left A's.
+    let bodies = raw(
+        &db,
+        "SELECT tenant_id::text, (body IS NOT NULL)::text AS has_body FROM store_docs WHERE title = 'doc-0' ORDER BY tenant_id",
+    )
+    .await;
+    assert_eq!(
+        bodies,
+        vec![
+            vec![Some(UUID_A.to_owned()), Some("false".to_owned())],
+            vec![Some(UUID_B.to_owned()), Some("true".to_owned())],
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn cursor_walk_over_10k_rows_visits_each_row_once() {
+    let db = fresh_database().await;
+    {
+        // 10 000 rows for tenant 1: every 7th trashed, ties on `status` (3 values).
+        let mut conn = db.owner_conn().await;
+        laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(
+            "INSERT INTO store_orders (tenant_id, number, status, total, created_at, deleted_at) \
+             SELECT 1, 'G-' || g, (ARRAY['a','b','c'])[1 + g % 3], g, now(), \
+             CASE WHEN g % 7 = 0 THEN now() END FROM generate_series(1, 10000) g"
+                .to_owned(),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let registry = db.registry();
+    let orders = registry.get("store_orders").unwrap();
+    let pg = PgRecordStore::new(db.connection.clone());
+    let sizes = ["1000", "7", "250", "999", "3000", "64"];
+
+    for (params, expect_trashed) in [
+        (vec![("sortby", "status")], false),
+        (vec![("sortby", "total"), ("order", "desc")], false),
+        (vec![("sortby", "status"), ("trashed", "with")], true),
+    ] {
+        let mut seen: Vec<i64> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut page_no = 0usize;
+        loop {
+            let per_page = sizes[page_no % sizes.len()];
+            let mut all: Vec<(&str, &str)> = params.clone();
+            all.push(("per_page", per_page));
+            if let Some(c) = cursor.as_deref() {
+                all.push(("cursor", c));
+            }
+            let plan = paginate_query_scoped(
+                &all,
+                orders,
+                Some(&registry),
+                DbDialect::Postgres,
+                3,
+                true,
+                Some("1"),
+                &CursorOptions::default(),
+                None,
+            )
+            .unwrap();
+            let mut tx = pg.begin_tx().await.unwrap();
+            let fetched = pg.list(&mut tx, orders, &plan, Some("1")).await.unwrap();
+            pg.rollback(tx).await.unwrap();
+            let more = fetched.rows.len() > plan.cursor_query.per_page as usize;
+            let page = CursorPaginator::paginate_rows(
+                fetched.rows,
+                fetched.boundary_rows.as_deref(),
+                &plan.cursor_query,
+                orders,
+                fetched.total,
+            )
+            .unwrap();
+            seen.extend(page.rows.iter().map(|r| r["id"].as_i64().unwrap()));
+            cursor = page.meta.next_cursor.clone();
+            page_no += 1;
+            if !more || cursor.is_none() {
+                break;
+            }
+            assert!(page_no < 5_000, "the walk does not end");
+        }
+        let unique: std::collections::BTreeSet<i64> = seen.iter().copied().collect();
+        assert_eq!(unique.len(), seen.len(), "{params:?}: a row came twice");
+        // Fixture: 2 live + 1 trashed tenant-1 orders, plus the 10 000 generated.
+        let expected = if expect_trashed {
+            10_000 + 3
+        } else {
+            10_000 - 1_428 + 2
+        };
+        assert_eq!(seen.len(), expected, "{params:?}: every row once");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn restart_rebuilds_store_and_keeps_rows_and_counts() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let before_counts;
+    let written_id;
+    {
+        let service = service(&db);
+        let created = service
+            .create(
+                "store_orders",
+                json!({"number": "KEEP-1", "status": "new", "total": 3.25, "payload": {"k": [1, 2]}}),
+                &tenant("1"),
+            )
+            .await
+            .unwrap();
+        written_id = created["id"].clone();
+        service
+            .delete("store_orders", &json!(2), &tenant("1"), None)
+            .await
+            .unwrap();
+        before_counts = (
+            service.store().count("store_orders").await,
+            service.store().count("store_order_lines").await,
+            service.store().count("store_docs").await,
+        );
+    }
+    let before_row = {
+        let service = service(&db);
+        service
+            .show("store_orders", &written_id, &tenant("1"), false)
+            .await
+            .unwrap()
+    };
+    // A new pool, a new store, a new service: nothing is carried over in process memory.
+    let (store, _manager) = db.reconnect();
+    let service = service_on(store, registry);
+    let after_counts = (
+        service.store().count("store_orders").await,
+        service.store().count("store_order_lines").await,
+        service.store().count("store_docs").await,
+    );
+    assert_eq!(after_counts, before_counts);
+    assert!(after_counts.0 > 0);
+    assert_eq!(
+        service
+            .show("store_orders", &written_id, &tenant("1"), false)
+            .await
+            .unwrap(),
+        before_row
+    );
+    let deleted = service
+        .show("store_orders", &json!(2), &tenant("1"), true)
+        .await
+        .unwrap();
+    assert!(!deleted["deleted_at"].is_null(), "the soft delete survived");
+    assert!(
+        service
+            .show("store_orders", &json!(2), &tenant("1"), false)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn foreign_key_values_and_uuids_round_trip_equal_to_snapshot() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let store = PgRecordStore::new(db.connection.clone());
+    let lines = registry.get("store_order_lines").unwrap();
+    let docs = registry.get("store_docs").unwrap();
+
+    // Every snapshot row reads back as the database prints it.
+    let mut tx = store.begin_tx().await.unwrap();
+    for id in 1..=4 {
+        let row = store
+            .find_by_id(&mut tx, lines, &json!(id), None, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let want = raw(
+            &db,
+            &format!("SELECT order_id::text, tenant_id::text, sku, qty::text FROM store_order_lines WHERE id = {id}"),
+        )
+        .await;
+        let got = (
+            row["order_id"].to_string(),
+            row["tenant_id"].to_string(),
+            row["sku"].as_str().unwrap().to_owned(),
+            row["qty"].to_string(),
+        );
+        let want = want[0]
+            .iter()
+            .map(|v| v.clone().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(vec![got.0, got.1, got.2, got.3], want, "line {id}");
+    }
+    store.rollback(tx).await.unwrap();
+
+    // A UUID primary key, tenant and owner survive a write and a read unchanged (lowercase, no
+    // re-formatting), and a foreign key to a real parent is accepted.
+    let service = service_on(store, registry.clone());
+    let doc_id = "AAAAAAAA-1111-4111-8111-AAAAAAAAAAAA";
+    let created = service
+        .create(
+            "store_docs",
+            json!({"id": doc_id, "title": "uuid", "owner_id": UUID_B}),
+            &tenant(UUID_A),
+        )
+        .await
+        .unwrap();
+    let stored = raw(
+        &db,
+        "SELECT id::text, tenant_id::text, owner_id::text FROM store_docs WHERE title = 'uuid'",
+    )
+    .await;
+    assert_eq!(
+        stored[0],
+        vec![
+            Some(doc_id.to_lowercase()),
+            Some(UUID_A.to_owned()),
+            Some(UUID_B.to_owned())
+        ]
+    );
+    assert_eq!(created["id"], doc_id.to_lowercase());
+    assert_eq!(created["owner_id"], UUID_B);
+    let line = service
+        .create(
+            "store_order_lines",
+            json!({"order_id": 1, "sku": "FK-1", "qty": 2}),
+            &tenant("1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(line["order_id"], json!(1));
+    let _ = docs;
+
+    // A dangling foreign key and a duplicate unique value are `422`, not a generic 500.
+    let dangling = service
+        .create(
+            "store_order_lines",
+            json!({"order_id": 999_999, "sku": "FK-2", "qty": 1}),
+            &tenant("1"),
+        )
+        .await
+        .expect_err("the parent does not exist");
+    assert_eq!(dangling.status_code(), 422);
+    assert!(
+        dangling
+            .to_json_body("t")
+            .to_string()
+            .contains("related record"),
+        "{:?}",
+        dangling.to_json_body("t")
+    );
+    let duplicate = service
+        .create("store_docs", json!({"title": "uuid"}), &tenant(UUID_A))
+        .await
+        .expect_err("(tenant, title) is unique");
+    assert_eq!(duplicate.status_code(), 422);
+    assert!(
+        duplicate.to_json_body("t").to_string().contains("unique"),
+        "{:?}",
+        duplicate.to_json_body("t")
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn own_records_user_cannot_update_or_delete_another_users_row_in_the_same_tenant() {
+    let db = fresh_database().await;
+    // Fixture, tenant 1: order 1 was created by user 7, order 2 by user 8.
+    let access = AccessControl::new().with_authorizer(
+        |_: &AuthenticatedPrincipal, perm: &str, _: &str, _: Action| perm.starts_with("viewOwn"),
+    );
+    // The table declares the permission resource its `viewOwn` permission is named after.
+    let mut registry = TableRegistry::default();
+    registry
+        .register_table(harness::orders().pms_name("store_order"))
+        .register_table(harness::order_lines())
+        .register_table(harness::docs());
+    let service = RecordService::new(
+        ActiveRecordStore::from(PgRecordStore::new(db.connection.clone())),
+        registry,
+    )
+    .with_access_control(access);
+    let mine = WriteOptions {
+        actor_id: Some("7".to_owned()),
+        scope_own_records: true,
+        ..tenant("1")
+    };
+
+    assert_eq!(
+        service
+            .show("store_orders", &json!(1), &mine, false)
+            .await
+            .unwrap()["number"],
+        "A-001"
+    );
+    for result in [
+        service
+            .show("store_orders", &json!(2), &mine, false)
+            .await
+            .map(|_| ()),
+        service
+            .patch(
+                "store_orders",
+                &json!(2),
+                json!({"status": "hacked"}),
+                &mine,
+                None,
+            )
+            .await
+            .map(|_| ()),
+        service
+            .delete("store_orders", &json!(2), &mine, None)
+            .await
+            .map(|_| ()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            result.1.is_err(),
+            "operation {} on another user's row is out of reach",
+            result.0
+        );
+    }
+    assert_eq!(
+        raw(
+            &db,
+            "SELECT status, deleted_at::text FROM store_orders WHERE id = 2"
+        )
+        .await[0],
+        vec![Some("draft".to_owned()), None],
+        "nothing was written"
+    );
+    // The same user changes its own row.
+    let patched = service
+        .patch(
+            "store_orders",
+            &json!(1),
+            json!({"status": "mine"}),
+            &mine,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched["status"], "mine");
 }

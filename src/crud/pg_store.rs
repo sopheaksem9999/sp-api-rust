@@ -278,8 +278,31 @@ fn internal(message: &str) -> SpApiError {
 
 /// The database failure as a 500 that never carries the driver's message (it can name SQL,
 /// tables and values).
-fn db_error(_: laravel::Error) -> SpApiError {
-    internal("Database error.")
+fn db_error(error: laravel::Error) -> SpApiError {
+    constraint_error(&error).unwrap_or_else(|| internal("Database error."))
+}
+
+/// A unique (`23505`) or foreign-key (`23503`) violation as a `422` validation error: the
+/// request's data conflicts with a stored row, which is the caller's to fix. The message names
+/// neither the constraint nor the values (they can reveal other tenants' data).
+fn constraint_error(error: &laravel::Error) -> Option<SpApiError> {
+    let code = error.chain().find_map(|cause| {
+        match cause.downcast_ref::<laravel::db::sqlx::Error>()? {
+            laravel::db::sqlx::Error::Database(db) => db.code().map(|c| c.into_owned()),
+            _ => None,
+        }
+    })?;
+    let message = match code.as_str() {
+        "23505" => "A record with the same unique value already exists.",
+        "23503" => {
+            "The change conflicts with a related record (a referenced record is missing, or \
+             other records still reference this one)."
+        }
+        _ => return None,
+    };
+    let mut errors = std::collections::BTreeMap::new();
+    errors.insert("record".to_owned(), vec![message.to_owned()]);
+    Some(SpApiError::validation("Validation failed", errors))
 }
 
 fn sqlx_error(_: laravel::db::sqlx::Error) -> SpApiError {
@@ -853,14 +876,30 @@ impl RecordStore for PgRecordStore {
         conflict_keys: &'a [String],
         tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>> {
-        Box::pin(read_by_keys(
-            tx,
-            schema,
-            data,
-            conflict_keys,
-            tenant_id,
-            true,
-        ))
+        Box::pin(async move {
+            // A row that does not exist yet has nothing to lock, so two upserts of one key
+            // would both miss it and both insert (one then fails on the unique index). A
+            // transaction-scoped advisory lock on (table, key values) makes the second wait
+            // for the first, find its row and update it. The tenant is left out of the lock
+            // on purpose: a unique key that does not include it is global.
+            let mut lock_key = schema.name.clone();
+            for key in conflict_keys {
+                let value = match data.get(key) {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                lock_key.push('\u{1f}');
+                lock_key.push_str(&value);
+            }
+            tx.apply_tenant(tenant_id).await?;
+            tx.rows(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))".to_owned(),
+                vec![BindValue::String(lock_key)],
+            )
+            .await?;
+            read_by_keys(tx, schema, data, conflict_keys, tenant_id, true).await
+        })
     }
 
     fn find_all_by_keys<'a>(

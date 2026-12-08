@@ -121,6 +121,16 @@ pub async fn fresh_database() -> LiveDb {
     }
     drop(conn);
 
+    let (connection, manager) = role_connection(&schema);
+    LiveDb {
+        schema,
+        connection,
+        _manager: manager,
+    }
+}
+
+/// A new pool of four connections as the non-owner role on `schema`, with its own manager.
+fn role_connection(schema: &str) -> (Connection<Postgres>, DatabaseManager) {
     let manager = DatabaseManager::new(&DatabaseConfig::default(), env!("CARGO_MANIFEST_DIR"));
     let mut config = ConnectionConfig::new(url())
         .initialize(AssertSqlSafe(format!("SET search_path TO {schema}")))
@@ -132,14 +142,17 @@ pub async fn fresh_database() -> LiveDb {
         .expect("connect")
         .typed::<Postgres>()
         .expect("a PostgreSQL connection");
-    LiveDb {
-        schema,
-        connection,
-        _manager: manager,
-    }
+    (connection, manager)
 }
 
 impl LiveDb {
+    /// A store on a brand-new pool (the process-restart case): the caller drops its old store
+    /// first. The returned manager keeps the new pool alive.
+    pub fn reconnect(&self) -> (PgRecordStore, DatabaseManager) {
+        let (connection, manager) = role_connection(&self.schema);
+        (PgRecordStore::new(connection), manager)
+    }
+
     /// A store on the role's connection (statement log on, for the one-query assertions).
     pub fn store(&self) -> PgRecordStore {
         PgRecordStore::new(self.connection.clone()).with_statement_log()
