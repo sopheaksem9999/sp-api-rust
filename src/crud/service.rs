@@ -306,6 +306,36 @@ pub trait RecordStore: Send + Sync {
         tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Option<Value>>;
 
+    /// [`Self::find_by_id`] for a read that a write of the same row follows (the optimistic
+    /// version check and the own-records owner check run on what it returns). A store whose
+    /// reads can interleave with other transactions' writes (PostgreSQL) takes the row lock
+    /// here, so the checks see the latest committed row and no other writer changes it before
+    /// this transaction's write. The default is the plain read (the in-memory store serializes
+    /// its transactions).
+    fn find_by_id_for_update<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        id: &'a Value,
+        tenant_id: Option<&'a str>,
+        include_trashed: bool,
+    ) -> StoreFuture<'a, Option<Value>> {
+        self.find_by_id(tx, schema, id, tenant_id, include_trashed)
+    }
+
+    /// [`Self::find_by_keys`] for a read that a write of the found row follows (the upsert's
+    /// update branch); see [`Self::find_by_id_for_update`].
+    fn find_by_keys_for_update<'a>(
+        &'a self,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        data: &'a Map<String, Value>,
+        conflict_keys: &'a [String],
+        tenant_id: Option<&'a str>,
+    ) -> StoreFuture<'a, Option<Value>> {
+        self.find_by_keys(tx, schema, data, conflict_keys, tenant_id)
+    }
+
     /// Every row of `schema` whose `keys` all equal `data`'s values: in any tenant when
     /// `tenant_id` is `None`, soft-deleted rows included when `include_trashed`. The
     /// own-records upsert probe (PHP `assertNoForeignMatches`) reads it with no tenant and
@@ -900,7 +930,7 @@ impl RecordStore for InMemoryRecordStore {
 /// `(parent column, related column)` joining a parent row to its related rows, for the
 /// relation kinds a list include can load; other kinds are a 422 naming the relation.
 #[allow(clippy::result_large_err)]
-fn related_join_columns(relation: &RelationDef) -> Result<(&str, &str), SpApiError> {
+pub(crate) fn related_join_columns(relation: &RelationDef) -> Result<(&str, &str), SpApiError> {
     match relation.kind {
         RelationKind::BelongsTo => Ok((&relation.foreign_key, &relation.owner_key)),
         RelationKind::HasMany | RelationKind::MorphHasMany => {
@@ -1899,7 +1929,7 @@ impl<S: RecordStore> RecordService<S> {
     ) -> Result<Option<Value>, SpApiError> {
         let Some(current) = self
             .store
-            .find_by_id(tx, schema, id, opts.tenant_id.as_deref(), false)
+            .find_by_id_for_update(tx, schema, id, opts.tenant_id.as_deref(), false)
             .await?
         else {
             return Ok(None);
@@ -1975,7 +2005,7 @@ impl<S: RecordStore> RecordService<S> {
         let res: Result<(Value, RecordEvent), SpApiError> = async {
             let existing = self
                 .store
-                .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
+                .find_by_id_for_update(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, id))?;
             if !self.owns(&schema, &existing, opts).await? {
@@ -2053,7 +2083,7 @@ impl<S: RecordStore> RecordService<S> {
         let res: Result<(Value, RecordEvent), SpApiError> = async {
             let existing = self
                 .store
-                .find_by_id(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
+                .find_by_id_for_update(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
                 .await?;
             match existing {
                 Some(row) if self.owns(&schema, &row, opts).await? => {}
@@ -2179,7 +2209,7 @@ impl<S: RecordStore> RecordService<S> {
 
         let existing = self
             .store
-            .find_by_keys(tx, schema, &data, conflict_keys, opts.tenant_id.as_deref())
+            .find_by_keys_for_update(tx, schema, &data, conflict_keys, opts.tenant_id.as_deref())
             .await?;
 
         let mut previous = None;
@@ -2334,7 +2364,7 @@ impl<S: RecordStore> RecordService<S> {
 
         let Some(current) = self
             .store
-            .find_by_id(tx, schema, id, opts.tenant_id.as_deref(), false)
+            .find_by_id_for_update(tx, schema, id, opts.tenant_id.as_deref(), false)
             .await?
         else {
             return Ok(None);

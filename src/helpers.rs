@@ -214,9 +214,15 @@ pub fn apply_request_filters_scoped(
             DbDialect::Postgres => "$1",
             DbDialect::Mysql | DbDialect::Sqlite => "?",
         };
+        let bind = BindValue::String(tid.to_owned());
+        let cast = crate::query::compiler::text_bind_cast(
+            dialect,
+            &bind,
+            schema.columns.get(tenant_col).map(|c| c.col_type),
+        );
         Some(CompiledWhere {
-            sql: format!("{tenant_col} = {placeholder}"),
-            binds: vec![BindValue::String(tid.to_owned())],
+            sql: format!("{tenant_col} = {placeholder}{cast}"),
+            binds: vec![bind],
         })
     } else {
         None

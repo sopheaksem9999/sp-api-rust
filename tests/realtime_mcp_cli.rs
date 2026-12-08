@@ -932,7 +932,9 @@ mod wired {
         let app = app_with(Some(bc.clone()), |c| {
             c.section_mut::<SpRecordConfig>().broadcast_events = true;
         });
-        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let records = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         records
             .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
             .await
@@ -943,7 +945,9 @@ mod wired {
 
         let quiet = RecordingBroadcaster::new();
         let app = app_with(Some(quiet.clone()), |_| {});
-        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let records = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         records
             .create("tasks", json!({"name": "x"}), &WriteOptions::trusted())
             .await
@@ -1075,7 +1079,9 @@ mod wired {
             r.broadcast_events = true;
             c.section_mut::<SpAuditConfig>().retention_days = 30;
         });
-        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let records = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         for i in 0..3 {
             audit_row(
                 &records,
@@ -1207,7 +1213,7 @@ mod wired {
     }
 
     async fn audit_row(
-        records: &RecordService<InMemoryRecordStore>,
+        records: &RecordService<sp_api_rust::crud::active::ActiveRecordStore>,
         tenant: &str,
         created_at: &str,
     ) {
@@ -1224,7 +1230,9 @@ mod wired {
             .unwrap();
     }
 
-    async fn audit_count(records: &RecordService<InMemoryRecordStore>) -> usize {
+    async fn audit_count(
+        records: &RecordService<sp_api_rust::crud::active::ActiveRecordStore>,
+    ) -> usize {
         records
             .list(
                 AUDIT_LOGS_TABLE,
@@ -1245,7 +1253,9 @@ mod wired {
             r.enable_tenant_id = true;
             c.section_mut::<SpAuditConfig>().retention_days = 30;
         });
-        let records = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+        let records = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
         for tenant in ["t1", "t2"] {
             for i in 0..3 {
                 audit_row(

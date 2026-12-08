@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **PostgreSQL record store** (SPAPI-109). `PgRecordStore` serves and changes the rows of an existing Laravel PostgreSQL schema: tenant isolation and RLS context, own-record checks under row locks, transactional writes, cursor lists, relation loading, upserts on declared unique keys, and constraint errors as 422. Select it with `SP_API_RECORD_STORE=postgres`; startup validates tables, columns and upsert-key indexes (`SP_API_RECORD_STORE_VALIDATE`). New: `TableSchema::conflict_key`, `ActiveRecordStore`, the `find_by_id_for_update` / `find_by_keys_for_update` store methods (default implementations).
+- With the PostgreSQL store, enabling audit, webhooks or attachments requires `acknowledge_in_memory_store()` (they are still in-memory).
+
+### Changed
+
+- Builds on `laravel-rust` 0.2.
+- `RecordService<InMemoryRecordStore>` is now `RecordService<ActiveRecordStore>` in the crate's wiring.
+
+### Fixed
+
+- PostgreSQL SQL from the query compiler now casts text binds on `timestamptz`, `date`, `uuid`, `bigint` and `numeric` columns (filters, cursors, tenant predicates, relation loads). Two pinned Postgres strings changed.
+- The tenant header and actor id are taken in the form of integer columns, so a create on a table with a `BigInt` tenant no longer fails with 422 (also on the in-memory store).
+
 ## 0.2.1
 
 ### Fixed

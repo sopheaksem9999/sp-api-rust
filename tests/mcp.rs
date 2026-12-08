@@ -17,7 +17,8 @@ use sp_api_rust::auth::{
     AccessControl, AuthenticatedPrincipal, InMemoryPermissionStore, PermissionService,
 };
 use sp_api_rust::config::{SpMcpConfig, SpRecordConfig};
-use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+use sp_api_rust::crud::active::ActiveRecordStore;
+use sp_api_rust::crud::service::RecordService;
 use sp_api_rust::crud::validation::WriteOptions;
 use sp_api_rust::error::{HttpErrorCode, SpApiError};
 use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
@@ -1478,8 +1479,8 @@ impl RecordTrigger for Boom {
 async fn direct(
     app: &Application,
     trigger: Option<Boom>,
-) -> (RecordService<InMemoryRecordStore>, McpRuntime) {
-    let service = app.resolve::<RecordService<InMemoryRecordStore>>().await;
+) -> (RecordService<ActiveRecordStore>, McpRuntime) {
+    let service = app.resolve::<RecordService<ActiveRecordStore>>().await;
     let runtime = app.resolve::<McpRuntime>().await;
     let mut service = (*service).clone();
     if let Some(trigger) = trigger {
@@ -1822,7 +1823,7 @@ mod ai_tools {
     use super::*;
     use sp_api_rust::ai::{AiError, RecordTools, SchemaConverter};
 
-    async fn tools(app: &Application) -> RecordTools<InMemoryRecordStore> {
+    async fn tools(app: &Application) -> RecordTools<ActiveRecordStore> {
         let (service, runtime) = direct(app, None).await;
         RecordTools::new(&service, &runtime)
     }
@@ -1965,7 +1966,7 @@ mod ai_tools {
     async fn writes_ask_for_approval_unless_the_set_opts_out() {
         let app = build(enabled);
         let base = tools(&app).await.for_tables(["invoices"]).unwrap();
-        let by = |set: &sp_api_rust::ai::RecordToolSet<InMemoryRecordStore>, name: &str| {
+        let by = |set: &sp_api_rust::ai::RecordToolSet<ActiveRecordStore>, name: &str| {
             set.tools()
                 .into_iter()
                 .find(|t| t.name() == name)
@@ -3134,15 +3135,15 @@ mod ai_fixes {
     use super::*;
     use sp_api_rust::ai::{RecordToolSet, RecordTools};
 
-    async fn tools(app: &Application) -> RecordTools<InMemoryRecordStore> {
+    async fn tools(app: &Application) -> RecordTools<ActiveRecordStore> {
         let (service, runtime) = direct(app, None).await;
         RecordTools::new(&service, &runtime)
     }
 
     fn find(
-        set: &RecordToolSet<InMemoryRecordStore>,
+        set: &RecordToolSet<ActiveRecordStore>,
         name: &str,
-    ) -> sp_api_rust::ai::RecordTool<InMemoryRecordStore> {
+    ) -> sp_api_rust::ai::RecordTool<ActiveRecordStore> {
         set.tools().into_iter().find(|t| t.name() == name).unwrap()
     }
 

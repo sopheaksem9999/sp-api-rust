@@ -13,7 +13,8 @@ use laravel::console::{Console, clap};
 use laravel::container::Inject;
 
 use crate::auth::AuthenticatedPrincipal;
-use crate::crud::service::{InMemoryRecordStore, RecordService, RecordStore};
+use crate::crud::active::ActiveRecordStore;
+use crate::crud::service::{RecordService, RecordStore};
 
 use super::server::{McpRuntime, McpServer, error_response};
 use super::tool::McpCaller;
@@ -151,7 +152,7 @@ impl McpServe {
         self,
         _console: &mut Console,
         runtime: Inject<McpRuntime>,
-        service: Inject<RecordService<InMemoryRecordStore>>,
+        service: Inject<RecordService<ActiveRecordStore>>,
     ) -> laravel::Result<u8> {
         let enabled = if self.schema_only {
             runtime.settings.schema_enabled

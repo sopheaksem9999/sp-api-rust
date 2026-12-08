@@ -4,7 +4,7 @@ use serde_json::Value;
 use crate::config::SpRecordConfig;
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::DbDialect;
-use crate::query::compiler::{BindValue, CompiledWhere};
+use crate::query::compiler::{BindValue, CompiledWhere, text_bind_cast};
 use crate::query::datetime;
 use crate::query::select::{SortOrder, SortSpec};
 use crate::schema::{ColumnType, TableSchema};
@@ -185,14 +185,14 @@ impl CursorPaginator {
                 if cursor_col == pk {
                     let pk_val = if tok.val.is_null() { &tok.id } else { &tok.val };
                     let bind = cursor_value_bind(pk_val, column_type(schema, pk), dialect)?;
-                    let p1 = placeholder(dialect, 1);
+                    let p1 = typed_placeholder(dialect, 1, &bind, column_type(schema, pk));
                     Some(CompiledWhere {
                         sql: format!("{pk} {op} {p1}"),
                         binds: vec![bind],
                     })
                 } else if tok.val.is_null() {
                     let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk), dialect)?;
-                    let p1 = placeholder(dialect, 1);
+                    let p1 = typed_placeholder(dialect, 1, &pk_bind, column_type(schema, pk));
                     let sql = if effective_asc {
                         // NULLs are last: only the NULL rows after the cursor's key remain.
                         format!("({cursor_col} IS NULL AND {pk} > {p1})")
@@ -210,9 +210,10 @@ impl CursorPaginator {
                     let col_bind =
                         cursor_value_bind(&tok.val, column_type(schema, cursor_col), dialect)?;
                     let pk_bind = cursor_value_bind(&tok.id, column_type(schema, pk), dialect)?;
-                    let p1 = placeholder(dialect, 1);
-                    let p2 = placeholder(dialect, 2);
-                    let p3 = placeholder(dialect, 3);
+                    let col_type = column_type(schema, cursor_col);
+                    let p1 = typed_placeholder(dialect, 1, &col_bind, col_type);
+                    let p2 = typed_placeholder(dialect, 2, &col_bind, col_type);
+                    let p3 = typed_placeholder(dialect, 3, &pk_bind, column_type(schema, pk));
                     // Ascending, the NULL rows come after every value; descending they came
                     // before the cursor, and `<` already excludes them.
                     let nulls_after = if effective_asc && column_nullable(schema, cursor_col) {
@@ -421,6 +422,20 @@ pub(crate) fn reject_forged_null(
 /// Whether `column` may hold `NULL` (an undeclared column is assumed nullable).
 fn column_nullable(schema: &TableSchema, column: &str) -> bool {
     schema.columns.get(column).is_none_or(|c| c.nullable)
+}
+
+/// [`placeholder`] plus the PostgreSQL cast a text bind needs against a typed column.
+fn typed_placeholder(
+    dialect: DbDialect,
+    index: usize,
+    bind: &BindValue,
+    col_type: Option<ColumnType>,
+) -> String {
+    format!(
+        "{}{}",
+        placeholder(dialect, index),
+        text_bind_cast(dialect, bind, col_type)
+    )
 }
 
 fn placeholder(dialect: DbDialect, index: usize) -> String {

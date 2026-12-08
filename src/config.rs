@@ -39,6 +39,17 @@ pub struct SpRecordConfig {
     /// `/{api}/docs/*` and `/api-docs*`. Default `true`, as PHP.
     #[env("SP_LARAVEL_API_DOCS_ENABLED", default = true)]
     pub docs_enabled: bool,
+    /// Rust-only (SPAPI-109): the record store behind the routes. `memory` (default) is the
+    /// in-memory store this crate ships (tests, demos); `postgres` reads and writes the host's
+    /// PostgreSQL tables through its default `laravel::db` connection (needs the `postgres`
+    /// feature, and fails at boot on any other connection driver).
+    #[env("SP_API_RECORD_STORE", default = "memory")]
+    pub store: String,
+    /// Rust-only: with `store = postgres`, check at boot that every declared table, column and
+    /// conflict key exists in the database (default `true`). Turn it off only for a run that
+    /// creates the schema, such as `migrate` on an empty database.
+    #[env("SP_API_RECORD_STORE_VALIDATE", default = true)]
+    pub validate_store_schema: bool,
 }
 
 /// `/api-docs` and the exporters (PHP `record.api_docs.*` plus `sp-laravel-api.openapi.*`).

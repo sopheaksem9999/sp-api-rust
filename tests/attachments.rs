@@ -11,7 +11,8 @@ use sp_api_rust::SpApiRustServiceProvider;
 use sp_api_rust::auth::{
     AccessControl, AuthenticatedPrincipal, InMemoryPermissionStore, PermissionService,
 };
-use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+use sp_api_rust::crud::active::ActiveRecordStore;
+use sp_api_rust::crud::service::RecordService;
 use sp_api_rust::crud::validation::WriteOptions;
 use sp_api_rust::modules::attachments::{
     AttachmentAccess, AttachmentAuthorizer, AttachmentRuntime, FakeDirectDriver, ImageResizer,
@@ -381,10 +382,8 @@ impl Env {
         self.offset.fetch_add(secs, Ordering::SeqCst);
     }
 
-    async fn records(&self) -> impl std::ops::Deref<Target = RecordService<InMemoryRecordStore>> {
-        self.app
-            .resolve::<RecordService<InMemoryRecordStore>>()
-            .await
+    async fn records(&self) -> impl std::ops::Deref<Target = RecordService<ActiveRecordStore>> {
+        self.app.resolve::<RecordService<ActiveRecordStore>>().await
     }
 
     async fn runtime(&self) -> impl std::ops::Deref<Target = AttachmentRuntime> {

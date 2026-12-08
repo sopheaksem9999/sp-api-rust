@@ -23,7 +23,8 @@ use laravel::http::{IntoResponse, Json, Response};
 use serde_json::Value;
 
 use crate::auth::AuthenticatedPrincipal;
-use crate::crud::service::{InMemoryRecordStore, RecordService};
+use crate::crud::active::ActiveRecordStore;
+use crate::crud::service::RecordService;
 use crate::error::SpApiError;
 use crate::http::handlers::records::header_str;
 use crate::http::middleware::RequestId;
@@ -132,7 +133,7 @@ fn origin_refused(request: &Request, settings: &super::settings::McpSettings) ->
 /// `POST {api}/mcp/schema`.
 pub async fn schema(
     runtime: Inject<McpRuntime>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     req_id: Option<Extension<RequestId>>,
     request: Request,
 ) -> Response {
@@ -184,7 +185,7 @@ pub async fn schema(
 /// `POST {api}/mcp` and `POST {api}/mcp/message`.
 pub async fn data(
     runtime: Inject<McpRuntime>,
-    service: Inject<RecordService<InMemoryRecordStore>>,
+    service: Inject<RecordService<ActiveRecordStore>>,
     req_id: Option<Extension<RequestId>>,
     principal: Option<Extension<AuthenticatedPrincipal>>,
     scopes: Option<Extension<McpPrincipal>>,

@@ -1,9 +1,9 @@
 use serde_json::Value;
 
-use crate::auth::own_records::OwnRecordsScope;
+use crate::auth::own_records::{OwnRecordsScope, owner_operand};
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::query::catalog::DbDialect;
-use crate::query::compiler::{BindValue, CompiledWhere};
+use crate::query::compiler::{BindValue, CompiledWhere, text_bind_cast};
 use crate::query::select::SelectTree;
 use crate::schema::{RelationDef, RelationKind, TableRegistry, TableSchema};
 
@@ -128,8 +128,16 @@ impl RelationLoader {
 
         let mut binds = Vec::with_capacity(parent_ids.len() + 1);
         let mut placeholders = Vec::with_capacity(parent_ids.len());
+        let join_type = target_schema
+            .columns
+            .get(target_join_col)
+            .map(|c| c.col_type);
         for val in parent_ids {
-            placeholders.push(push_bind(&mut binds, val.clone(), dialect));
+            let cast = text_bind_cast(dialect, val, join_type);
+            placeholders.push(format!(
+                "{}{cast}",
+                push_bind(&mut binds, val.clone(), dialect)
+            ));
         }
 
         let mut clauses = vec![format!(
@@ -140,13 +148,21 @@ impl RelationLoader {
         if let Some(tid) = tenant_id
             && let Some(ref tenant_col) = target_schema.tenant_column
         {
-            let p = push_bind(&mut binds, BindValue::String(tid.to_owned()), dialect);
-            clauses.push(format!("{tenant_col} = {p}"));
+            let bind = BindValue::String(tid.to_owned());
+            let cast = text_bind_cast(
+                dialect,
+                &bind,
+                target_schema.columns.get(tenant_col).map(|c| c.col_type),
+            );
+            let p = push_bind(&mut binds, bind, dialect);
+            clauses.push(format!("{tenant_col} = {p}{cast}"));
         }
 
         if let Some(scope) = own_records {
-            let p = push_bind(&mut binds, scope.bind_value(), dialect);
-            clauses.push(format!("{} = {p}", scope.column));
+            let bind = scope.bind_value();
+            let column = owner_operand(&scope.column, &bind, scope.column_type, dialect);
+            let p = push_bind(&mut binds, bind, dialect);
+            clauses.push(format!("{column} = {p}"));
         }
 
         if target_schema.soft_deletes {

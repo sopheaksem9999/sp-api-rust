@@ -194,8 +194,18 @@ fn compile_relation_condition(
         && let Some(tenant_id) = state.ctx.tenant_id
         && let Some(target_tenant_col) = target_schema.and_then(|s| s.tenant_column.as_deref())
     {
-        let placeholder = state.push_bind(BindValue::String(tenant_id.to_owned()));
-        clauses.push(format!("{rel_alias}.{target_tenant_col} = {placeholder}"));
+        let bind = BindValue::String(tenant_id.to_owned());
+        let cast = text_bind_cast(
+            state.ctx.dialect,
+            &bind,
+            target_schema
+                .and_then(|s| s.columns.get(target_tenant_col))
+                .map(|c| c.col_type),
+        );
+        let placeholder = state.push_bind(bind);
+        clauses.push(format!(
+            "{rel_alias}.{target_tenant_col} = {placeholder}{cast}"
+        ));
     }
 
     if let Some(scope) = state
@@ -203,8 +213,15 @@ fn compile_relation_condition(
         .own_records
         .and_then(|scopes| scopes.get(&rel.target_table))
     {
-        let placeholder = state.push_bind(scope.bind_value());
-        clauses.push(format!("{rel_alias}.{} = {placeholder}", scope.column));
+        let bind = scope.bind_value();
+        let lhs = crate::auth::own_records::owner_operand(
+            &format!("{rel_alias}.{}", scope.column),
+            &bind,
+            scope.column_type,
+            state.ctx.dialect,
+        );
+        let placeholder = state.push_bind(bind);
+        clauses.push(format!("{lhs} = {placeholder}"));
     }
 
     Ok(format!(
@@ -594,7 +611,32 @@ fn push_typed(
     state: &mut CompilerState<'_>,
 ) -> Result<String, SpApiError> {
     let bind = coerce_bind_value(raw, col_type, state.ctx.dialect)?;
-    Ok(state.push_bind(bind))
+    let cast = text_bind_cast(state.ctx.dialect, &bind, col_type);
+    Ok(format!("{}{cast}", state.push_bind(bind)))
+}
+
+/// The cast a PostgreSQL placeholder needs when a text value is bound for a column that is not
+/// text: PostgreSQL has no `timestamptz = text`, `uuid = text` or `bigint = text` operator, so
+/// an uncast text parameter fails at execution (`42883`). Other dialects compare text with the
+/// column's type themselves, so they get no cast.
+pub(crate) fn text_bind_cast(
+    dialect: DbDialect,
+    bind: &BindValue,
+    col_type: Option<ColumnType>,
+) -> &'static str {
+    if dialect != DbDialect::Postgres || !matches!(bind, BindValue::String(_)) {
+        return "";
+    }
+    match col_type {
+        Some(ColumnType::DateTime) => "::timestamptz",
+        Some(ColumnType::Date) => "::date",
+        Some(ColumnType::Uuid) => "::uuid",
+        Some(ColumnType::Integer | ColumnType::BigInt) => "::bigint",
+        // A `numeric` read back as text (`"7.00"`) is the cursor value of a decimal column.
+        Some(ColumnType::Decimal) => "::numeric",
+        Some(ColumnType::Float) => "::double precision",
+        _ => "",
+    }
 }
 
 #[allow(clippy::result_large_err)]
