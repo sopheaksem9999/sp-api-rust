@@ -540,8 +540,8 @@ impl ServiceProvider for SpApiRustServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         // The package's migrations (`database/migrations`), run by `migrate` with the host's.
-        app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+        laravel::db::migrations!(fn migrations = "database/migrations");
+        app.migrations().add(migrations());
         let tables = self.registry.table_registry().clone();
         #[cfg(feature = "permissions")]
         let tables = with_builtin_tables(tables, app.config());
