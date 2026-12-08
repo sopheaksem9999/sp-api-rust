@@ -15,9 +15,33 @@ keywords:
 
 ## What exists today
 
-Only the in-memory record store is implemented. A SQL store is not built, so the crate is not ready for production data. Audit rows, webhook endpoints and deliveries, and attachment records all live in that in-memory store. The migrations create the SQL tables, but nothing reads them yet.
+Two record stores exist:
+
+- **In-memory** (`SP_API_RECORD_STORE=memory`, the default): for tests and demos only.
+- **PostgreSQL** (`SP_API_RECORD_STORE=postgres`, needs the `postgres` feature and a PostgreSQL default connection): `PgRecordStore` reads and writes the host's existing tables (for example a Laravel schema) through `laravel::db`. Every request runs in one transaction with the tenant context first; reads and writes carry the tenant in their own statement; updates, deletes, restores and upserts lock the row (or take an advisory lock on the upsert key) before the version and owner checks. Existing rows are never rewritten. Choosing `postgres` on another driver, or in a build without the feature, is a startup error.
+
+At boot the store checks that every declared table and column exists and that every declared upsert key is backed by a unique index; all problems are reported together. Set `SP_API_RECORD_STORE_VALIDATE=false` only on a fresh database before the host's migrations have run. The package's own `sp_*` tables are validated too when their modules are enabled.
+
+Known behaviours:
+
+- Timestamps are returned in ISO form from `to_jsonb` (`2026-12-03T10:00:00.123456+00:00`), not PHP's `Y-m-d H:i:s`; `numeric` columns come back as text.
+- Unique (`23505`) and foreign-key (`23503`) violations answer 422 / `10004` with a generic message.
+- A null upsert key inserts a new row, like a unique index; an upsert whose key matches a trashed row updates that row in place.
+- Do not mix tables with different tenant id types in one transaction.
+
+### Audit, attachments and webhooks stay in memory
+
+With the PostgreSQL store active, the audit trail, webhook endpoints and deliveries, and attachment records still use their in-memory stores. Enabling any of these modules is a boot error naming the module unless the host calls `SpApiRegistry::acknowledge_in_memory_store()`; when acknowledged, boot prints a warning that lists them. Durable stores for them are follow-up work. The migrations create their SQL tables, but nothing reads them yet.
 
 Commands that delete rows (`sp-api:clean-audit-logs`, `sp-api:clean-webhook-deliveries`) refuse to run against the in-memory store unless the host calls `SpApiRegistry::acknowledge_in_memory_store()`.
+
+### Live tests
+
+`tests/pg_store_live.rs` runs the store against a real PostgreSQL as a non-owner role with two tenants (ignored unless `SP_API_TEST_PG_URL` points at a throwaway database). It loads `tests/fixtures/laravel_snapshot.sql`, or the file named by `SP_API_TEST_PG_SNAPSHOT` (a sanitized Laravel dump):
+
+```bash
+SP_API_TEST_PG_URL=postgres://... cargo test --all-features --test pg_store_live -- --include-ignored
+```
 
 ## If you write a SQL store
 
