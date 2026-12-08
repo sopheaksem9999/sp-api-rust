@@ -1536,3 +1536,91 @@ async fn malformed_or_untyped_json_bodies_render_in_the_envelope() {
     upsert.assert_status(422);
     assert_eq!(upsert.json()["error_code"], 10004);
 }
+
+fn bigint_tenant_schema() -> TableSchema {
+    TableSchema::new("ledgers")
+        .tenant("tenant_id")
+        .userstamps(true)
+        .column(ColumnDef::new("id", ColumnType::BigInt).nullable(false))
+        .column(ColumnDef::new("tenant_id", ColumnType::BigInt).nullable(false))
+        .column(ColumnDef::new("name", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("created_by", ColumnType::BigInt))
+        .column(ColumnDef::new("updated_by", ColumnType::BigInt))
+}
+
+fn tenant_opts(tenant: &str, actor: &str) -> WriteOptions {
+    WriteOptions {
+        override_timestamps: false,
+        tenant_enabled: true,
+        tenant_id: Some(tenant.to_owned()),
+        actor_id: Some(actor.to_owned()),
+        enforce_access: false,
+        scope_own_records: false,
+    }
+}
+
+#[test]
+fn bigint_tenant_and_userstamp_columns_take_the_header_and_actor_as_numbers() {
+    let schema = bigint_tenant_schema();
+    let data = RecordPayloadExtractor::extract(
+        json!({"name": "x"}),
+        &schema,
+        WriteAction::Create,
+        &tenant_opts("42", "7"),
+    )
+    .expect("a numeric tenant fits a BigInt column");
+    assert_eq!(data["tenant_id"], json!(42));
+    assert_eq!(data["created_by"], json!(7));
+    assert_eq!(data["updated_by"], json!(7));
+    DefaultValidator
+        .validate(&data, &schema, WriteAction::Create)
+        .expect("the extracted payload validates");
+}
+
+#[test]
+fn non_numeric_tenant_for_a_bigint_column_is_a_tenant_error() {
+    let err = RecordPayloadExtractor::extract(
+        json!({"name": "x"}),
+        &bigint_tenant_schema(),
+        WriteAction::Create,
+        &tenant_opts("acme", "7"),
+    )
+    .expect_err("acme is not a BigInt");
+    assert_eq!(err.status_code(), 422);
+    assert!(err.to_string().contains("acme"), "{err}");
+}
+
+#[test]
+fn string_tenant_columns_keep_the_text_form() {
+    let data = RecordPayloadExtractor::extract(
+        json!({"title": "x", "views": 1}),
+        &posts_schema(),
+        WriteAction::Create,
+        &tenant_opts("t-1", "user-42"),
+    )
+    .unwrap();
+    assert_eq!(data["tenant_id"], json!("t-1"));
+    assert_eq!(data["created_by"], json!("user-42"));
+}
+
+#[tokio::test]
+async fn in_memory_service_creates_and_scopes_bigint_tenant_rows() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+    let mut registry = TableRegistry::default();
+    registry.register_table(bigint_tenant_schema());
+    let service = RecordService::new(InMemoryRecordStore::new(), registry);
+    let created = service
+        .create("ledgers", json!({"name": "a"}), &tenant_opts("42", "7"))
+        .await
+        .expect("create");
+    let id = created["id"].clone();
+    assert_eq!(created["tenant_id"], json!(42));
+    assert!(
+        service
+            .show("ledgers", &id, &tenant_opts("43", "7"), false)
+            .await
+            .is_err(),
+        "another tenant must not see the row"
+    );
+}

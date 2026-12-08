@@ -182,16 +182,33 @@ impl RecordPayloadExtractor {
             && matches!(action, WriteAction::Create | WriteAction::Upsert)
             && let (Some(tenant_col), Some(tenant_id)) = (&schema.tenant_column, &opts.tenant_id)
         {
-            obj.insert(tenant_col.clone(), Value::String(tenant_id.clone()));
+            let value = typed_identifier(schema, tenant_col, tenant_id).ok_or_else(|| {
+                SpApiError::new(
+                    422,
+                    HttpErrorCode::InvalidTenantId,
+                    format!(
+                        "Tenant ID `{tenant_id}` is not a valid value for column `{tenant_col}`"
+                    ),
+                )
+            })?;
+            obj.insert(tenant_col.clone(), value);
         }
 
         if schema.userstamps
             && let Some(actor_id) = &opts.actor_id
         {
             if matches!(action, WriteAction::Create | WriteAction::Upsert) {
-                obj.insert("created_by".to_owned(), Value::String(actor_id.clone()));
+                obj.insert(
+                    "created_by".to_owned(),
+                    typed_identifier(schema, "created_by", actor_id)
+                        .unwrap_or_else(|| Value::String(actor_id.clone())),
+                );
             }
-            obj.insert("updated_by".to_owned(), Value::String(actor_id.clone()));
+            obj.insert(
+                "updated_by".to_owned(),
+                typed_identifier(schema, "updated_by", actor_id)
+                    .unwrap_or_else(|| Value::String(actor_id.clone())),
+            );
         }
 
         Ok(obj)
@@ -291,6 +308,18 @@ fn is_required_on_create(col: &crate::schema::ColumnDef, schema: &TableSchema) -
         && !TIMESTAMP_FIELDS.contains(&col.name.as_str())
         && !USERSTAMP_FIELDS.contains(&col.name.as_str())
         && schema.version_column.as_deref() != Some(col.name.as_str())
+}
+
+/// An identifier that arrives as text (the tenant header, the actor id) in the form its column
+/// holds: a JSON number for an integer column, text otherwise. `None` for text that is not an
+/// integer in an integer column. A column the schema does not declare keeps the text.
+fn typed_identifier(schema: &TableSchema, column: &str, raw: &str) -> Option<Value> {
+    match schema.columns.get(column).map(|c| c.col_type) {
+        Some(ColumnType::Integer | ColumnType::BigInt) => {
+            raw.trim().parse::<i64>().ok().map(Value::from)
+        }
+        _ => Some(Value::String(raw.to_owned())),
+    }
 }
 
 /// PHP maps date/timestamp columns to Laravel's `date` rule, with its message.
