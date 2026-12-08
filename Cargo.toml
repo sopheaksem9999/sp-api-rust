@@ -75,6 +75,11 @@ required-features = ["testing"]
 name = "rls_postgres_live"
 required-features = ["permissions", "postgres"]
 
+# SPAPI-109: PgRecordStore against a live PostgreSQL (see the file header).
+[[test]]
+name = "pg_store_live"
+required-features = ["postgres", "permissions"]
+
 [[test]]
 name = "bulk_and_rpc"
 required-features = ["bulk"]
