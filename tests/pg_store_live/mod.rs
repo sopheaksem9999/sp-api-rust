@@ -4,8 +4,10 @@
 //! (the URL is never printed), loads the Laravel snapshot into it as the connecting user, creates
 //! the non-owner role `sp_store_test_role` (it owns nothing, so row-level security applies to it),
 //! grants it the tables and enables RLS with the crate's own `PgRlsInspector::enable_statements`.
-//! The store under test connects as that role, with a pool of ONE connection so every request
-//! reuses the same physical connection (the case the tenant statements must survive).
+//! The store under test connects as that role with a pool of four connections: a transaction
+//! holds one for its whole life, so a test with two open transactions needs more than one. A
+//! sequential test still reuses a pooled connection between requests, the case the tenant
+//! statements must survive.
 //!
 //! Setting `SP_API_TEST_PG_SNAPSHOT` to the path of a sanitized `pg_dump --schema-only`-style SQL
 //! file loads that file instead of `tests/fixtures/laravel_snapshot.sql`. The tests assert the
@@ -124,7 +126,7 @@ pub async fn fresh_database() -> LiveDb {
         .initialize(AssertSqlSafe(format!("SET search_path TO {schema}")))
         .initialize(AssertSqlSafe(format!("SET TimeZone TO '{SESSION_ZONE}'")))
         .initialize(AssertSqlSafe(format!("SET ROLE {ROLE}")));
-    config.max_connections = 1;
+    config.max_connections = 4;
     let connection = manager
         .connect(config)
         .expect("connect")

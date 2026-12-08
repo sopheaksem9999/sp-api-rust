@@ -900,7 +900,7 @@ impl RecordStore for InMemoryRecordStore {
 /// `(parent column, related column)` joining a parent row to its related rows, for the
 /// relation kinds a list include can load; other kinds are a 422 naming the relation.
 #[allow(clippy::result_large_err)]
-fn related_join_columns(relation: &RelationDef) -> Result<(&str, &str), SpApiError> {
+pub(crate) fn related_join_columns(relation: &RelationDef) -> Result<(&str, &str), SpApiError> {
     match relation.kind {
         RelationKind::BelongsTo => Ok((&relation.foreign_key, &relation.owner_key)),
         RelationKind::HasMany | RelationKind::MorphHasMany => {

@@ -29,12 +29,16 @@ use laravel::db::sqlx::{AssertSqlSafe, Postgres, Row};
 use laravel::db::{Connection, Transaction};
 use serde_json::{Map, Value};
 
-use crate::crud::service::{RecordStore, StoreFuture, StoreListPage};
+use crate::crud::service::{RecordStore, StoreFuture, StoreListPage, related_join_columns};
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::helpers::PaginatedQueryPlan;
 use crate::http::middleware::pg_tenant::{PgTenantContextMode, tenant_context_statement};
+use crate::query::catalog::DbDialect;
 use crate::query::compiler::BindValue;
-use crate::schema::{ColumnType, IdType, RelationDef, TableSchema};
+use crate::query::cursor::{CursorPaginator, json_to_bind};
+use crate::query::relations::RelationLoader;
+use crate::query::select::SelectTree;
+use crate::schema::{ColumnType, IdType, RelationDef, RelationKind, TableSchema};
 
 /// The statement that renders every `timestamptz` of the transaction in UTC.
 const UTC_STATEMENT: &str = "SELECT set_config('TimeZone', 'UTC', true)";
@@ -264,22 +268,38 @@ impl Predicate {
     }
 }
 
-/// `SELECT <row as jsonb> AS record FROM <table> t`.
-fn select_row(schema: &TableSchema) -> Result<String, SpApiError> {
-    let table = identifier(&schema.name, true)?;
+/// The row of `schema` as `jsonb`, read through `qualifier` (the alias or table name the
+/// statement's `FROM` gives it).
+fn row_expr(schema: &TableSchema, qualifier: &str) -> Result<String, SpApiError> {
     let mut decimals = Vec::new();
     for (name, column) in &schema.columns {
         if column.col_type == ColumnType::Decimal {
             let name = identifier(name, false)?;
-            decimals.push(format!("'{name}', t.{name}::text"));
+            decimals.push(format!("'{name}', {qualifier}.{name}::text"));
         }
     }
-    let row = if decimals.is_empty() {
-        "to_jsonb(t)".to_owned()
+    Ok(if decimals.is_empty() {
+        format!("to_jsonb({qualifier})")
     } else {
-        format!("to_jsonb(t) || jsonb_build_object({})", decimals.join(", "))
-    };
-    Ok(format!("SELECT {row} AS record FROM {table} t"))
+        format!(
+            "to_jsonb({qualifier}) || jsonb_build_object({})",
+            decimals.join(", ")
+        )
+    })
+}
+
+/// `SELECT <row as jsonb> AS record FROM <table> t`.
+fn select_row(schema: &TableSchema) -> Result<String, SpApiError> {
+    let table = identifier(&schema.name, true)?;
+    Ok(format!(
+        "SELECT {} AS record FROM {table} t",
+        row_expr(schema, "t")?
+    ))
+}
+
+/// The name a table's rows are referred to by in its own `FROM` (the part after any schema).
+fn bare_name(table: &str) -> &str {
+    table.rsplit_once('.').map_or(table, |(_, name)| name)
 }
 
 /// The tenant predicate of `schema` for `tenant_id`; `Ok(false)` when the tenant value cannot
@@ -515,22 +535,178 @@ impl RecordStore for PgRecordStore {
 
     fn list<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _schema: &'a TableSchema,
-        _plan: &'a PaginatedQueryPlan,
-        _tenant_id: Option<&'a str>,
+        tx: &'a mut Self::Tx,
+        schema: &'a TableSchema,
+        plan: &'a PaginatedQueryPlan,
+        tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, StoreListPage> {
-        Box::pin(async { Err(not_implemented("list")) })
+        Box::pin(async move {
+            let cursor = &plan.cursor_query;
+            let table = identifier(&schema.name, true)?;
+            let name = bare_name(table);
+            let row = row_expr(schema, name)?;
+
+            // The tenant scope of the store call, ANDed after the plan's own `WHERE` (which
+            // already carries the request filter, trashed mode, own-records scope and, when
+            // it was compiled with one, the tenant): `$n` continues after the plan's binds.
+            let scoped = |where_clause: Option<&crate::query::compiler::CompiledWhere>| {
+                let mut sql = where_clause.map(|w| w.sql.clone());
+                let mut binds = where_clause.map(|w| w.binds.clone()).unwrap_or_default();
+                let mut predicate = Predicate {
+                    clauses: Vec::new(),
+                    binds: Vec::new(),
+                };
+                let castable = tenant_predicate(schema, tenant_id, &mut predicate)?;
+                if castable && let Some(clause) = predicate.clauses.first() {
+                    // `tenant_predicate` numbered its single bind `$1`: renumber it.
+                    let placeholder = format!("${}", binds.len() + 1);
+                    let clause = clause.replacen("$1", &placeholder, 1).replacen("t.", "", 1);
+                    binds.extend(predicate.binds);
+                    sql = Some(match sql {
+                        Some(existing) => format!("({existing}) AND {clause}"),
+                        None => clause,
+                    });
+                }
+                Ok::<_, SpApiError>((castable, sql, binds))
+            };
+            let (castable, base_sql, base_binds) = scoped(plan.list_query.where_clause.as_ref())?;
+            if !castable {
+                // The tenant does not cast to the tenant column's type: it owns no row.
+                return Ok(StoreListPage {
+                    rows: Vec::new(),
+                    total: cursor.include_total.then_some(0),
+                    boundary_rows: None,
+                });
+            }
+            let (_, page_sql, page_binds) = scoped(plan.where_clause.as_ref())?;
+            let where_of = |sql: &Option<String>| {
+                sql.as_ref()
+                    .map_or_else(String::new, |sql| format!(" WHERE {sql}"))
+            };
+
+            let total = if cursor.include_total {
+                let sql = format!("SELECT count(*) AS n FROM {table}{}", where_of(&base_sql));
+                tx.apply_tenant(tenant_id).await?;
+                let rows = tx.rows(sql, base_binds.clone()).await?;
+                let n: i64 = rows
+                    .first()
+                    .ok_or_else(|| internal("The count returned no row."))?
+                    .try_get("n")
+                    .map_err(sqlx_error)?;
+                Some(u64::try_from(n).unwrap_or(0))
+            } else {
+                None
+            };
+
+            let boundary = CursorPaginator::compile_last_boundary(
+                cursor,
+                &plan.list_query.sort,
+                schema,
+                DbDialect::Postgres,
+                total,
+            )?;
+            let boundary_rows = match boundary {
+                Some(boundary) => {
+                    let sql = format!(
+                        "SELECT {row} AS record FROM {table}{} ORDER BY {} LIMIT {}",
+                        where_of(&base_sql),
+                        boundary.order_by,
+                        boundary.limit
+                    );
+                    Some(tx.records(tenant_id, sql, base_binds).await?)
+                }
+                None => None,
+            };
+
+            let sql = format!(
+                "SELECT {row} AS record FROM {table}{} ORDER BY {} LIMIT {}",
+                where_of(&page_sql),
+                plan.order_by,
+                plan.limit
+            );
+            let rows = tx.records(tenant_id, sql, page_binds).await?;
+            Ok(StoreListPage {
+                rows,
+                total,
+                boundary_rows,
+            })
+        })
     }
 
     fn load_related<'a>(
         &'a self,
-        _tx: &'a mut Self::Tx,
-        _relation: &'a RelationDef,
-        _target: &'a TableSchema,
-        _keys: &'a [Value],
-        _tenant_id: Option<&'a str>,
+        tx: &'a mut Self::Tx,
+        relation: &'a RelationDef,
+        target: &'a TableSchema,
+        keys: &'a [Value],
+        tenant_id: Option<&'a str>,
     ) -> StoreFuture<'a, Vec<Value>> {
-        Box::pin(async { Err(not_implemented("load_related")) })
+        Box::pin(async move {
+            // Same refusals as the in-memory store: only BelongsTo, HasMany and MorphHasMany.
+            related_join_columns(relation)?;
+            let mut parents = Vec::new();
+            for key in keys {
+                if !key.is_null() {
+                    parents.push(json_to_bind(key)?);
+                }
+            }
+            if parents.is_empty() {
+                return Ok(Vec::new());
+            }
+            let join_column = match relation.kind {
+                RelationKind::BelongsTo => &relation.owner_key,
+                _ => &relation.foreign_key,
+            };
+            let join_cast = target
+                .columns
+                .get(join_column)
+                .and_then(|c| cast_for(c.col_type));
+            if let Some(tenant) = tenant_id
+                && target.tenant_column.is_some()
+                && !castable(
+                    target
+                        .tenant_column
+                        .as_ref()
+                        .and_then(|c| target.columns.get(c))
+                        .and_then(|c| cast_for(c.col_type)),
+                    tenant,
+                )
+            {
+                return Ok(Vec::new());
+            }
+            // A parent key that cannot cast to the join column's type matches nothing.
+            parents.retain(|bind| match bind {
+                BindValue::String(text) => castable(join_cast, text),
+                _ => true,
+            });
+            if parents.is_empty() {
+                return Ok(Vec::new());
+            }
+            let compiled = RelationLoader::compile_batch_query_scoped(
+                relation,
+                target,
+                &SelectTree::default(),
+                &parents,
+                DbDialect::Postgres,
+                tenant_id,
+                None,
+            )?;
+            let mut sql = compiled.sql;
+            let mut binds = compiled.binds;
+            // The morph type, which the compiled batch query does not carry.
+            let mut outer = String::new();
+            if relation.kind == RelationKind::MorphHasMany
+                && let Some((column, value)) = &relation.morph_type
+            {
+                let column = identifier(column, false)?;
+                binds.push(BindValue::String(value.clone()));
+                outer = format!(" WHERE q.{column} = ${}", binds.len());
+            }
+            sql = format!(
+                "SELECT {} AS record FROM ({sql}) q{outer}",
+                row_expr(target, "q")?
+            );
+            tx.records(tenant_id, sql, binds).await
+        })
     }
 }
