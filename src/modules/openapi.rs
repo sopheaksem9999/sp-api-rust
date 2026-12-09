@@ -1507,14 +1507,10 @@ Unknown payload fields answer `422`. `If-Match` guards tables with a version col
                     .is_some_and(|fields| !fields.is_empty());
                 json!({ "required": required, "content": Self::json_content(schema) })
             });
-            let query_params = if method == "get" {
-                function
-                    .query_schema_value()
-                    .map(schema_to_query_parameters)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let query_params = function
+                .query_schema_value()
+                .map(schema_to_query_parameters)
+                .unwrap_or_default();
             let id_base = format!("{id_prefix}{}{}", pascal(name), pascal(&method));
             let before = self
                 .paths
