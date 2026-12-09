@@ -34,7 +34,10 @@ async fn tables_are_read_from_the_database_and_rendered(_app: Application) {
 
     let names: Vec<&str> = plan.schemas.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["customers", "orders"], "package tables are ignored");
-    assert_eq!(plan.skipped, [("order_tags".to_owned(), "composite primary key".to_owned())]);
+    assert_eq!(
+        plan.skipped,
+        [("order_tags".to_owned(), "composite primary key".to_owned())]
+    );
 
     let orders = plan.schemas.iter().find(|s| s.name == "orders").unwrap();
     assert!(orders.soft_deletes);
