@@ -511,6 +511,17 @@ impl RpcRegistry {
         self
     }
 
+    /// Every registered function as `(table, name, function)`; `table` is `None` for a global one.
+    pub fn functions(&self) -> impl Iterator<Item = (Option<&str>, &str, &RpcFunction)> {
+        let global = self.global.iter().map(|(n, f)| (None, n.as_str(), f));
+        let tables = self.tables.iter().flat_map(|(t, entries)| {
+            entries
+                .iter()
+                .map(move |(n, f)| (Some(t.as_str()), n.as_str(), f))
+        });
+        global.chain(tables)
+    }
+
     pub fn global_names(&self) -> impl Iterator<Item = &str> {
         self.global.iter().map(|(name, _)| name.as_str())
     }

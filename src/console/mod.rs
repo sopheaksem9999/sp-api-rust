@@ -21,7 +21,9 @@ use laravel::container::Inject;
 use crate::auth::rls::PgRlsInspector;
 use crate::cache::QueryCacheService;
 use crate::config::{SpPgsqlConfig, SpRecordConfig};
+use crate::modules::rpc::RpcRegistry;
 use crate::schema::TableRegistry;
+use crate::schema::schema_type::schema_problems;
 
 /// The configuration the commands read, captured when the provider registers.
 #[derive(Debug, Clone)]
@@ -197,6 +199,31 @@ fn is_plain_remote_http(scheme: &str, host: &str) -> bool {
     !host
         .parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Lints the query / payload / response schemas of every registered function (PHP
+/// `schemaProblems`, reported as warnings). A schema built with `SchemaType` is already checked.
+pub fn validate_function_schemas(rpc: &RpcRegistry) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut checked = 0;
+    for (table, name, function) in rpc.functions() {
+        let scope = table.map_or_else(|| name.to_owned(), |t| format!("{t}/{name}"));
+        for (kind, schema) in [
+            ("querySchema", function.query_schema_value()),
+            ("payloadSchema", function.payload_schema_value()),
+            ("responseSchema", function.response_schema_value()),
+        ] {
+            let Some(schema) = schema else { continue };
+            checked += 1;
+            for problem in schema_problems(&format!("{scope}.{kind}"), schema) {
+                push(&mut out, Level::Warning, problem);
+            }
+        }
+    }
+    if checked > 0 && out.is_empty() {
+        push(&mut out, Level::Ok, "Function schemas are well formed.");
+    }
+    out
 }
 
 /// Checks the configuration and the registered tables. Findings name settings and tables,
@@ -410,10 +437,12 @@ impl Validate {
         console: &mut Console,
         registry: Inject<TableRegistry>,
         settings: Inject<ConsoleSettings>,
+        rpc: Inject<RpcRegistry>,
     ) -> laravel::Result<u8> {
         let _ = self.fix;
         console.info("Validating the sp-api-rust setup...");
-        let findings = validate(&registry, &settings);
+        let mut findings = validate(&registry, &settings);
+        findings.extend(validate_function_schemas(&rpc));
         let mut errors = 0;
         for f in &findings {
             match f.level {
@@ -979,5 +1008,51 @@ mod webhook_cleanup {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod function_schema_tests {
+    use super::*;
+    use crate::modules::rpc::RpcFunction;
+    use serde_json::{Value, json};
+
+    fn function() -> RpcFunction {
+        RpcFunction::new(|_| async { Ok(Value::Null) })
+    }
+
+    #[test]
+    fn malformed_function_schemas_are_warnings_and_good_ones_are_ok() {
+        let mut rpc = RpcRegistry::default();
+        rpc.register_global(
+            "good",
+            function().payload_schema(
+                json!({ "properties": { "a": { "type": "string" } }, "required": ["a"] }),
+            ),
+        );
+        let findings = validate_function_schemas(&rpc);
+        assert!(matches!(
+            findings[..],
+            [Finding {
+                level: Level::Ok,
+                ..
+            }]
+        ));
+
+        rpc.register_table(
+            "products",
+            "stats",
+            function().query_schema(
+                json!({ "properties": { "a": { "type": "strng" } }, "required": ["z"] }),
+            ),
+        );
+        let findings = validate_function_schemas(&rpc);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|f| matches!(f.level, Level::Warning)));
+        assert!(
+            findings[0]
+                .message
+                .starts_with("products/stats.querySchema")
+        );
     }
 }

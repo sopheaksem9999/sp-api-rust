@@ -1,3 +1,5 @@
+pub mod schema_type;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{HttpErrorCode, SpApiError};
