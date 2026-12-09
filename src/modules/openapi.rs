@@ -1481,17 +1481,40 @@ Unknown payload fields answer `422`. `If-Match` guards tables with a version col
         }
         for method in methods {
             let mut responses = Map::new();
-            responses.insert("200".into(), json!({
-                "description": "The function's result in `data`.",
-                "headers": { "X-Request-ID": header_ref("XRequestId") },
-                "content": Self::json_content(Self::envelope(json!({}), schema_ref("ResponseMeta"))),
-            }));
+            let ok_schema = function
+                .response_schema_value()
+                .cloned()
+                .unwrap_or_else(|| Self::envelope(json!({}), schema_ref("ResponseMeta")));
+            responses.insert(
+                "200".into(),
+                json!({
+                    "description": "The function's result in `data`.",
+                    "headers": { "X-Request-ID": header_ref("XRequestId") },
+                    "content": Self::json_content(ok_schema),
+                }),
+            );
             let mut errors = vec![("405", "MethodNotAllowed"), ("404", "NotFound")];
             errors.sort_unstable();
             responses.extend(Self::error_responses(&auth, true, &errors));
             let body = matches!(method.as_str(), "post" | "put" | "patch").then(|| {
-                json!({ "required": false, "content": Self::json_content(json!({ "type": "object" })) })
+                let schema = function
+                    .payload_schema_value()
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object" }));
+                let required = schema
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|fields| !fields.is_empty());
+                json!({ "required": required, "content": Self::json_content(schema) })
             });
+            let query_params = if method == "get" {
+                function
+                    .query_schema_value()
+                    .map(schema_to_query_parameters)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let id_base = format!("{id_prefix}{}{}", pascal(name), pascal(&method));
             let before = self
                 .paths
@@ -1509,7 +1532,7 @@ Unknown payload fields answer `422`. `If-Match` guards tables with a version col
                 &auth,
                 responses,
                 body,
-                Vec::new(),
+                query_params,
             );
             self.add_operation(path, &method, op);
         }
@@ -1656,6 +1679,40 @@ fn lower_first(text: &str) -> String {
         Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
         None => String::new(),
     }
+}
+
+/// PHP `schemaToQueryParameters`: one query parameter per schema property.
+fn schema_to_query_parameters(schema: &Value) -> Vec<Value> {
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    properties
+        .iter()
+        .map(|(name, prop)| {
+            let mut prop = prop.clone();
+            let description = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(object) = prop.as_object_mut() {
+                object.remove("description");
+                object.remove("required");
+            }
+            json!({
+                "name": name,
+                "in": "query",
+                "required": required.contains(&name.as_str()),
+                "description": description,
+                "schema": prop,
+            })
+        })
+        .collect()
 }
 
 fn path_param(name: &str) -> Value {
