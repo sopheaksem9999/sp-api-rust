@@ -266,6 +266,9 @@ pub struct RpcFunction {
     public: bool,
     pms_name: Vec<String>,
     description: Option<String>,
+    payload_schema: Option<Value>,
+    query_schema: Option<Value>,
+    response_schema: Option<Value>,
 }
 
 impl RpcFunction {
@@ -285,6 +288,9 @@ impl RpcFunction {
             public: false,
             pms_name: Vec::new(),
             description: None,
+            payload_schema: None,
+            query_schema: None,
+            response_schema: None,
         }
     }
 
@@ -376,6 +382,41 @@ impl RpcFunction {
         self
     }
 
+    /// Documents the request body as a JSON Schema object (PHP `RecordFunctionType::payloadSchema`), for example
+    /// `json!({ "properties": { "email": { "type": "string", "description": "Email address" } }, "required": ["email"] })`.
+    /// `type: object` is added when missing. It only describes the body (OpenAPI); the handler still validates its input.
+    pub fn payload_schema(mut self, schema: Value) -> Self {
+        self.payload_schema = Some(with_object_type(schema));
+        self
+    }
+
+    pub fn payload_schema_value(&self) -> Option<&Value> {
+        self.payload_schema.as_ref()
+    }
+
+    /// Documents the query string of a `GET` as a JSON Schema object (PHP `RecordFunctionType::querySchema`):
+    /// each property becomes an OpenAPI query parameter, `required` marks the mandatory ones.
+    /// `type: object` is added when missing. Documentation only; the handler still validates its input.
+    pub fn query_schema(mut self, schema: Value) -> Self {
+        self.query_schema = Some(with_object_type(schema));
+        self
+    }
+
+    pub fn query_schema_value(&self) -> Option<&Value> {
+        self.query_schema.as_ref()
+    }
+
+    /// Documents the successful response as a JSON Schema (PHP `RecordFunctionType::responseSchema`).
+    /// Like PHP it replaces the whole documented `200` body schema. Documentation only.
+    pub fn response_schema(mut self, schema: Value) -> Self {
+        self.response_schema = Some(schema);
+        self
+    }
+
+    pub fn response_schema_value(&self) -> Option<&Value> {
+        self.response_schema.as_ref()
+    }
+
     pub fn allowed_methods(&self) -> &[Method] {
         &self.methods
     }
@@ -410,6 +451,15 @@ impl RpcFunction {
         };
         self.methods.iter().any(|m| m == method)
     }
+}
+
+fn with_object_type(mut schema: Value) -> Value {
+    if let Some(object) = schema.as_object_mut() {
+        object
+            .entry("type")
+            .or_insert_with(|| Value::String("object".into()));
+    }
+    schema
 }
 
 impl fmt::Debug for RpcFunction {

@@ -642,7 +642,12 @@ async fn functions_are_documented_with_their_methods_auth_and_paths() {
             );
             reg.register_global_fn(
                 "reports/{year}",
-                RpcFunction::new(|_| async { Ok(json!({})) }).pms_name(["view:report"]),
+                RpcFunction::new(|_| async { Ok(json!({})) })
+                    .pms_name(["view:report"])
+                    .payload_schema(json!({
+                        "properties": { "format": { "type": "string", "description": "pdf or csv" } },
+                        "required": ["format"],
+                    })),
             );
             reg.register_table_fn(
                 "products",
@@ -665,9 +670,63 @@ async fn functions_are_documented_with_their_methods_auth_and_paths() {
     let report = &doc["paths"]["/api/v1/rpc/reports/{year}"]["post"];
     assert_eq!(report["x-sp-auth"]["permissions"], json!(["view:report"]));
     assert!(report["responses"].get("403").is_some());
+    let body = &report["requestBody"];
+    assert_eq!(
+        body["required"], true,
+        "a required field makes the body required"
+    );
+    let schema = &body["content"]["application/json"]["schema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["properties"]["format"]["description"], "pdf or csv");
     assert!(doc["paths"]["/api/v1/products/rpc/stats"]["get"].is_object());
     assert!(doc["paths"]["/api/v1/products/{id}/rpc/stats"]["get"].is_object());
     assert!(doc["tags"].to_string().contains("RPC - Reports"));
+}
+
+#[cfg(feature = "openapi")]
+#[laravel::test]
+async fn function_query_and_response_schemas_are_documented_like_php() {
+    let app = build_app(
+        |reg| {
+            reg.register_table(products());
+            reg.register_global_fn(
+                "reports/summary",
+                RpcFunction::new(|_| async { Ok(json!({})) })
+                    .methods([laravel::axum::http::Method::GET])
+                    .query_schema(json!({
+                        "properties": {
+                            "year": { "type": "integer", "description": "Report year" },
+                            "format": { "type": "string" },
+                        },
+                        "required": ["year"],
+                    }))
+                    .response_schema(json!({
+                        "type": "object",
+                        "properties": { "total": { "type": "number" } },
+                    })),
+            );
+        },
+        |_| {},
+    );
+    let doc = fetch_spec(&app).await;
+    assert_valid_openapi(&doc);
+    let get = &doc["paths"]["/api/v1/rpc/reports/summary"]["get"];
+    let params = get["parameters"].as_array().expect("query parameters");
+    let year = params
+        .iter()
+        .find(|p| p["name"] == "year")
+        .expect("year param");
+    assert_eq!(year["in"], "query");
+    assert_eq!(year["required"], true);
+    assert_eq!(year["description"], "Report year");
+    assert_eq!(year["schema"], json!({ "type": "integer" }));
+    let format = params
+        .iter()
+        .find(|p| p["name"] == "format")
+        .expect("format param");
+    assert_eq!(format["required"], false);
+    let ok = &get["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(ok["properties"]["total"]["type"], "number");
 }
 
 // ---------------------------------------------------------------------------
