@@ -21,34 +21,41 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .map(|r| r.tenant_column.clone());
 
     let t = tenant.clone();
-    tx.schema()
-        .create("sp_webhook_endpoints", move |table| {
-            table.uuid("id").primary();
-            if let Some(tenant) = &t {
-                table.string(tenant.as_str()).length(191).nullable().index();
-            }
-            table.string("name");
-            table.string("url");
-            table.string("secret");
-            table.boolean("is_active").default(true);
-            table.timestamps();
-        })
-        .await?;
+    if !tx.schema().has_table("sp_webhook_endpoints").await? {
+        tx.schema()
+            .create("sp_webhook_endpoints", move |table| {
+                table.uuid("id").primary();
+                if let Some(tenant) = &t {
+                    table.string(tenant.as_str()).length(191).nullable().index();
+                }
+                table.string("name");
+                table.string("url");
+                table.string("secret");
+                table.boolean("is_active").default(true);
+                table.timestamps();
+            })
+            .await?;
+    }
 
     let t = tenant.clone();
-    tx.schema()
-        .create("sp_webhook_subscriptions", move |table| {
-            table.uuid("id").primary();
-            if let Some(tenant) = &t {
-                table.string(tenant.as_str()).length(191).nullable().index();
-            }
-            table.uuid("endpoint_id").index();
-            table.string("table_name").index();
-            table.string("event").index();
-            table.timestamps();
-        })
-        .await?;
+    if !tx.schema().has_table("sp_webhook_subscriptions").await? {
+        tx.schema()
+            .create("sp_webhook_subscriptions", move |table| {
+                table.uuid("id").primary();
+                if let Some(tenant) = &t {
+                    table.string(tenant.as_str()).length(191).nullable().index();
+                }
+                table.uuid("endpoint_id").index();
+                table.string("table_name").index();
+                table.string("event").index();
+                table.timestamps();
+            })
+            .await?;
+    }
 
+    if tx.schema().has_table("sp_webhook_deliveries").await? {
+        return Ok(());
+    }
     tx.schema()
         .create("sp_webhook_deliveries", move |table| {
             table.uuid("id").primary();

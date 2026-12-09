@@ -78,98 +78,109 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     let layout = Layout::from_config();
 
     let l = layout.clone();
-    tx.schema()
-        .create("sp_permissions", move |table| {
-            l.primary(table);
-            table.string("name").length(INDEX_SAFE_LENGTH);
-            table.string("group").nullable();
-            table.string("guard_name");
-            table.text("description").nullable();
-            table.timestamps();
+    if !tx.schema().has_table("sp_permissions").await? {
+        tx.schema()
+            .create("sp_permissions", move |table| {
+                l.primary(table);
+                table.string("name").length(INDEX_SAFE_LENGTH);
+                table.string("group").nullable();
+                table.string("guard_name");
+                table.text("description").nullable();
+                table.timestamps();
 
-            table.unique(["name"]);
-            table.index(["group"]);
-            table.index(["guard_name", "name"]);
-        })
-        .await?;
+                table.unique(["name"]);
+                table.index(["group"]);
+                table.index(["guard_name", "name"]);
+            })
+            .await?;
+    }
 
     let l = layout.clone();
-    tx.schema()
-        .create("sp_roles", move |table| {
-            l.primary(table);
-            if let Some(tenant) = &l.tenant {
+    if !tx.schema().has_table("sp_roles").await? {
+        tx.schema()
+            .create("sp_roles", move |table| {
+                l.primary(table);
+                if let Some(tenant) = &l.tenant {
+                    table
+                        .string(tenant.as_str())
+                        .length(INDEX_SAFE_LENGTH)
+                        .nullable();
+                    table
+                        .unique(["key".to_owned(), tenant.clone()])
+                        .name("sp_roles_key_tenant_unique");
+                } else {
+                    table.unique(["key"]).name("sp_roles_key_unique");
+                }
+                table.string("name");
+                table.string("key").length(INDEX_SAFE_LENGTH).nullable();
+                table.string("guard_name");
+                table.text("description").nullable();
+                table.boolean("is_system").nullable().default(false);
+                table.boolean("is_master").nullable().default(false);
+                table.boolean("is_default").nullable().default(false);
+                table.timestamps();
+
+                table.index(["guard_name", "name"]);
+                table.index(["name"]);
+                table.index(["is_default"]);
+            })
+            .await?;
+    }
+
+    let l = layout.clone();
+    if !tx.schema().has_table("sp_role_permissions").await? {
+        tx.schema()
+            .create("sp_role_permissions", move |table| {
+                l.primary(table);
+                l.foreign(table, "role_id");
+                l.foreign(table, "permission_id");
+                l.tenant_column(table);
+                table.timestamps();
+
                 table
-                    .string(tenant.as_str())
-                    .length(INDEX_SAFE_LENGTH)
-                    .nullable();
+                    .unique(l.with_tenant(&["role_id", "permission_id"]))
+                    .name("sp_role_permissions_unique");
                 table
-                    .unique(["key".to_owned(), tenant.clone()])
-                    .name("sp_roles_key_tenant_unique");
-            } else {
-                table.unique(["key"]).name("sp_roles_key_unique");
-            }
-            table.string("name");
-            table.string("key").length(INDEX_SAFE_LENGTH).nullable();
-            table.string("guard_name");
-            table.text("description").nullable();
-            table.boolean("is_system").nullable().default(false);
-            table.boolean("is_master").nullable().default(false);
-            table.boolean("is_default").nullable().default(false);
-            table.timestamps();
-
-            table.index(["guard_name", "name"]);
-            table.index(["name"]);
-            table.index(["is_default"]);
-        })
-        .await?;
+                    .foreign(["role_id"])
+                    .references("sp_roles", ["id"])
+                    .cascade_on_delete();
+                table
+                    .foreign(["permission_id"])
+                    .references("sp_permissions", ["id"])
+                    .cascade_on_delete();
+            })
+            .await?;
+    }
 
     let l = layout.clone();
-    tx.schema()
-        .create("sp_role_permissions", move |table| {
-            l.primary(table);
-            l.foreign(table, "role_id");
-            l.foreign(table, "permission_id");
-            l.tenant_column(table);
-            table.timestamps();
+    if !tx.schema().has_table("sp_model_has_roles").await? {
+        tx.schema()
+            .create("sp_model_has_roles", move |table| {
+                l.primary(table);
+                table.string("model_type").length(INDEX_SAFE_LENGTH);
+                // A string: it holds an integer or a uuid key of the host's user model.
+                table.string("model_id").length(INDEX_SAFE_LENGTH);
+                l.foreign(table, "role_id");
+                l.tenant_column(table);
+                table.timestamps();
 
-            table
-                .unique(l.with_tenant(&["role_id", "permission_id"]))
-                .name("sp_role_permissions_unique");
-            table
-                .foreign(["role_id"])
-                .references("sp_roles", ["id"])
-                .cascade_on_delete();
-            table
-                .foreign(["permission_id"])
-                .references("sp_permissions", ["id"])
-                .cascade_on_delete();
-        })
-        .await?;
-
-    let l = layout.clone();
-    tx.schema()
-        .create("sp_model_has_roles", move |table| {
-            l.primary(table);
-            table.string("model_type").length(INDEX_SAFE_LENGTH);
-            // A string: it holds an integer or a uuid key of the host's user model.
-            table.string("model_id").length(INDEX_SAFE_LENGTH);
-            l.foreign(table, "role_id");
-            l.tenant_column(table);
-            table.timestamps();
-
-            table.index(["model_type", "model_id"]);
-            table.index(["role_id"]);
-            table
-                .unique(l.with_tenant(&["model_type", "model_id", "role_id"]))
-                .name("sp_model_has_roles_unique");
-            table
-                .foreign(["role_id"])
-                .references("sp_roles", ["id"])
-                .cascade_on_delete();
-        })
-        .await?;
+                table.index(["model_type", "model_id"]);
+                table.index(["role_id"]);
+                table
+                    .unique(l.with_tenant(&["model_type", "model_id", "role_id"]))
+                    .name("sp_model_has_roles_unique");
+                table
+                    .foreign(["role_id"])
+                    .references("sp_roles", ["id"])
+                    .cascade_on_delete();
+            })
+            .await?;
+    }
 
     let l = layout;
+    if tx.schema().has_table("sp_model_permissions").await? {
+        return Ok(());
+    }
     tx.schema()
         .create("sp_model_permissions", move |table| {
             l.primary(table);

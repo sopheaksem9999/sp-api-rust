@@ -26,49 +26,56 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .map(|r| r.tenant_column.clone());
 
     let t = tenant.clone();
-    tx.schema()
-        .create("sp_attachment_folders", move |table| {
-            table.uuid("id").primary();
-            if let Some(tenant) = &t {
-                table.string(tenant.as_str()).length(191).nullable().index();
-            }
-            table.string("name");
-            table.string("parent_id").nullable().index();
-            table.string("scope").default("internal");
-            // private, public, temp_private, temp_public
-            table.string("visibility").default("private");
-            table.string("owner_type").nullable();
-            table.string("owner_id").nullable();
-            table.json("metadata").nullable();
-            table.timestamps();
-        })
-        .await?;
+    if !tx.schema().has_table("sp_attachment_folders").await? {
+        tx.schema()
+            .create("sp_attachment_folders", move |table| {
+                table.uuid("id").primary();
+                if let Some(tenant) = &t {
+                    table.string(tenant.as_str()).length(191).nullable().index();
+                }
+                table.string("name");
+                table.string("parent_id").nullable().index();
+                table.string("scope").default("internal");
+                // private, public, temp_private, temp_public
+                table.string("visibility").default("private");
+                table.string("owner_type").nullable();
+                table.string("owner_id").nullable();
+                table.json("metadata").nullable();
+                table.timestamps();
+            })
+            .await?;
+    }
 
     let t = tenant.clone();
-    tx.schema()
-        .create("sp_attachments", move |table| {
-            table.uuid("id").primary();
-            if let Some(tenant) = &t {
-                table.string(tenant.as_str()).length(191).nullable().index();
-            }
-            table.string("folder_id").nullable().index();
-            table.string("title").nullable();
-            table.text("caption").nullable();
-            table.string("disk");
-            table.string("path");
-            table.string("filename");
-            table.string("mime_type");
-            table.big_integer("size");
-            // private, public, temp_private, temp_public
-            table.string("visibility").default("private").index();
-            table.timestamp("temp_timeout").nullable().index();
-            table.string("created_by").nullable().index();
-            table.timestamps();
-            // One row per stored object: two rows can never share (and delete) one file.
-            table.unique(["disk", "path"]);
-        })
-        .await?;
+    if !tx.schema().has_table("sp_attachments").await? {
+        tx.schema()
+            .create("sp_attachments", move |table| {
+                table.uuid("id").primary();
+                if let Some(tenant) = &t {
+                    table.string(tenant.as_str()).length(191).nullable().index();
+                }
+                table.string("folder_id").nullable().index();
+                table.string("title").nullable();
+                table.text("caption").nullable();
+                table.string("disk");
+                table.string("path");
+                table.string("filename");
+                table.string("mime_type");
+                table.big_integer("size");
+                // private, public, temp_private, temp_public
+                table.string("visibility").default("private").index();
+                table.timestamp("temp_timeout").nullable().index();
+                table.string("created_by").nullable().index();
+                table.timestamps();
+                // One row per stored object: two rows can never share (and delete) one file.
+                table.unique(["disk", "path"]);
+            })
+            .await?;
+    }
 
+    if tx.schema().has_table("sp_attachment_links").await? {
+        return Ok(());
+    }
     tx.schema()
         .create("sp_attachment_links", move |table| {
             table.id();

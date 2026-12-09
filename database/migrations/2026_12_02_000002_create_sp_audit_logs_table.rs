@@ -28,6 +28,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .get::<SpAuditConfig>()
         .map_or_else(|| "sp_audit_logs".to_owned(), |a| a.table.clone());
 
+    if tx.schema().has_table(table_name.as_str()).await? {
+        return Ok(());
+    }
     tx.schema()
         .create(table_name.as_str(), move |table| {
             if uuid {
