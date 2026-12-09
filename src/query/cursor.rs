@@ -630,7 +630,19 @@ fn parse_direction(params: &[(&str, &str)]) -> Result<CursorDirection, SpApiErro
 #[allow(clippy::result_large_err)]
 fn parse_per_page(params: &[(&str, &str)], opts: &CursorOptions) -> Result<u32, SpApiError> {
     let Some(raw) = find_last_non_empty(params, "per_page") else {
-        return Ok(opts.default_per_page);
+        // PHP `limit`: the most rows one unpaginated list returns, capped by the server. Here it
+        // is the page size when `per_page` is absent, capped at `per_page_max`.
+        return match find_last_non_empty(params, "limit") {
+            None => Ok(opts.default_per_page),
+            Some(raw) => {
+                let limit = raw.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                    invalid_request(format!(
+                        "Invalid limit `{raw}`; expected a positive integer"
+                    ))
+                })?;
+                Ok(limit.min(opts.per_page_max))
+            }
+        };
     };
 
     let parsed = raw.parse::<u32>().map_err(|_| {
