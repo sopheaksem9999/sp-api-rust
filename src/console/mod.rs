@@ -9,11 +9,15 @@
 //! `clean-webhook-deliveries`. The
 //! `clean-temp-attachments` and `export-*` commands live next to their modules.
 //!
+//! `generate-tables` reads the database and prints `TableSchema` source (PHP `generate-all-configs`).
+//!
 //! Not ported (a Rust crate has nothing to generate or migrate): `make:*` code generators,
-//! `generate-record-tables-from-database`, `sync-record-columns`, `migrate-from-legacy`,
+//! `sync-record-columns`, `migrate-from-legacy`,
 //! and the host-specific `agent` / `boost` installers. `mcp` (stdio server) lives in `modules::mcp::stdio`; `agent` / `boost` are not ported.
 
 #![allow(clippy::result_large_err)]
+
+pub mod generate_tables;
 
 use laravel::console::{Console, clap};
 use laravel::container::Inject;
@@ -1054,5 +1058,81 @@ mod function_schema_tests {
                 .message
                 .starts_with("products/stats.querySchema")
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// generate-tables
+// ---------------------------------------------------------------------------
+
+/// Generate `TableSchema` source from the database (PHP `generate-all-configs`).
+#[derive(clap::Parser)]
+#[command(name = "sp-api:generate-tables")]
+pub(crate) struct GenerateTables {
+    /// Connection name (default: the application's default connection).
+    #[arg(long)]
+    connection: Option<String>,
+    /// Limit to these tables (repeatable).
+    #[arg(long = "table")]
+    tables: Vec<String>,
+    /// Write the source to this file instead of printing it.
+    #[arg(long)]
+    output: Option<String>,
+    /// Overwrite `--output` when it already exists.
+    #[arg(long)]
+    force: bool,
+}
+
+#[laravel::console::command]
+impl GenerateTables {
+    async fn handle(
+        self,
+        console: &mut Console,
+        registry: Inject<TableRegistry>,
+        settings: Inject<ConsoleSettings>,
+    ) -> laravel::Result<u8> {
+        let connection = match &self.connection {
+            Some(name) => laravel::db::connection(name),
+            None => laravel::db::default_connection(),
+        };
+        let Ok(connection) = connection else {
+            console.error("The database connection could not be resolved.");
+            return Ok(1);
+        };
+        if let Some(path) = &self.output
+            && !self.force
+            && std::path::Path::new(path).exists()
+        {
+            console.error(format!(
+                "{path} already exists; pass --force to overwrite it."
+            ));
+            return Ok(1);
+        }
+        let Ok(tables) = generate_tables::introspect(&connection).await else {
+            console.error("The database schema could not be read.");
+            return Ok(1);
+        };
+        let registered = registry.tables().map(|t| t.name.clone()).collect();
+        let tenant = settings.record.tenant_column.clone();
+        let plan = generate_tables::plan(&tables, &registered, &self.tables, &tenant);
+        for (table, reason) in &plan.skipped {
+            console.warn(format!("Skipping `{table}`: {reason}."));
+        }
+        if plan.schemas.is_empty() {
+            console.warn("No new tables to generate.");
+            return Ok(0);
+        }
+        let source = generate_tables::render(&plan.schemas, &tenant);
+        match &self.output {
+            Some(path) => {
+                if std::fs::write(path, source).is_err() {
+                    console.error(format!("Could not write {path}."));
+                    return Ok(1);
+                }
+                console.info(format!("Wrote {} table(s) to {path}.", plan.schemas.len()));
+            }
+            None => console.line(source),
+        }
+        Ok(0)
     }
 }
