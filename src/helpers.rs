@@ -28,6 +28,9 @@ const RESERVED_QUERY_KEYS: &[&str] = &[
     "direction",
     "cursor_column",
     "per_page",
+    "limit",
+    "with_trashed",
+    "only_trashed",
     "total",
     "skip_total",
     "add_total",
@@ -130,6 +133,8 @@ pub fn apply_request_filters_scoped(
     let mut order_param: Option<&str> = None;
     let mut distinct_param: Option<&str> = None;
     let mut trashed_param: Option<&str> = None;
+    let mut with_trashed = false;
+    let mut only_trashed = false;
     let mut aggregate_param: Option<&str> = None;
     let mut group_by_param: Option<&str> = None;
     let mut filter_params: Vec<(&str, &str)> = Vec::new();
@@ -145,6 +150,9 @@ pub fn apply_request_filters_scoped(
             "order" => order_param = Some(value),
             "distinct" => distinct_param = Some(value),
             "trashed" => trashed_param = Some(value),
+            // PHP's flags, which `@sokpheak/sp-laravel-api` sends for `trashed: 'with' | 'only'`.
+            "with_trashed" => with_trashed = boolean_like(value).unwrap_or(false),
+            "only_trashed" => only_trashed = boolean_like(value).unwrap_or(false),
             "aggregate" => aggregate_param = Some(value),
             "group_by" => group_by_param = Some(value),
             // `total` is the count flag only when boolean-like (PHP parity); otherwise it is
@@ -155,6 +163,16 @@ pub fn apply_request_filters_scoped(
             k if RESERVED_QUERY_KEYS.contains(&k) => {}
             _ => filter_params.push((raw_key, value)),
         }
+    }
+
+    if trashed_param.is_none() {
+        trashed_param = if only_trashed {
+            Some("only")
+        } else if with_trashed {
+            Some("with")
+        } else {
+            None
+        };
     }
 
     let select = SelectParser::parse(select_param, with_param, max_depth)?;
