@@ -2,7 +2,7 @@
 //! `sp_permissions` / `sp_audit_logs` / `sp_webhooks` / `sp_attachments` tables were already
 //! created by the PHP `sp-laravel-api` package.
 
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::foundation::Application;
 use laravel::testing::prelude::*;
 use sp_api_rust::SpApiRustServiceProvider;

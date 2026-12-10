@@ -15,7 +15,7 @@
 mod harness;
 
 use harness::{UUID_A, UUID_B, fresh_database};
-use laravel::db::sqlx::Row;
+use laravel::db::AssertSqlSafe;
 use serde_json::{Map, Value, json};
 use sp_api_rust::crud::pg_store::PgRecordStore;
 use sp_api_rust::crud::service::{InMemoryRecordStore, RecordStore};
@@ -39,34 +39,54 @@ async fn fixture_loads_and_role_sees_only_its_tenant() {
     let db = fresh_database().await;
 
     // The role must be subject to row-level security.
-    let mut role = db.role_conn().await;
-    let superuser: bool =
-        laravel::db::sqlx::query("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-            .fetch_one(&mut role)
-            .await
-            .unwrap()
-            .get("rolsuper");
+    let role = db.role_conn().await;
+    let superuser: bool = role
+        .conn
+        .query(AssertSqlSafe(
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user".to_owned(),
+        ))
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("rolsuper")
+        .unwrap();
     assert!(
         !superuser,
         "the test role must not bypass row-level security"
     );
 
     // Two tenants of data, all visible while no tenant is set (RLS is defence in depth).
-    let all: i64 = laravel::db::sqlx::query("SELECT count(*) AS n FROM store_orders")
-        .fetch_one(&mut role)
+    let all: i64 = role
+        .conn
+        .query(AssertSqlSafe(
+            "SELECT count(*) AS n FROM store_orders".to_owned(),
+        ))
+        .select_one()
         .await
         .unwrap()
-        .get("n");
+        .unwrap()
+        .try_get("n")
+        .unwrap();
     assert_eq!(all, 6);
-    laravel::db::sqlx::query("SELECT set_config('app.tenant_id', '1', false)")
-        .execute(&mut role)
+    role.conn
+        .query(AssertSqlSafe(
+            "SELECT set_config('app.tenant_id', '1', false)".to_owned(),
+        ))
+        .statement()
         .await
         .unwrap();
-    let own: i64 = laravel::db::sqlx::query("SELECT count(*) AS n FROM store_orders")
-        .fetch_one(&mut role)
+    let own: i64 = role
+        .conn
+        .query(AssertSqlSafe(
+            "SELECT count(*) AS n FROM store_orders".to_owned(),
+        ))
+        .select_one()
         .await
         .unwrap()
-        .get("n");
+        .unwrap()
+        .try_get("n")
+        .unwrap();
     assert_eq!(own, 3, "tenant 1 owns three orders (one trashed)");
 }
 
@@ -388,9 +408,10 @@ async fn the_tenant_context_is_the_first_statement_and_timestamps_are_utc() {
 /// Eight more tenant 1 orders (ids 7..=14): tied and NULL `placed_at`, one more trashed, so the
 /// walks below cross several pages of three with ties on the cursor column.
 async fn add_tenant_one_orders(db: &harness::LiveDb) {
-    let mut conn = db.owner_conn().await;
-    laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(
-        "INSERT INTO store_orders (tenant_id, number, status, total, placed_at, created_by, version, deleted_at) VALUES
+    let conn = db.owner_conn().await;
+    conn.conn
+        .query(AssertSqlSafe(
+            "INSERT INTO store_orders (tenant_id, number, status, total, placed_at, created_by, version, deleted_at) VALUES
           (1, 'A-010', 'paid',  1.50, '2026-12-03 10:00:00+00', 7, 1, NULL),
           (1, 'A-011', 'paid',  2.00, '2026-12-03 10:00:00+00', 7, 1, NULL),
           (1, 'A-012', 'draft', 3.00, NULL,                     8, 1, NULL),
@@ -399,11 +420,11 @@ async fn add_tenant_one_orders(db: &harness::LiveDb) {
           (1, 'A-015', 'void',  6.00, '2026-12-09 23:59:59.999999+00', 7, 1, '2026-12-10 00:00:00+00'),
           (1, 'A-016', 'paid',  7.00, '2026-12-03 10:00:00.000001+00', 7, 1, NULL),
           (1, 'A-017', 'draft', 8.00, '2026-11-30 12:00:00+00', 7, 1, NULL)"
-            .to_owned(),
-    ))
-    .execute(&mut conn)
-    .await
-    .unwrap();
+                .to_owned(),
+        ))
+        .statement()
+        .await
+        .unwrap();
 }
 
 /// The same rows in an in-memory store (tenant ids as text, which is how it compares them).
@@ -752,15 +773,17 @@ async fn timestamp_text_form_is_pinned() {
 
 /// Columns of one row as the database prints them (`::text`), read as the owner (RLS bypassed).
 async fn raw(db: &harness::LiveDb, sql: &str) -> Vec<Vec<Option<String>>> {
-    let mut conn = db.owner_conn().await;
-    let rows = laravel::db::sqlx::query(laravel::db::sqlx::AssertSqlSafe(sql.to_owned()))
-        .fetch_all(&mut conn)
+    let conn = db.owner_conn().await;
+    let rows = conn
+        .conn
+        .query(AssertSqlSafe(sql.to_owned()))
+        .select()
         .await
         .unwrap();
     rows.iter()
         .map(|row| {
             (0..row.len())
-                .map(|i| row.get::<Option<String>, _>(i))
+                .map(|i| row.try_get::<Option<String>>(i).unwrap())
                 .collect()
         })
         .collect()
@@ -2104,16 +2127,17 @@ async fn cursor_walk_over_10k_rows_visits_each_row_once() {
     let db = fresh_database().await;
     {
         // 10 000 rows for tenant 1: every 7th trashed, ties on `status` (3 values).
-        let mut conn = db.owner_conn().await;
-        laravel::db::sqlx::raw_sql(laravel::db::sqlx::AssertSqlSafe(
-            "INSERT INTO store_orders (tenant_id, number, status, total, created_at, deleted_at) \
-             SELECT 1, 'G-' || g, (ARRAY['a','b','c'])[1 + g % 3], g, now(), \
-             CASE WHEN g % 7 = 0 THEN now() END FROM generate_series(1, 10000) g"
-                .to_owned(),
-        ))
-        .execute(&mut conn)
-        .await
-        .unwrap();
+        let conn = db.owner_conn().await;
+        conn.conn
+            .query(AssertSqlSafe(
+                "INSERT INTO store_orders (tenant_id, number, status, total, created_at, deleted_at) \
+                 SELECT 1, 'G-' || g, (ARRAY['a','b','c'])[1 + g % 3], g, now(), \
+                 CASE WHEN g % 7 = 0 THEN now() END FROM generate_series(1, 10000) g"
+                    .to_owned(),
+            ))
+            .statement()
+            .await
+            .unwrap();
     }
     let registry = db.registry();
     let orders = registry.get("store_orders").unwrap();

@@ -20,8 +20,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use laravel::config::database::{ConnectionConfig, Database as DatabaseConfig};
-use laravel::db::sqlx::{self, AssertSqlSafe, Connection as _, PgConnection, Postgres};
-use laravel::db::{Connection, DatabaseManager};
+use laravel::db::{AssertSqlSafe, Connection, DatabaseManager};
 use sp_api_rust::auth::rls::PgRlsInspector;
 use sp_api_rust::crud::pg_store::PgRecordStore;
 use sp_api_rust::schema::{ColumnDef, ColumnType, IdType, RelationDef, RelationKind};
@@ -50,26 +49,39 @@ pub fn url() -> String {
 pub struct LiveDb {
     pub schema: String,
     /// The role's connection (one pooled physical connection).
-    pub connection: Connection<Postgres>,
+    pub connection: Connection,
     // Keeps the manager (and its pools) alive for the connection's life.
     _manager: DatabaseManager,
 }
 
-async fn admin() -> PgConnection {
-    PgConnection::connect(&url())
-        .await
-        .expect("could not connect to SP_API_TEST_PG_URL")
+pub struct RawConn {
+    pub conn: Connection,
+    _manager: DatabaseManager,
 }
 
-async fn run(conn: &mut PgConnection, sql: &str) {
-    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(&mut *conn)
+async fn admin() -> RawConn {
+    let manager = DatabaseManager::new(&DatabaseConfig::default(), env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = ConnectionConfig::new(url());
+    cfg.max_connections = 1;
+    let conn = manager
+        .connect(cfg)
+        .expect("could not connect to SP_API_TEST_PG_URL");
+    RawConn {
+        conn,
+        _manager: manager,
+    }
+}
+
+async fn run(conn: &mut RawConn, sql: &str) {
+    conn.conn
+        .query(AssertSqlSafe(sql.to_owned()))
+        .statement()
         .await
         .unwrap_or_else(|e| panic!("`{}` failed: {e}", sql.lines().next().unwrap_or(sql)));
 }
 
 /// Creates the role once (tolerating a concurrent creation by a parallel test).
-async fn ensure_role(conn: &mut PgConnection) {
+async fn ensure_role(conn: &mut RawConn) {
     run(
         conn,
         &format!(
@@ -130,18 +142,14 @@ pub async fn fresh_database() -> LiveDb {
 }
 
 /// A new pool of four connections as the non-owner role on `schema`, with its own manager.
-fn role_connection(schema: &str) -> (Connection<Postgres>, DatabaseManager) {
+fn role_connection(schema: &str) -> (Connection, DatabaseManager) {
     let manager = DatabaseManager::new(&DatabaseConfig::default(), env!("CARGO_MANIFEST_DIR"));
     let mut config = ConnectionConfig::new(url())
         .initialize(AssertSqlSafe(format!("SET search_path TO {schema}")))
         .initialize(AssertSqlSafe(format!("SET TimeZone TO '{SESSION_ZONE}'")))
         .initialize(AssertSqlSafe(format!("SET ROLE {ROLE}")));
     config.max_connections = 4;
-    let connection = manager
-        .connect(config)
-        .expect("connect")
-        .typed::<Postgres>()
-        .expect("a PostgreSQL connection");
+    let connection = manager.connect(config).expect("connect");
     (connection, manager)
 }
 
@@ -159,7 +167,7 @@ impl LiveDb {
     }
 
     /// A raw connection as the non-owner role, outside the store (own physical connection).
-    pub async fn role_conn(&self) -> PgConnection {
+    pub async fn role_conn(&self) -> RawConn {
         let mut conn = admin().await;
         run(&mut conn, &format!("SET search_path TO {}", self.schema)).await;
         run(&mut conn, &format!("SET ROLE {ROLE}")).await;
@@ -167,7 +175,7 @@ impl LiveDb {
     }
 
     /// A raw connection as the connecting (owner) user: bypasses row-level security.
-    pub async fn owner_conn(&self) -> PgConnection {
+    pub async fn owner_conn(&self) -> RawConn {
         let mut conn = admin().await;
         run(&mut conn, &format!("SET search_path TO {}", self.schema)).await;
         conn
@@ -196,13 +204,14 @@ impl Drop for LiveDb {
                 return;
             };
             rt.block_on(async {
-                if let Ok(mut conn) = PgConnection::connect(&url()).await {
-                    let _ = sqlx::raw_sql(AssertSqlSafe(format!(
+                let conn = admin().await;
+                let _ = conn
+                    .conn
+                    .query(AssertSqlSafe(format!(
                         "DROP SCHEMA IF EXISTS {schema} CASCADE"
                     )))
-                    .execute(&mut conn)
+                    .statement()
                     .await;
-                }
             });
         })
         .join();

@@ -5,7 +5,7 @@
 //! binds) behave. PostgreSQL and MySQL are not covered here (see the SQL store requirements in
 //! `docs/rust/api-rust/schema-and-query-engine.md`).
 
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::foundation::Application;
 use serde_json::{Value as Json, json};
 use sp_api_rust::query::catalog::DbDialect;
@@ -42,10 +42,7 @@ const ROWS: &[(i64, Option<i64>, Option<&str>)] = &[
     (8, Some(5), None),
 ];
 
-fn bind(
-    query: laravel::db::AnyQuery<'static>,
-    value: &BindValue,
-) -> laravel::db::AnyQuery<'static> {
+fn bind(query: laravel::db::Query<'static>, value: &BindValue) -> laravel::db::Query<'static> {
     match value {
         BindValue::Null => query.bind(None::<i64>),
         BindValue::Bool(b) => query.bind(*b),

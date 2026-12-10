@@ -72,6 +72,9 @@ fn reply(outcome: McpOutcome) -> Response {
         response = response.with_header(header::RETRY_AFTER, retry.to_string());
     }
     response
+        .extensions_mut()
+        .insert(crate::http::package_error::PackageEnvelopeRendered);
+    response
 }
 
 fn is_json(headers: &HeaderMap) -> bool {

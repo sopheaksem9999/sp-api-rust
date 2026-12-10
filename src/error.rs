@@ -168,5 +168,8 @@ impl IntoResponse for SpApiError {
             response = response.with_header(header::ALLOW, allow);
         }
         response
+            .extensions_mut()
+            .insert(crate::http::package_error::PackageEnvelopeRendered);
+        response
     }
 }

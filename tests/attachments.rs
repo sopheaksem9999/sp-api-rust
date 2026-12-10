@@ -4167,11 +4167,7 @@ async fn the_links_table_has_a_unique_index_on_the_link_identity(_app: Applicati
     };
     let run = |sql: String| {
         let db = &db;
-        async move {
-            db.query(laravel::db::sqlx::AssertSqlSafe(sql))
-                .statement()
-                .await
-        }
+        async move { db.query(laravel::db::AssertSqlSafe(sql)).statement().await }
     };
     run(insert(1)).await.unwrap();
     assert!(
