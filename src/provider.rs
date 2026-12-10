@@ -12,12 +12,24 @@ use crate::envelope::MetaRegistry;
 use crate::modules::rpc::{RpcFunction, RpcRegistry};
 use crate::schema::{SpModelSchema, TableRegistry, TableSchema};
 
+#[derive(Default, Clone)]
+struct RecordTriggerList(Vec<(String, std::sync::Arc<dyn crate::triggers::RecordTrigger>)>);
+
+impl std::fmt::Debug for RecordTriggerList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordTriggerList")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SpApiRegistry {
     tables: Vec<String>,
     table_registry: TableRegistry,
     rpc: RpcRegistry,
     access: AccessControl,
+    record_triggers: RecordTriggerList,
     #[cfg(feature = "attachments")]
     attachment_hooks: crate::modules::attachments::AttachmentHooks,
     #[cfg(feature = "audit")]
@@ -164,6 +176,19 @@ impl SpApiRegistry {
         resizer: impl crate::modules::attachments::ImageResizer + 'static,
     ) -> &mut Self {
         self.attachment_hooks.resizer = Some(std::sync::Arc::new(resizer));
+        self
+    }
+
+    /// Registers a [`RecordTrigger`](crate::triggers::RecordTrigger) on `table` (runs inside
+    /// the write transaction in registration order; an error rolls the write back).
+    pub fn record_trigger(
+        &mut self,
+        table: impl Into<String>,
+        trigger: impl crate::triggers::RecordTrigger + 'static,
+    ) -> &mut Self {
+        self.record_triggers
+            .0
+            .push((table.into(), std::sync::Arc::new(trigger)));
         self
     }
 
@@ -589,6 +614,9 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let mut records = RecordService::new(active_store, tables.clone())
             .with_access_control(self.registry.access().clone())
             .with_query_cache(query_cache);
+        for (table, trigger) in &self.registry.record_triggers.0 {
+            records.register_trigger(table.clone(), trigger.clone());
+        }
         #[cfg(feature = "audit")]
         {
             use crate::modules::audit::{

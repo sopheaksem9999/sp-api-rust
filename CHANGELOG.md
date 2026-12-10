@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Host `RecordTrigger` registration on any table** (SPAPI-110). `SpApiRegistry::record_trigger(table, trigger)` registers per-table `RecordTrigger` hooks onto `RecordService` at boot (inside the write transaction, in registration order, rolling back on error). Added `TriggerContext` (`actor_id`, `tenant_id`, `current` row) and non-breaking `*_with_context` default methods on `RecordTrigger`. Documented in `docs/tables-and-schema.md`.
 - **PostgreSQL record store** (SPAPI-109). `PgRecordStore` serves and changes the rows of an existing Laravel PostgreSQL schema: tenant isolation and RLS context, own-record checks under row locks, transactional writes, cursor lists, relation loading, upserts on declared unique keys, and constraint errors as 422. Select it with `SP_API_RECORD_STORE=postgres`; startup validates tables, columns and upsert-key indexes (`SP_API_RECORD_STORE_VALIDATE`). New: `TableSchema::conflict_key`, `ActiveRecordStore`, the `find_by_id_for_update` / `find_by_keys_for_update` store methods (default implementations).
 - With the PostgreSQL store, enabling audit, webhooks or attachments requires `acknowledge_in_memory_store()` (they are still in-memory).
 

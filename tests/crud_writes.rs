@@ -1624,3 +1624,224 @@ async fn in_memory_service_creates_and_scopes_bigint_tenant_rows() {
         "another tenant must not see the row"
     );
 }
+
+#[laravel::test]
+async fn host_record_trigger_via_http_validates_payload_and_reads_current_row_and_principal() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use laravel::foundation::Application;
+    use laravel::testing::prelude::*;
+    use sp_api_rust::auth::AuthenticatedPrincipal;
+    use sp_api_rust::config::SpRecordConfig;
+    use sp_api_rust::error::SpApiError;
+    use sp_api_rust::http::PackageEnvelopeErrorMiddleware;
+    use sp_api_rust::http::middleware::RequestIdMiddleware;
+    use sp_api_rust::http::router::register_api_routes;
+    use sp_api_rust::provider::SpApiRustServiceProvider;
+    use sp_api_rust::triggers::{RecordTrigger, TriggerContext, TriggerFuture};
+
+    struct HeaderPrincipalMiddleware;
+
+    impl laravel::http::Middleware for HeaderPrincipalMiddleware {
+        async fn handle(
+            &self,
+            mut request: laravel::http::Request,
+            next: laravel::http::Next,
+        ) -> laravel::Result<laravel::http::Response> {
+            if let Some(id) = request.header("X-Test-Principal").map(str::to_owned) {
+                request
+                    .extensions_mut()
+                    .insert(AuthenticatedPrincipal { id });
+            }
+            Ok(next.run(request).await)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Seen {
+        order: Arc<Mutex<Vec<&'static str>>>,
+        update_current_name: Arc<Mutex<Option<String>>>,
+        update_actor: Arc<Mutex<Option<String>>>,
+        update_tenant: Arc<Mutex<Option<String>>>,
+    }
+
+    struct PlanTrigger {
+        seen: Seen,
+    }
+
+    impl RecordTrigger for PlanTrigger {
+        fn before_create_with_context<'a>(
+            &'a self,
+            _table: &'a str,
+            data: &'a mut serde_json::Map<String, Value>,
+            _ctx: TriggerContext<'a>,
+        ) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                self.seen.order.lock().unwrap().push("plan_before_create");
+                let max_users = data
+                    .get("max_users")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                if max_users <= 0 {
+                    return Err(SpApiError::validation(
+                        "Plan validation failed.",
+                        BTreeMap::from([(
+                            "max_users".to_owned(),
+                            vec!["max_users must be greater than zero".to_owned()],
+                        )]),
+                    ));
+                }
+                Ok(())
+            })
+        }
+
+        fn before_update_with_context<'a>(
+            &'a self,
+            _table: &'a str,
+            _id: &'a Value,
+            data: &'a mut serde_json::Map<String, Value>,
+            ctx: TriggerContext<'a>,
+        ) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                self.seen.order.lock().unwrap().push("plan_before_update");
+                *self.seen.update_current_name.lock().unwrap() = ctx
+                    .current
+                    .and_then(|row| row.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                *self.seen.update_actor.lock().unwrap() = ctx.actor_id.map(str::to_owned);
+                *self.seen.update_tenant.lock().unwrap() = ctx.tenant_id.map(str::to_owned);
+
+                if data.get("max_users").and_then(Value::as_i64) == Some(0) {
+                    return Err(SpApiError::validation(
+                        "Plan validation failed.",
+                        BTreeMap::from([(
+                            "max_users".to_owned(),
+                            vec!["max_users cannot be zero".to_owned()],
+                        )]),
+                    ));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    struct SecondTrigger {
+        seen: Seen,
+    }
+
+    impl RecordTrigger for SecondTrigger {
+        fn before_create_with_context<'a>(
+            &'a self,
+            _table: &'a str,
+            _data: &'a mut serde_json::Map<String, Value>,
+            _ctx: TriggerContext<'a>,
+        ) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                self.seen.order.lock().unwrap().push("second_before_create");
+                Ok(())
+            })
+        }
+    }
+
+    let plans_schema = TableSchema::new("plans")
+        .tenant("tenant_id")
+        .auth_read(false)
+        .auth_write(false)
+        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+        .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("name", ColumnType::String).nullable(false))
+        .column(ColumnDef::new("max_users", ColumnType::Integer).nullable(false));
+
+    let seen = Seen::default();
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("SP_ENABLE_TENANT_ID", "true")
+        .with_providers({
+            let seen = seen.clone();
+            move |providers| {
+                providers.add(SpApiRustServiceProvider::new(move |reg| {
+                    reg.acknowledge_in_memory_store()
+                        .register_table(plans_schema)
+                        .record_trigger("plans", PlanTrigger { seen: seen.clone() })
+                        .record_trigger("plans", SecondTrigger { seen: seen.clone() });
+                }));
+            }
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(RequestIdMiddleware);
+            middleware.append(PackageEnvelopeErrorMiddleware);
+            middleware.append(HeaderPrincipalMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let sp_cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| {
+                register_api_routes(route, &sp_cfg);
+            });
+        })
+        .create();
+
+    // 1. Invalid create is rejected with 422 and field error; nothing is written.
+    let bad = app
+        .post("/api/v1/plans")
+        .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "user-99")
+        .json(json!({"name": "Free", "max_users": 0}))
+        .await;
+    bad.assert_status(422);
+    let bad_json = bad.json();
+    assert_eq!(bad_json["success"], false);
+    assert_eq!(
+        bad_json["errors"]["max_users"][0],
+        "max_users must be greater than zero"
+    );
+
+    let list_after_bad = app.get("/api/v1/plans").header("X-Tenant-ID", "t-1").await;
+    list_after_bad.assert_status(200);
+    assert_eq!(list_after_bad.json()["data"], json!([]));
+
+    // 2. Valid create succeeds and runs triggers in registration order.
+    let ok = app
+        .post("/api/v1/plans")
+        .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "user-99")
+        .json(json!({"name": "Starter", "max_users": 5}))
+        .await;
+    ok.assert_status(201);
+    let created_id = ok.json()["data"]["id"].clone();
+    assert_eq!(
+        *seen.order.lock().unwrap(),
+        vec![
+            "plan_before_create",
+            "plan_before_create",
+            "second_before_create"
+        ]
+    );
+
+    // 3. Invalid update sees current row, principal, and tenant, rejects with 422, and rolls back.
+    let bad_patch = app
+        .patch(format!("/api/v1/plans/{created_id}"))
+        .header("X-Tenant-ID", "t-1")
+        .header("X-Test-Principal", "user-42")
+        .json(json!({"name": "Starter v2", "max_users": 0}))
+        .await;
+    bad_patch.assert_status(422);
+    assert_eq!(
+        seen.update_current_name.lock().unwrap().as_deref(),
+        Some("Starter")
+    );
+    assert_eq!(
+        seen.update_actor.lock().unwrap().as_deref(),
+        Some("user-42")
+    );
+    assert_eq!(seen.update_tenant.lock().unwrap().as_deref(), Some("t-1"));
+
+    let after_bad_patch = app
+        .get(format!("/api/v1/plans/{created_id}"))
+        .header("X-Tenant-ID", "t-1")
+        .await;
+    after_bad_patch.assert_status(200);
+    assert_eq!(after_bad_patch.json()["data"]["name"], "Starter");
+    assert_eq!(after_bad_patch.json()["data"]["max_users"], 5);
+}
