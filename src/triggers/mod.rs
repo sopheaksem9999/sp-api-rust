@@ -8,6 +8,16 @@ use serde_json::{Map, Value};
 
 use crate::error::SpApiError;
 
+/// Lifecycle action for [`RecordService::publish_event`](crate::crud::service::RecordService::publish_event).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishAction {
+    Created,
+    Updated,
+    Deleted,
+    Restored,
+    ForceDeleted,
+}
+
 /// Boxed future returned by [`RecordTrigger`] lifecycle hooks.
 pub type TriggerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SpApiError>> + Send + 'a>>;
 

@@ -76,6 +76,22 @@ reg.record_trigger("plans", PlanTrigger);
 
 Triggers implement `sp_api_rust::triggers::RecordTrigger` and run inside the write transaction in registration order; returning an error (such as `SpApiError::validation(...)`) rolls the transaction back. Implement the `*_with_context` methods (e.g. `before_create_with_context`, `before_update_with_context`) to inspect `TriggerContext` (`actor_id`, `tenant_id`, and `current` row before update/delete/restore).
 
+## Publishing events outside CRUD routes
+
+When an RPC handler or application service writes directly via SQL, call `ctx.records().publish_event(...)` (or `publish_event_without_audit(...)` if the caller already wrote its own audit row) after the transaction commits to run permission cache flush, webhook redaction and dispatch, query-cache invalidation, and realtime broadcast:
+
+```rust
+ctx.records()
+    .publish_event(
+        "sprints",
+        PublishAction::Updated,
+        Some(before),
+        Some(after),
+        &ctx.write_options(),
+    )
+    .await?;
+```
+
 ## Related Docs
 
 - [Apply request filters](/guide/api-apply-request-filters)

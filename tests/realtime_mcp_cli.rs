@@ -1324,4 +1324,304 @@ mod wired {
             .assert_failed()
             .assert_error_output_contains("No retention period");
     }
+
+    #[laravel::test]
+    async fn rpc_publish_event_broadcasts_fires_webhooks_invalidates_cache_and_can_skip_audit() {
+        use std::sync::{Arc, Mutex};
+
+        use laravel::testing::prelude::*;
+        use sp_api_rust::crud::service::RecordStore;
+        use sp_api_rust::http::router::register_api_routes;
+        use sp_api_rust::modules::audit::{AuditLogJob, AuditQueue};
+        use sp_api_rust::modules::rpc::RpcFunction;
+        use sp_api_rust::modules::webhooks::{
+            DispatchWebhookJob, SendError, WebhookQueue, WebhookRequest, WebhookResponse,
+            WebhookSender,
+        };
+        use sp_api_rust::triggers::PublishAction;
+
+        #[derive(Clone, Default)]
+        struct RecordingAuditQueue(Arc<Mutex<Vec<AuditLogJob>>>);
+        impl AuditQueue for RecordingAuditQueue {
+            fn dispatch(
+                &self,
+                job: AuditLogJob,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), sp_api_rust::error::SpApiError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(job);
+                    Ok(())
+                })
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct RecordingWebhookQueue(Arc<Mutex<Vec<DispatchWebhookJob>>>);
+        impl WebhookQueue for RecordingWebhookQueue {
+            fn dispatch(
+                &self,
+                job: DispatchWebhookJob,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), sp_api_rust::error::SpApiError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(job);
+                    Ok(())
+                })
+            }
+        }
+
+        struct NoopWebhookSender;
+        impl WebhookSender for NoopWebhookSender {
+            fn send(
+                &self,
+                _request: WebhookRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<WebhookResponse, SendError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async move {
+                    Ok(WebhookResponse {
+                        status: 200,
+                        body: String::new(),
+                    })
+                })
+            }
+        }
+
+        let bc = RecordingBroadcaster::new();
+
+        struct TestAuthMiddleware;
+        impl laravel::http::Middleware for TestAuthMiddleware {
+            async fn handle(
+                &self,
+                mut request: laravel::http::Request,
+                next: laravel::http::Next,
+            ) -> laravel::Result<laravel::http::Response> {
+                request
+                    .extensions_mut()
+                    .insert(sp_api_rust::auth::AuthenticatedPrincipal {
+                        id: "user-1".into(),
+                    });
+                Ok(next.run(request).await)
+            }
+        }
+        let audit_q = RecordingAuditQueue::default();
+        let webhook_q = RecordingWebhookQueue::default();
+
+        let notes_schema = TableSchema::new("notes")
+            .tenant("tenant_id")
+            .auth_read(false)
+            .auth_write(false)
+            .hidden(["secret_note"])
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("title", ColumnType::String).nullable(false))
+            .column(ColumnDef::new("secret_note", ColumnType::String).nullable(true));
+
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_config({
+                let bc = bc.clone();
+                let audit_q = audit_q.clone();
+                let webhook_q = webhook_q.clone();
+                move |config, _| {
+                    let r = config.section_mut::<SpRecordConfig>();
+                    r.enable_tenant_id = true;
+                    r.broadcast_events = true;
+                    config.section_mut::<SpAuditConfig>().enabled = true;
+                    config
+                        .section_mut::<sp_api_rust::config::SpWebhooksConfig>()
+                        .enabled = true;
+                    config
+                        .section_mut::<sp_api_rust::config::SpCacheConfig>()
+                        .enabled = true;
+                    let _ = (&bc, &audit_q, &webhook_q);
+                }
+            })
+            .with_providers({
+                let bc = bc.clone();
+                let audit_q = audit_q.clone();
+                let webhook_q = webhook_q.clone();
+                let notes_schema = notes_schema.clone();
+                move |providers| {
+                    providers.add(SpApiRustServiceProvider::new(move |reg| {
+                        reg.acknowledge_in_memory_store()
+                            .register_table(notes_schema)
+                            .broadcaster(bc)
+                            .audit_queue(audit_q)
+                            .webhook_queue(webhook_q)
+                            .webhook_sender(NoopWebhookSender)
+                            .register_table_fn(
+                                "notes",
+                                "publish_custom",
+                                RpcFunction::new(|ctx| {
+                                    Box::pin(async move {
+                                        let opts = ctx.write_options();
+                                        let skip_audit = ctx
+                                            .input("skip_audit")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
+                                        let before = json!({
+                                            "id": 10,
+                                            "tenant_id": "t-1",
+                                            "title": "Draft",
+                                            "secret_note": "top-secret"
+                                        });
+                                        let after = json!({
+                                            "id": 10,
+                                            "tenant_id": "t-1",
+                                            "title": "Active",
+                                            "secret_note": "top-secret"
+                                        });
+                                        if skip_audit {
+                                            ctx.records()
+                                                .publish_event_without_audit(
+                                                    "notes",
+                                                    PublishAction::Updated,
+                                                    Some(before),
+                                                    Some(after),
+                                                    &opts,
+                                                )
+                                                .await?;
+                                        } else {
+                                            ctx.records()
+                                                .publish_event(
+                                                    "notes",
+                                                    PublishAction::Updated,
+                                                    Some(before),
+                                                    Some(after),
+                                                    &opts,
+                                                )
+                                                .await?;
+                                        }
+                                        Ok(json!({"ok": true}))
+                                    })
+                                }),
+                            );
+                    }));
+                }
+            })
+            .with_middleware(|middleware, _| {
+                middleware.append(TestAuthMiddleware);
+            })
+            .with_routing(|routing, config| {
+                let sp_cfg = config.section::<SpRecordConfig>().clone();
+                routing.routes(move |route| {
+                    register_api_routes(route, &sp_cfg);
+                });
+            })
+            .create();
+
+        // Seed a webhook subscription for `notes.updated` and warm the query cache for `notes`.
+        let records = app
+            .resolve::<RecordService<sp_api_rust::crud::active::ActiveRecordStore>>()
+            .await;
+        let admin_opts = WriteOptions::trusted();
+        let ep = records
+            .create(
+                "sp_webhook_endpoints",
+                json!({
+                    "name": "Hook",
+                    "url": "https://hooks.example.test/events",
+                    "secret": "whsec_test",
+                    "is_active": true,
+                    "tenant_id": "t-1"
+                }),
+                &WriteOptions {
+                    tenant_id: Some("t-1".into()),
+                    ..admin_opts.clone()
+                },
+            )
+            .await
+            .unwrap();
+        records
+            .create(
+                "sp_webhook_subscriptions",
+                json!({
+                    "endpoint_id": ep["id"],
+                    "table_name": "notes",
+                    "event": "updated",
+                    "tenant_id": "t-1"
+                }),
+                &WriteOptions {
+                    tenant_id: Some("t-1".into()),
+                    ..admin_opts
+                },
+            )
+            .await
+            .unwrap();
+
+        // Warm the query cache with an empty list, then insert a row directly into the store
+        // bypassing RecordService so only cache invalidation can reveal it.
+        let cached_empty = app.get("/api/v1/notes").header("X-Tenant-ID", "t-1").await;
+        cached_empty.assert_status(200);
+        assert_eq!(cached_empty.json()["data"], json!([]));
+
+        let mut tx = records.store().begin_tx().await.unwrap();
+        let mut row = serde_json::Map::new();
+        row.insert("tenant_id".into(), json!("t-1"));
+        row.insert("title".into(), json!("FromRawStore"));
+        records
+            .store()
+            .insert(&mut tx, &notes_schema, row)
+            .await
+            .unwrap();
+        records.store().commit(tx).await.unwrap();
+
+        // 1. Call RPC with skip_audit = false -> broadcasts, queues webhook (redacted), invalidates cache, audits.
+        app.post("/api/v1/notes/rpc/publish_custom")
+            .header("X-Tenant-ID", "t-1")
+            .json(json!({"skip_audit": false}))
+            .await
+            .assert_status(200);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let after_invalidate = app.get("/api/v1/notes").header("X-Tenant-ID", "t-1").await;
+        after_invalidate.assert_status(200);
+        assert_eq!(
+            after_invalidate.json()["data"].as_array().unwrap().len(),
+            1,
+            "query cache must be invalidated by publish_event"
+        );
+        let msgs = bc.messages();
+        assert!(
+            msgs.iter().any(|m| {
+                m.event == "notes.updated"
+                    && m.channel.contains("t-1")
+                    && m.payload.get("secret_note").is_none()
+            }),
+            "expected notes.updated on tenant channel with hidden column stripped: {msgs:?}"
+        );
+        assert_eq!(webhook_q.0.lock().unwrap().len(), 1);
+        let audit_count_after_first = audit_q.0.lock().unwrap().len();
+        assert!(audit_count_after_first >= 1);
+
+        // 2. Call RPC with skip_audit = true -> broadcasts & webhooks fire, audit observer is skipped.
+        app.post("/api/v1/notes/rpc/publish_custom")
+            .header("X-Tenant-ID", "t-1")
+            .json(json!({"skip_audit": true}))
+            .await
+            .assert_status(200);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(webhook_q.0.lock().unwrap().len(), 2);
+        assert_eq!(
+            audit_q.0.lock().unwrap().len(),
+            audit_count_after_first,
+            "skip_audit must not invoke the audit observer"
+        );
+    }
 }
