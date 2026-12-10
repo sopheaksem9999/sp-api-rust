@@ -2431,3 +2431,65 @@ async fn own_records_user_cannot_update_or_delete_another_users_row_in_the_same_
         .unwrap();
     assert_eq!(patched["status"], "mine");
 }
+
+#[ignore = "needs SP_API_TEST_PG_URL"]
+#[tokio::test]
+async fn pg_store_host_record_trigger_rejects_invalid_plan_and_rolls_back() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use sp_api_rust::crud::service::RecordService;
+    use sp_api_rust::error::SpApiError;
+    use sp_api_rust::triggers::{RecordTrigger, TriggerContext, TriggerFuture};
+
+    struct PlanTrigger;
+
+    impl RecordTrigger for PlanTrigger {
+        fn before_create_with_context<'a>(
+            &'a self,
+            _table: &'a str,
+            data: &'a mut Map<String, Value>,
+            _ctx: TriggerContext<'a>,
+        ) -> TriggerFuture<'a> {
+            Box::pin(async move {
+                if data.get("number").and_then(Value::as_str) == Some("INVALID") {
+                    return Err(SpApiError::validation(
+                        "Order validation failed.",
+                        BTreeMap::from([(
+                            "number".to_owned(),
+                            vec!["number cannot be INVALID".to_owned()],
+                        )]),
+                    ));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let db = fresh_database().await;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(harness::orders().auth_read(false).auth_write(false));
+
+    let mut service = RecordService::new(PgRecordStore::new(db.connection.clone()), registry);
+    service.register_trigger("store_orders", Arc::new(PlanTrigger));
+
+    let err = service
+        .create(
+            "store_orders",
+            json!({"number": "INVALID", "status": "draft", "total_cents": 100}),
+            &tenant("1"),
+        )
+        .await
+        .expect_err("invalid order must be rejected");
+    assert_eq!(err.status_code(), 422);
+    assert_eq!(
+        raw(
+            &db,
+            "SELECT count(*)::text FROM store_orders WHERE number = 'INVALID'"
+        )
+        .await[0][0],
+        Some("0".to_owned()),
+        "rejected trigger must roll back the transaction on PostgreSQL"
+    );
+}

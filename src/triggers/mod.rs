@@ -11,6 +11,18 @@ use crate::error::SpApiError;
 /// Boxed future returned by [`RecordTrigger`] lifecycle hooks.
 pub type TriggerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SpApiError>> + Send + 'a>>;
 
+/// Request and row context passed to [`RecordTrigger`] context-aware hooks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TriggerContext<'a> {
+    /// Authenticated caller (`WriteOptions::actor_id`), `None` when anonymous or trusted.
+    pub actor_id: Option<&'a str>,
+    /// Active tenant (`WriteOptions::tenant_id`), `None` when tenancy is disabled or unset.
+    pub tenant_id: Option<&'a str>,
+    /// Existing row before the mutation (`before_update`, `before_delete`, `before_restore`),
+    /// `None` on creates and `after_*` hooks.
+    pub current: Option<&'a Value>,
+}
+
 /// Domain events emitted after a record write commits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -117,6 +129,81 @@ pub trait RecordTrigger: Send + Sync {
 
     fn after_restore<'a>(&'a self, _table: &'a str, _record: &'a Value) -> TriggerFuture<'a> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn before_create_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        data: &'a mut Map<String, Value>,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.before_create(table, data)
+    }
+
+    fn after_create_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        record: &'a Value,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.after_create(table, record)
+    }
+
+    fn before_update_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        id: &'a Value,
+        data: &'a mut Map<String, Value>,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.before_update(table, id, data)
+    }
+
+    fn after_update_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        record: &'a Value,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.after_update(table, record)
+    }
+
+    fn before_delete_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        id: &'a Value,
+        force: bool,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.before_delete(table, id, force)
+    }
+
+    fn after_delete_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        record: &'a Value,
+        force: bool,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.after_delete(table, record, force)
+    }
+
+    fn before_restore_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        id: &'a Value,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.before_restore(table, id)
+    }
+
+    fn after_restore_with_context<'a>(
+        &'a self,
+        table: &'a str,
+        record: &'a Value,
+        _ctx: TriggerContext<'a>,
+    ) -> TriggerFuture<'a> {
+        self.after_restore(table, record)
     }
 }
 

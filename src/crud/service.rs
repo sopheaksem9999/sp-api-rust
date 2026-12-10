@@ -33,7 +33,7 @@ use crate::query::memory_eval::{apply_keyset, apply_last_boundary, row_matches, 
 use crate::query::parser::FilterExpr;
 use crate::query::select::SelectTree;
 use crate::schema::{IdType, RelationDef, RelationKind, TableRegistry, TableSchema};
-use crate::triggers::{RecordEvent, RecordTrigger, TriggerRegistry};
+use crate::triggers::{RecordEvent, RecordTrigger, TriggerContext, TriggerRegistry};
 
 /// Parsed optimistic concurrency expectation from `If-Match` or the `expected_version` body field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1944,8 +1944,15 @@ impl<S: RecordStore> RecordService<S> {
         }
 
         let force = !schema.soft_deletes;
+        let ctx = TriggerContext {
+            actor_id: opts.actor_id.as_deref(),
+            tenant_id: opts.tenant_id.as_deref(),
+            current: Some(&current),
+        };
         for trigger in self.triggers.for_table(&schema.name) {
-            trigger.before_delete(&schema.name, id, force).await?;
+            trigger
+                .before_delete_with_context(&schema.name, id, force, ctx)
+                .await?;
         }
 
         let deleted = self
@@ -1963,8 +1970,15 @@ impl<S: RecordStore> RecordService<S> {
         #[cfg(feature = "webhooks")]
         self.cascade_webhook_endpoint_delete(tx, schema, id, opts, pending_events)
             .await?;
+        let after_ctx = TriggerContext {
+            actor_id: opts.actor_id.as_deref(),
+            tenant_id: opts.tenant_id.as_deref(),
+            current: None,
+        };
         for trigger in self.triggers.for_table(&schema.name) {
-            trigger.after_delete(&schema.name, &deleted, force).await?;
+            trigger
+                .after_delete_with_context(&schema.name, &deleted, force, after_ctx)
+                .await?;
         }
 
         let pk = deleted
@@ -2020,8 +2034,15 @@ impl<S: RecordStore> RecordService<S> {
                 ));
             }
 
+            let ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: Some(&existing),
+            };
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.before_restore(&schema.name, id).await?;
+                trigger
+                    .before_restore_with_context(&schema.name, id, ctx)
+                    .await?;
             }
 
             let restored = self
@@ -2036,8 +2057,15 @@ impl<S: RecordStore> RecordService<S> {
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, id))?;
 
+            let after_ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: None,
+            };
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.after_restore(&schema.name, &restored).await?;
+                trigger
+                    .after_restore_with_context(&schema.name, &restored, after_ctx)
+                    .await?;
             }
 
             let pk = restored
@@ -2085,13 +2113,20 @@ impl<S: RecordStore> RecordService<S> {
                 .store
                 .find_by_id_for_update(&mut tx, &schema, id, opts.tenant_id.as_deref(), true)
                 .await?;
-            match existing {
-                Some(row) if self.owns(&schema, &row, opts).await? => {}
+            let existing_row = match existing {
+                Some(row) if self.owns(&schema, &row, opts).await? => row,
                 _ => return Err(not_found_error(&schema.name, id)),
-            }
+            };
 
+            let ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: Some(&existing_row),
+            };
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.before_delete(&schema.name, id, true).await?;
+                trigger
+                    .before_delete_with_context(&schema.name, id, true, ctx)
+                    .await?;
             }
 
             let deleted = self
@@ -2100,8 +2135,15 @@ impl<S: RecordStore> RecordService<S> {
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, id))?;
 
+            let after_ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: None,
+            };
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.after_delete(&schema.name, &deleted, true).await?;
+                trigger
+                    .after_delete_with_context(&schema.name, &deleted, true, after_ctx)
+                    .await?;
             }
 
             let pk = deleted
@@ -2229,9 +2271,14 @@ impl<S: RecordStore> RecordService<S> {
             for column in CREATE_AUDIT_COLUMNS {
                 data.remove(column);
             }
+            let ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: Some(&existing_row),
+            };
             for trigger in self.triggers.for_table(&schema.name) {
                 trigger
-                    .before_update(&schema.name, &existing_id, &mut data)
+                    .before_update_with_context(&schema.name, &existing_id, &mut data, ctx)
                     .await?;
             }
             let updated = self
@@ -2239,19 +2286,35 @@ impl<S: RecordStore> RecordService<S> {
                 .update(tx, schema, &existing_id, data, opts.tenant_id.as_deref())
                 .await?
                 .ok_or_else(|| not_found_error(&schema.name, &existing_id))?;
+            let after_ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: None,
+            };
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.after_update(&schema.name, &updated).await?;
+                trigger
+                    .after_update_with_context(&schema.name, &updated, after_ctx)
+                    .await?;
             }
             (updated, false)
         } else {
             Self::stamp_audit(&mut data, schema, opts);
             self.apply_role_create_rules(tx, schema, &mut data).await?;
+            let ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: None,
+            };
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.before_create(&schema.name, &mut data).await?;
+                trigger
+                    .before_create_with_context(&schema.name, &mut data, ctx)
+                    .await?;
             }
             let inserted = self.store.insert(tx, schema, data).await?;
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.after_create(&schema.name, &inserted).await?;
+                trigger
+                    .after_create_with_context(&schema.name, &inserted, ctx)
+                    .await?;
             }
             (inserted, true)
         };
@@ -2377,8 +2440,15 @@ impl<S: RecordStore> RecordService<S> {
             ensure_version_matches(&current, schema, expected)?;
         }
 
+        let ctx = TriggerContext {
+            actor_id: opts.actor_id.as_deref(),
+            tenant_id: opts.tenant_id.as_deref(),
+            current: Some(&current),
+        };
         for trigger in self.triggers.for_table(&schema.name) {
-            trigger.before_update(&schema.name, id, &mut data).await?;
+            trigger
+                .before_update_with_context(&schema.name, id, &mut data, ctx)
+                .await?;
         }
 
         let mut updated = self
@@ -2398,8 +2468,15 @@ impl<S: RecordStore> RecordService<S> {
         )
         .await?;
 
+        let after_ctx = TriggerContext {
+            actor_id: opts.actor_id.as_deref(),
+            tenant_id: opts.tenant_id.as_deref(),
+            current: None,
+        };
         for trigger in self.triggers.for_table(&schema.name) {
-            trigger.after_update(&schema.name, &updated).await?;
+            trigger
+                .after_update_with_context(&schema.name, &updated, after_ctx)
+                .await?;
         }
 
         let pk = updated
@@ -2442,8 +2519,15 @@ impl<S: RecordStore> RecordService<S> {
             self.enforce_webhook_caps(tx, schema, opts).await?;
             self.apply_role_create_rules(tx, schema, &mut data).await?;
 
+            let ctx = TriggerContext {
+                actor_id: opts.actor_id.as_deref(),
+                tenant_id: opts.tenant_id.as_deref(),
+                current: None,
+            };
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.before_create(&schema.name, &mut data).await?;
+                trigger
+                    .before_create_with_context(&schema.name, &mut data, ctx)
+                    .await?;
             }
 
             let mut created = self.store.insert(tx, schema, data).await?;
@@ -2460,7 +2544,9 @@ impl<S: RecordStore> RecordService<S> {
             .await?;
 
             for trigger in self.triggers.for_table(&schema.name) {
-                trigger.after_create(&schema.name, &created).await?;
+                trigger
+                    .after_create_with_context(&schema.name, &created, ctx)
+                    .await?;
             }
 
             let pk = created

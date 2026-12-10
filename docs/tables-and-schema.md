@@ -66,6 +66,16 @@ Soft-deleted tables also get restore and force-delete routes.
 
 Cursor pagination is keyset based. Declare a cursor column `nullable(false)` to get the index-friendly order and keyset. A cursor token with a `null` value on a `NOT NULL` column is rejected with `422`.
 
+## Record triggers
+
+Register host lifecycle hooks on any table via `SpApiRegistry::record_trigger`:
+
+```rust
+reg.record_trigger("plans", PlanTrigger);
+```
+
+Triggers implement `sp_api_rust::triggers::RecordTrigger` and run inside the write transaction in registration order; returning an error (such as `SpApiError::validation(...)`) rolls the transaction back. Implement the `*_with_context` methods (e.g. `before_create_with_context`, `before_update_with_context`) to inspect `TriggerContext` (`actor_id`, `tenant_id`, and `current` row before update/delete/restore).
+
 ## Related Docs
 
 - [Apply request filters](/guide/api-apply-request-filters)
