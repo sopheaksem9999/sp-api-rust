@@ -8,10 +8,10 @@
 //! client record's key may be a uuid or an integer) and `SP_ENABLE_TENANT_ID=true` adds the
 //! nullable, indexed tenant column (`SP_TENANT_COLUMN`).
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 #[cfg(feature = "audit")]
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     use crate::config::{SpAuditConfig, SpRecordConfig};
 
     let config = laravel::config();
@@ -66,6 +66,6 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 
 #[cfg(not(feature = "audit"))]
-pub async fn migrate(_tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(_tx: &mut Transaction<'_>) -> laravel::Result<()> {
     Ok(())
 }

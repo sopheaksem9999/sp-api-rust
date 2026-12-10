@@ -670,7 +670,7 @@ impl EnablePgsqlRls {
             let applied = connection
                 .transaction(async |tx| {
                     for sql in &statements {
-                        tx.query(laravel::db::sqlx::AssertSqlSafe((*sql).clone()))
+                        tx.query(laravel::db::AssertSqlSafe((*sql).clone()))
                             .statement()
                             .await?;
                     }

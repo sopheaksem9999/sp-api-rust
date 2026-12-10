@@ -12,8 +12,6 @@
 
 use std::collections::BTreeSet;
 
-use laravel::db::sqlx::Row;
-
 use crate::crud::pg_store::PgRecordStore;
 use crate::crud::service::RecordStore;
 use crate::error::{HttpErrorCode, SpApiError};
@@ -94,10 +92,7 @@ async fn check_tables(
             .await?;
         let existing: BTreeSet<String> = rows
             .iter()
-            .map(|row| {
-                row.try_get::<String, _>("name")
-                    .map_err(|_| catalog_error())
-            })
+            .map(|row| row.try_get::<String>("name").map_err(|_| catalog_error()))
             .collect::<Result<_, _>>()?;
         for column in required_columns(schema) {
             if !existing.contains(&column) {
@@ -112,7 +107,7 @@ async fn check_tables(
         // can infer. The primary key is one of them.
         let rows = tx
             .rows(
-                "SELECT array_agg(a.attname::text ORDER BY k.ord) AS cols \
+                "SELECT jsonb_agg(a.attname::text ORDER BY k.ord) AS cols \
                  FROM pg_index i \
                  CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
                  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
@@ -126,9 +121,11 @@ async fn check_tables(
         let unique: Vec<BTreeSet<String>> = rows
             .iter()
             .map(|row| {
-                row.try_get::<Vec<String>, _>("cols")
+                row.try_get::<serde_json::Value>("cols")
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
                     .map(|cols| cols.into_iter().collect())
-                    .map_err(|_| catalog_error())
+                    .ok_or_else(catalog_error)
             })
             .collect::<Result<_, _>>()?;
         for key in &schema.conflict_keys {

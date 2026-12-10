@@ -356,7 +356,7 @@ pub fn plan(
 
 /// Reads every table of `connection` through the schema inspector.
 pub async fn introspect(
-    connection: &laravel::db::AnyConnection,
+    connection: &laravel::db::Connection,
 ) -> Result<Vec<DbTable>, laravel::Error> {
     let mut out = Vec::new();
     for table in connection.schema().tables().await? {
