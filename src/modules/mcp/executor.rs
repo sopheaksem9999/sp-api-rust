@@ -52,6 +52,8 @@ pub struct ToolExecutor<'a, S: RecordStore> {
     honour_mcp: bool,
     /// An in-process caller's tables: the schema tools describe only these.
     only_tables: Option<Vec<String>>,
+    #[cfg(feature = "attachments")]
+    attachments: Option<&'a crate::modules::attachments::AttachmentRuntime>,
 }
 
 impl<'a, S: RecordStore> ToolExecutor<'a, S> {
@@ -69,6 +71,8 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             schema_only,
             honour_mcp: true,
             only_tables: None,
+            #[cfg(feature = "attachments")]
+            attachments: None,
         }
     }
 
@@ -86,7 +90,18 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             schema_only: false,
             honour_mcp: false,
             only_tables: None,
+            #[cfg(feature = "attachments")]
+            attachments: None,
         }
+    }
+
+    #[cfg(feature = "attachments")]
+    pub fn with_attachments(
+        mut self,
+        attachments: &'a crate::modules::attachments::AttachmentRuntime,
+    ) -> Self {
+        self.attachments = Some(attachments);
+        self
     }
 
     /// Limits what the schema tools describe to these tables (an agent sees only the
@@ -143,10 +158,68 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         if self.schema_only {
             return Err(ToolError::not_found());
         }
+        if let Some(att_tool) = super::attachment_tools::AttachmentTool::from_name(name) {
+            return self.call_attachment_tool(att_tool, args, caller).await;
+        }
         match self.call_data_tool(name, args, caller).await {
             Ok(result) => Ok(result),
             Err(Stop::Rpc(error)) => Err(error),
             Err(Stop::Tool(message)) => Ok(ToolResult::error(clip(&message, MAX_ERROR_MESSAGE))),
+        }
+    }
+
+    async fn call_attachment_tool(
+        &self,
+        att_tool: super::attachment_tools::AttachmentTool,
+        args: &Value,
+        caller: &McpCaller,
+    ) -> Result<ToolResult, ToolError> {
+        if !self.settings.attachments.enabled {
+            return Err(ToolError::not_found());
+        }
+        if self.honour_mcp && self.settings.read_only && att_tool.changes_data() {
+            return Err(ToolError::not_found());
+        }
+        if self.honour_mcp
+            && let Ok(schema) = self.service.registry().get("sp_attachments")
+            && !self
+                .settings
+                .mode
+                .allows(schema, att_tool.exposure_action())
+        {
+            return Err(ToolError::not_found());
+        }
+        if caller.principal.is_none() || (self.record.enable_tenant_id && caller.tenant.is_none()) {
+            return Err(ToolError::unauthenticated());
+        }
+        self.require_scope(att_tool.changes_data(), caller)?;
+        if self.honour_mcp {
+            super::attachment_tools::require_attachment_scope(
+                self.settings,
+                att_tool.changes_data(),
+                caller,
+            )?;
+        }
+        #[cfg(feature = "attachments")]
+        {
+            let Some(rt) = self.attachments else {
+                return Ok(ToolResult::error("Attachments module is not configured."));
+            };
+            super::attachment_tools::call_attachment_tool(
+                self.service,
+                rt,
+                self.settings,
+                self.record,
+                caller,
+                att_tool,
+                args,
+            )
+            .await
+        }
+        #[cfg(not(feature = "attachments"))]
+        {
+            let _ = args;
+            Ok(ToolResult::error("Attachments module is not enabled."))
         }
     }
 

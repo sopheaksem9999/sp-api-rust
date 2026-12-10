@@ -485,6 +485,21 @@ pub struct SpMcpConfig {
     /// loopback origin; non-empty = exactly these origins and nothing else (Rust-only).
     #[env("SP_MCP_ALLOWED_ORIGINS", separator = ",", default = Vec::<String>::new())]
     pub allowed_origins: Vec<String>,
+    /// PHP `record.mcp.attachments.enabled`: exposes the six MCP attachment tools.
+    #[env("SP_MCP_ATTACHMENTS", default = false)]
+    pub attachments_enabled: bool,
+    /// PHP `record.mcp.attachments.max_inline_read_bytes`: max bytes read inline by `attachment_read`.
+    #[env("SP_MCP_ATTACHMENTS_MAX_INLINE_READ_BYTES", default = 262_144)]
+    pub attachments_max_inline_read_bytes: u64,
+    /// PHP `record.mcp.attachments.max_inline_upload_bytes`: max decoded bytes accepted by `attachment_upload`.
+    #[env("SP_MCP_ATTACHMENTS_MAX_INLINE_UPLOAD_BYTES", default = 1_048_576)]
+    pub attachments_max_inline_upload_bytes: u64,
+    /// PHP `record.mcp.attachments.scopes.read`.
+    #[env("SP_MCP_ATTACHMENTS_READ_SCOPE", default = "attachment:read")]
+    pub attachments_read_scope: String,
+    /// PHP `record.mcp.attachments.scopes.write`.
+    #[env("SP_MCP_ATTACHMENTS_WRITE_SCOPE", default = "attachment:write")]
+    pub attachments_write_scope: String,
 }
 
 impl std::fmt::Debug for SpMcpConfig {

@@ -118,6 +118,10 @@ impl ToolError {
     pub fn not_found() -> Self {
         Self::new(-32601, "Tool not found")
     }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new(-32602, message)
+    }
 }
 
 /// The answer of a tool call.

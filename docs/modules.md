@@ -86,6 +86,15 @@ Two endpoints, both off by default:
 
 Exposure defaults are stricter than PHP: `SP_MCP_MODE=allowlist` shows only tables with `mcp(true)`, `SP_MCP_READ_ONLY=true` removes write tools, and the schema token must be at least 16 bytes.
 
+### MCP attachment tools
+
+Set `SP_MCP_ATTACHMENTS=true` (requires the `attachments` module to be enabled) to register six attachment tools (`attachment_list`, `attachment_get`, `attachment_read`, `attachment_upload`, `attachment_create_upload_url`, `attachment_complete_upload`), governed by `sp_attachments` table exposure, `SP_MCP_READ_ONLY`, two-layer scopes (`mcp:read|mcp:write` plus `attachment:read|attachment:write`), and `view:attachment` / `create:attachment` / `delete:attachment` permissions.
+
+Known limits:
+- Signed preview links returned by `attachment_read` for oversized files stay valid until their TTL expires and can be replayed within that window.
+- Completion-token single-use tracking is per process (multi-instance deployments rely on shared state or unique `(disk, path)` constraints).
+- Whole-object preview downloads are buffered in memory up to `max_serve_mb`; inline range reads in `attachment_read` read only the requested slice.
+
 ### Allowed origins
 
 Browser requests to the HTTP endpoints carry an `Origin` header. A request from an origin that is not allowed gets `403` (JSON-RPC `-32000`) before authentication. Requests without `Origin` are not checked.

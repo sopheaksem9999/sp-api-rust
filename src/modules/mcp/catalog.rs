@@ -58,16 +58,24 @@ impl<'a> ToolCatalog<'a> {
         let mut tools = self.schema();
         if !schema_only {
             tools.extend(self.data(Some(self.settings.read_only), true));
+            tools.extend(super::attachment_tools::catalog_tools(
+                self.registry,
+                self.settings,
+            ));
         }
         match principal {
             None => tools,
             Some(principal) => tools
                 .into_iter()
                 .filter(|tool| {
+                    let is_att =
+                        super::attachment_tools::AttachmentTool::from_name(&tool.name).is_some();
                     if tool.changes_data() {
                         self.settings.can_write(principal)
+                            && (!is_att || self.settings.can_write_attachment(principal))
                     } else {
                         self.settings.can_read(principal)
+                            && (!is_att || self.settings.can_read_attachment(principal))
                     }
                 })
                 .collect(),

@@ -76,6 +76,80 @@ impl ExposureMode {
     }
 }
 
+/// Settings for MCP attachment tools (`SP_MCP_ATTACHMENTS*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentMcpSettings {
+    pub enabled: bool,
+    pub max_inline_read_bytes: usize,
+    pub max_inline_upload_bytes: usize,
+    pub read_scope: String,
+    pub write_scope: String,
+}
+
+impl Default for AttachmentMcpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_inline_read_bytes: 262_144,
+            max_inline_upload_bytes: 1_048_576,
+            read_scope: "attachment:read".to_owned(),
+            write_scope: "attachment:write".to_owned(),
+        }
+    }
+}
+
+impl AttachmentMcpSettings {
+    pub fn from_config(config: &SpMcpConfig) -> Self {
+        Self {
+            enabled: config.attachments_enabled,
+            max_inline_read_bytes: usize::try_from(config.attachments_max_inline_read_bytes)
+                .unwrap_or(usize::MAX),
+            max_inline_upload_bytes: usize::try_from(config.attachments_max_inline_upload_bytes)
+                .unwrap_or(usize::MAX),
+            read_scope: config.attachments_read_scope.trim().to_owned(),
+            write_scope: config.attachments_write_scope.trim().to_owned(),
+        }
+    }
+
+    pub fn validate(
+        &self,
+        module_max_upload_bytes: u64,
+        attachments_enabled: bool,
+    ) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !attachments_enabled {
+            return Err(
+                "SP_MCP_ATTACHMENTS is true, but the attachments module is disabled.".to_owned(),
+            );
+        }
+        if self.max_inline_read_bytes < 1024
+            || (self.max_inline_read_bytes as u64) > module_max_upload_bytes
+        {
+            return Err(format!(
+                "SP_MCP_ATTACHMENTS_MAX_INLINE_READ_BYTES ({}) must be between 1024 and {module_max_upload_bytes}.",
+                self.max_inline_read_bytes
+            ));
+        }
+        if self.max_inline_upload_bytes < 1024
+            || (self.max_inline_upload_bytes as u64) > module_max_upload_bytes
+        {
+            return Err(format!(
+                "SP_MCP_ATTACHMENTS_MAX_INLINE_UPLOAD_BYTES ({}) must be between 1024 and {module_max_upload_bytes}.",
+                self.max_inline_upload_bytes
+            ));
+        }
+        if self.read_scope.is_empty() || self.write_scope.is_empty() {
+            return Err(
+                "SP_MCP_ATTACHMENTS_READ_SCOPE and SP_MCP_ATTACHMENTS_WRITE_SCOPE must not be empty."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// The settings every MCP transport shares.
 #[derive(Clone)]
 pub struct McpSettings {
@@ -101,6 +175,7 @@ pub struct McpSettings {
     /// Browser origins allowed to call the HTTP endpoints; empty = same host or loopback.
     pub allowed_origins: Vec<String>,
     schema_token: Option<String>,
+    pub attachments: AttachmentMcpSettings,
 }
 
 impl std::fmt::Debug for McpSettings {
@@ -136,6 +211,7 @@ impl Default for McpSettings {
             rpc_prefix: "rpc".to_owned(),
             allowed_origins: Vec::new(),
             schema_token: None,
+            attachments: AttachmentMcpSettings::default(),
         }
     }
 }
@@ -165,7 +241,22 @@ impl McpSettings {
                 .filter(|o| !o.is_empty())
                 .collect(),
             schema_token: config.schema_token.clone(),
+            attachments: AttachmentMcpSettings::from_config(config),
         }
+    }
+
+    pub fn can_read_attachment(&self, principal: &McpPrincipal) -> bool {
+        principal
+            .scopes
+            .iter()
+            .any(|s| s == &self.attachments.read_scope || s == &self.attachments.write_scope)
+    }
+
+    pub fn can_write_attachment(&self, principal: &McpPrincipal) -> bool {
+        principal
+            .scopes
+            .iter()
+            .any(|s| s == &self.attachments.write_scope)
     }
 
     /// Sets the schema token (tests, hosts that read it from a secret store).

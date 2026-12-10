@@ -113,6 +113,38 @@ fn valid_extension(ext: &str) -> bool {
     !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Whether `key` matches the generated key layout (any tenant segment).
+pub fn is_valid_key_layout(prefix: &str, key: &str) -> bool {
+    let prefix = prefix.trim_matches('/');
+    let Some(rest) = key.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [vis, tenant_seg, y, m, d, file] = parts.as_slice() else {
+        return false;
+    };
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if !matches!(*vis, "public" | "private")
+        || tenant_seg.is_empty()
+        || !tenant_seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || !digits(y, 4)
+        || !digits(m, 2)
+        || !digits(d, 2)
+    {
+        return false;
+    }
+    let (stem, ext) = match file.split_once('.') {
+        Some((stem, ext)) => (stem, Some(ext)),
+        None => (*file, None),
+    };
+    uuid::Uuid::parse_str(stem).is_ok() && stem.len() == 36 && ext.is_none_or(valid_extension)
+}
+
 /// Whether `key` is exactly what [`generate_key`] produces for this tenant and prefix: no
 /// `..`, no NUL, no separators beyond the fixed layout, no other tenant's segment.
 pub fn is_valid_key(prefix: &str, tenant: Option<&str>, key: &str) -> bool {

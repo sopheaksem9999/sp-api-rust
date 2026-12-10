@@ -4,6 +4,7 @@ use laravel::axum::body::Bytes;
 use laravel::time::Timestamp;
 use serde_json::{Map, Value, json};
 
+use super::core::{self, CoreCaller, CoreError, eq};
 use super::form::{Input, UploadedFile, Validator};
 use super::image::{
     Fit, ImageFormat, ResizeSpec, count_frames, probe_dimensions, within_animation_cap,
@@ -17,15 +18,14 @@ use super::security::{
 };
 use super::storage::{StorageError, generate_key, is_valid_key};
 use super::{
-    AttachmentAccess, AttachmentRuntime, SP_ATTACHMENT_FOLDERS, SP_ATTACHMENT_LINKS,
-    SP_ATTACHMENTS, TargetAction, VISIBILITIES, is_temp_visibility,
+    AttachmentRuntime, SP_ATTACHMENT_FOLDERS, SP_ATTACHMENT_LINKS, SP_ATTACHMENTS, TargetAction,
+    VISIBILITIES, is_temp_visibility,
 };
 use crate::auth::{Action, AuthenticatedPrincipal, forbidden, unauthenticated};
 use crate::crud::sanitize::sanitize_record;
 use crate::crud::service::ListOptions;
 use crate::crud::validation::WriteOptions;
 use crate::error::{HttpErrorCode, SpApiError};
-use crate::http::handlers::records::parse_path_id;
 use crate::modules::rpc::{JsonReply, RawReply, RpcContext};
 use crate::query::datetime::format_instant;
 
@@ -96,7 +96,7 @@ fn tenant_opts(ctx: &RpcContext) -> WriteOptions {
 }
 
 fn valid_uuid(value: &str) -> bool {
-    value.len() == 36 && uuid::Uuid::parse_str(value).is_ok()
+    core::valid_uuid(value)
 }
 
 /// The canonical (lower-case, hyphenated) form of a UUID; anything else is returned as it
@@ -141,11 +141,9 @@ async fn find_row(
     id: Value,
     opts: &WriteOptions,
 ) -> Res<Option<Value>> {
-    match ctx.records().show(table, &id, opts, false).await {
-        Ok(row) => Ok(Some(row)),
-        Err(e) if e.status() == 404 => Ok(None),
-        Err(e) => Err(e),
-    }
+    core::find_row(ctx.records(), table, id, opts)
+        .await
+        .map_err(CoreError::into_sp_api_error)
 }
 
 /// Every row of `table` matching `filters`, following the cursor (rows are sanitised: hidden
@@ -156,31 +154,9 @@ async fn list_rows(
     filters: &[(&str, String)],
     opts: &WriteOptions,
 ) -> Res<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut cursor = String::new();
-    for _ in 0..200 {
-        let mut params: Vec<(&str, &str)> = filters.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        params.push(("per_page", "500"));
-        params.push(("skip_total", "true"));
-        if !cursor.is_empty() {
-            params.push(("cursor", cursor.as_str()));
-        }
-        let page = ctx
-            .records()
-            .list(table, &params, opts, &ListOptions::default())
-            .await?;
-        let next = page.x_cursor.clone();
-        out.extend(page.rows);
-        if next.is_empty() {
-            break;
-        }
-        cursor = next;
-    }
-    Ok(out)
-}
-
-fn eq(value: &str) -> String {
-    format!("eq.{value}")
+    core::list_rows(ctx.records(), table, filters, opts)
+        .await
+        .map_err(CoreError::into_sp_api_error)
 }
 
 /// The attachment as the API shows it. `created_by` (the uploader's user id) is only for the
@@ -289,109 +265,20 @@ async fn authorize_target(
     table: &str,
     record_id: &str,
 ) -> Res<()> {
-    let principal = principal(ctx)?;
-    if let Some(authorizer) = &rt.authorizer
-        && !authorizer.authorize(&AttachmentAccess {
-            principal: &principal.id,
-            action,
-            table,
-            record_id,
-            tenant: ctx.tenant.as_deref(),
-        })
-    {
-        return Err(forbidden());
-    }
-    let registry = ctx.records().registry();
-    let schema = registry
-        .get(table)
-        .map_err(|_| not_found("Target record not found"))?
-        .clone();
-    let acted = match action {
-        TargetAction::Read => Action::Read,
-        TargetAction::Link | TargetAction::Unlink => Action::Update,
-    };
-    ctx.records()
-        .access()
-        .authorize_action(&schema, acted, Some(&principal), ctx.tenant.as_deref())
-        .await?;
-    let id = parse_path_id(record_id, &schema);
-    match ctx
-        .records()
-        .show(table, &id, &caller_opts(ctx), false)
+    let caller = CoreCaller::from_rpc(ctx);
+    core::authorize_target(rt, ctx.records(), &caller, action, table, record_id)
         .await
-    {
-        Ok(_) => Ok(()),
-        Err(e) if e.status() == 404 => Err(not_found("Target record not found")),
-        Err(e) => Err(e),
-    }
+        .map_err(CoreError::into_sp_api_error)
 }
 
 /// Whether the caller may read the attachment `row` (already loaded within the tenant): its
 /// uploader, a reader of any record it is linked to, or a holder of the table's read
 /// permission.
 async fn can_read_attachment(rt: &Rt, ctx: &RpcContext, row: &Value) -> Res<bool> {
-    let principal = principal(ctx)?;
-    let tenant = ctx.tenant.as_deref();
-    if row
-        .get("created_by")
-        .and_then(Value::as_str)
-        .is_some_and(|owner| owner == principal.id)
-    {
-        return Ok(true);
-    }
-    let registry = ctx.records().registry();
-    if let Ok(schema) = registry.get(SP_ATTACHMENTS)
-        && ctx
-            .records()
-            .access()
-            .authorize_action(schema, Action::Read, Some(&principal), tenant)
-            .await
-            .is_ok()
-    {
-        return Ok(true);
-    }
-    let id = row_id(row)?;
-    let links = list_rows(
-        ctx,
-        SP_ATTACHMENT_LINKS,
-        &[("attachment_id", eq(&id))],
-        &tenant_opts(ctx),
-    )
-    .await?;
-    // The table-level permission is decided once per table, not once per link; only the
-    // record itself (and the host hook) is looked at per link.
-    let mut tables: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    for link in links {
-        let (table, record_id) = (s(&link, "record_type"), s(&link, "record_id"));
-        if !seen.insert((table.clone(), record_id.clone())) {
-            continue;
-        }
-        let readable = match tables.get(&table) {
-            Some(readable) => *readable,
-            None => {
-                let readable = match registry.get(&table) {
-                    Ok(schema) => ctx
-                        .records()
-                        .access()
-                        .authorize_action(schema, Action::Read, Some(&principal), tenant)
-                        .await
-                        .is_ok(),
-                    Err(_) => false,
-                };
-                tables.insert(table.clone(), readable);
-                readable
-            }
-        };
-        if readable
-            && authorize_target(rt, ctx, TargetAction::Read, &table, &record_id)
-                .await
-                .is_ok()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let caller = CoreCaller::from_rpc(ctx);
+    core::can_read_attachment(rt, ctx.records(), &caller, row)
+        .await
+        .map_err(CoreError::into_sp_api_error)
 }
 
 async fn load_attachment(ctx: &RpcContext, id: &str) -> Res<Value> {
@@ -494,30 +381,21 @@ impl Common {
 }
 
 async fn check_folder(ctx: &RpcContext, folder_id: Option<&str>) -> Res<()> {
-    let Some(folder_id) = folder_id else {
-        return Ok(());
-    };
-    if !valid_uuid(folder_id) {
-        return Err(rejected("Folder not found"));
-    }
-    match find_row(
-        ctx,
-        SP_ATTACHMENT_FOLDERS,
-        json!(folder_id),
-        &tenant_opts(ctx),
-    )
-    .await?
-    {
-        Some(_) => Ok(()),
-        None => Err(rejected("Folder not found")),
-    }
+    let caller = CoreCaller::from_rpc(ctx);
+    core::check_folder(ctx.records(), &caller, folder_id)
+        .await
+        .map_err(CoreError::into_sp_api_error)
 }
 
 async fn check_requested_link(rt: &Rt, ctx: &RpcContext, common: &Common) -> Res<()> {
-    if let Some((table, id)) = common.link_target() {
-        authorize_target(rt, ctx, TargetAction::Link, table, id).await?;
-    }
-    Ok(())
+    let caller = CoreCaller::from_rpc(ctx);
+    let (record_type, record_id) = match common.link_target() {
+        Some((t, i)) => (Some(t), Some(i)),
+        None => (None, None),
+    };
+    core::check_requested_link(rt, ctx.records(), &caller, record_type, record_id)
+        .await
+        .map_err(CoreError::into_sp_api_error)
 }
 
 fn reject_message(reject: &UploadReject) -> SpApiError {
@@ -562,36 +440,6 @@ async fn insert_attachment(
         .await
 }
 
-/// Removes an attachment's links and row; the row's delete trigger then removes the file, so
-/// a row is never left pointing at a missing file (an orphaned file is the worse-case
-/// leftover, and the next cleanup cannot see it either way).
-async fn discard_attachment(ctx: &RpcContext, id: &str) {
-    let opts = tenant_opts(ctx);
-    if let Ok(Some(_)) = find_row(ctx, SP_ATTACHMENTS, json!(id), &opts).await {
-        if let Ok(links) = list_rows(
-            ctx,
-            SP_ATTACHMENT_LINKS,
-            &[("attachment_id", eq(id))],
-            &opts,
-        )
-        .await
-        {
-            for link in links {
-                if let Some(link_id) = link.get("id") {
-                    let _ = ctx
-                        .records()
-                        .delete(SP_ATTACHMENT_LINKS, link_id, &opts, None)
-                        .await;
-                }
-            }
-        }
-        let _ = ctx
-            .records()
-            .delete(SP_ATTACHMENTS, &json!(id), &opts, None)
-            .await;
-    }
-}
-
 async fn create_link(
     ctx: &RpcContext,
     attachment_id: &str,
@@ -599,199 +447,36 @@ async fn create_link(
     record_id: &str,
     collection: &str,
 ) -> Res<Value> {
-    // The unique `(attachment, record, collection)` index is the real guard; checking first
-    // keeps the in-memory store (and a racing request) from creating a twin.
-    let existing = list_rows(
-        ctx,
-        SP_ATTACHMENT_LINKS,
-        &[
-            ("attachment_id", eq(attachment_id)),
-            ("record_type", eq(table)),
-            ("record_id", eq(record_id)),
-            ("collection_name", eq(collection)),
-        ],
-        &tenant_opts(ctx),
+    let caller = CoreCaller::from_rpc(ctx);
+    core::create_link(
+        ctx.records(),
+        &caller,
+        attachment_id,
+        table,
+        record_id,
+        collection,
     )
-    .await?;
-    if let Some(first) = existing.into_iter().next() {
-        return Ok(first);
-    }
-    ctx.records()
-        .create(
-            SP_ATTACHMENT_LINKS,
-            json!({
-                "attachment_id": attachment_id,
-                "record_id": record_id,
-                "record_type": table,
-                "collection_name": collection,
-            }),
-            &tenant_opts(ctx),
-        )
-        .await
+    .await
+    .map_err(CoreError::into_sp_api_error)
 }
 
-/// Puts a removed link back exactly as it was: same id, same timestamps.
-async fn restore_link(ctx: &RpcContext, link: &Value) -> Res<()> {
-    let mut payload = json!({
-        "id": link.get("id"),
-        "attachment_id": link.get("attachment_id"),
-        "record_id": link.get("record_id"),
-        "record_type": link.get("record_type"),
-        "collection_name": link.get("collection_name"),
-    });
-    if let Some(map) = payload.as_object_mut() {
-        for stamp in ["created_at", "updated_at"] {
-            if let Some(value) = link.get(stamp).filter(|v| !v.is_null()) {
-                map.insert(stamp.to_owned(), value.clone());
-            }
-        }
-    }
-    let opts = WriteOptions {
-        override_timestamps: true,
-        ..tenant_opts(ctx)
-    };
-    ctx.records()
-        .create(SP_ATTACHMENT_LINKS, payload, &opts)
-        .await
-        .map(|_| ())
-}
-
-/// Links a new attachment to the requested record and, with `replace_old`, then removes the
-/// other links of the same `(record_type, record_id, collection_name)` (whoever made them:
-/// PHP's tenant-wide scope) and the attachments nothing else links to.
-///
-/// The new attachment and its link are created first. The old state is read next, then the
-/// old links are removed one by one; if anything in that sequence fails, the old links
-/// already removed are put back and the new attachment is removed, so the caller sees the
-/// error and the record keeps exactly what it had. Only when every old link is gone are the
-/// attachments left without a link deleted (row first, then the file), best effort.
 async fn link_if_requested(ctx: &RpcContext, common: &Common, attachment_id: &str) -> Res<()> {
     let Some((table, record_id)) = common.link_target() else {
         return Ok(());
     };
     let collection = common.collection_name.as_deref().unwrap_or("default");
-    let new_link = match create_link(ctx, attachment_id, table, record_id, collection).await {
-        Ok(link) => link,
-        Err(e) => {
-            discard_attachment(ctx, attachment_id).await;
-            return Err(e);
-        }
-    };
-    if !common.replace_old {
-        return Ok(());
-    }
-    let new_link_id = new_link.get("id").cloned();
-    let (old_links, orphans) = match plan_replacement(
-        ctx,
-        (table, record_id, collection),
+    let caller = CoreCaller::from_rpc(ctx);
+    core::link_if_requested(
+        ctx.records(),
+        &caller,
         attachment_id,
-        new_link_id.as_ref(),
+        table,
+        record_id,
+        collection,
+        common.replace_old,
     )
     .await
-    {
-        Ok(plan) => plan,
-        Err(e) => {
-            roll_back_new(ctx, attachment_id, new_link_id.as_ref()).await;
-            return Err(e);
-        }
-    };
-    let opts = tenant_opts(ctx);
-    let mut removed: Vec<&Value> = Vec::new();
-    for old in &old_links {
-        let Some(old_id) = old.get("id") else {
-            continue;
-        };
-        if let Err(e) = ctx
-            .records()
-            .delete(SP_ATTACHMENT_LINKS, old_id, &opts, None)
-            .await
-        {
-            let mut lost = 0usize;
-            for gone in removed {
-                if restore_link(ctx, gone).await.is_err() {
-                    lost += 1;
-                }
-            }
-            roll_back_new(ctx, attachment_id, new_link_id.as_ref()).await;
-            // A link that cannot be put back is a data loss the caller must hear about.
-            if lost > 0 {
-                return Err(SpApiError::new(
-                    500,
-                    HttpErrorCode::InternalServerError,
-                    // Fixed text: the original failure class (its HTTP status) and the count.
-                    format!(
-                        "The replacement failed (HTTP {}) and {lost} previous link(s) could not be restored.",
-                        e.status()
-                    ),
-                ));
-            }
-            return Err(e);
-        }
-        removed.push(old);
-    }
-    for orphan in orphans {
-        discard_attachment(ctx, &orphan).await;
-    }
-    Ok(())
-}
-
-/// The links to remove and the attachments that nothing else will link to afterwards.
-async fn plan_replacement(
-    ctx: &RpcContext,
-    (table, record_id, collection): (&str, &str, &str),
-    attachment_id: &str,
-    new_link_id: Option<&Value>,
-) -> Res<(Vec<Value>, Vec<String>)> {
-    let opts = tenant_opts(ctx);
-    let old_links: Vec<Value> = list_rows(
-        ctx,
-        SP_ATTACHMENT_LINKS,
-        &[
-            ("record_type", eq(table)),
-            ("record_id", eq(record_id)),
-            ("collection_name", eq(collection)),
-        ],
-        &opts,
-    )
-    .await?
-    .into_iter()
-    .filter(|l| l.get("id").is_some() && l.get("id") != new_link_id)
-    .collect();
-    let removing: Vec<&Value> = old_links.iter().filter_map(|l| l.get("id")).collect();
-    let mut orphans: Vec<String> = Vec::new();
-    for old in &old_links {
-        let old_attachment = s(old, "attachment_id");
-        if old_attachment.is_empty()
-            || old_attachment == attachment_id
-            || orphans.contains(&old_attachment)
-        {
-            continue;
-        }
-        let others = list_rows(
-            ctx,
-            SP_ATTACHMENT_LINKS,
-            &[("attachment_id", eq(&old_attachment))],
-            &opts,
-        )
-        .await?;
-        if others
-            .iter()
-            .all(|l| l.get("id").is_some_and(|id| removing.contains(&id)))
-        {
-            orphans.push(old_attachment);
-        }
-    }
-    Ok((old_links, orphans))
-}
-
-async fn roll_back_new(ctx: &RpcContext, attachment_id: &str, new_link_id: Option<&Value>) {
-    if let Some(id) = new_link_id {
-        let _ = ctx
-            .records()
-            .delete(SP_ATTACHMENT_LINKS, id, &tenant_opts(ctx), None)
-            .await;
-    }
-    discard_attachment(ctx, attachment_id).await;
+    .map_err(CoreError::into_sp_api_error)
 }
 
 async fn finish_new_attachment(

@@ -180,6 +180,10 @@ See [Record tenancy](/guide/record-tenancy) for how the tenant is resolved.
 | `SP_MCP_REQUEST_DEADLINE` | `60` | **Rust-only.** Seconds a whole request may run |
 | `SP_MCP_SCHEMA_FAILURE_LIMIT` | `10` | **Rust-only.** Failed token attempts per minute before `429`; `0` is off |
 | `SP_MCP_ALLOWED_ORIGINS` | empty | **Rust-only.** Browser origins allowed to call the HTTP endpoints. See [Modules](/rust/modules#mcp-and-ai) |
+| `SP_MCP_ATTACHMENTS` | `false` | Expose the six MCP attachment tools (`attachment_*`); requires `SP_ATTACHMENTS_ENABLED=true` |
+| `SP_MCP_ATTACHMENTS_MAX_INLINE_READ_BYTES` | `262144` | Max bytes returned inline by `attachment_read` (1024..=`max_upload_kb * 1024`) |
+| `SP_MCP_ATTACHMENTS_MAX_INLINE_UPLOAD_BYTES` | `1048576` | Max decoded bytes accepted by `attachment_upload` (1024..=`max_upload_kb * 1024`) |
+| `SP_MCP_ATTACHMENTS_READ_SCOPE` / `SP_MCP_ATTACHMENTS_WRITE_SCOPE` | `attachment:read` / `attachment:write` | Required attachment-layer MCP scopes |
 
 ## Related Docs
 
