@@ -11,7 +11,7 @@
 //! never tenant-scoped. Indexed string columns are bounded to 191 characters (PHP
 //! `INDEX_SAFE_LENGTH`).
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::db::schema::{Blueprint, ColumnDefinition};
 
 use crate::config::SpRecordConfig;
@@ -74,7 +74,7 @@ impl Layout {
     }
 }
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let layout = Layout::from_config();
 
     let l = layout.clone();

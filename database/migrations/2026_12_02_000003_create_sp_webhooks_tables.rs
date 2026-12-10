@@ -8,10 +8,10 @@
 //! (`SP_TENANT_COLUMN`). Like PHP the tables are created whether or not
 //! `SP_WEBHOOKS_ENABLED` is on; without the crate's `webhooks` feature this is a no-op.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 #[cfg(feature = "webhooks")]
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     use crate::config::SpRecordConfig;
 
     let config = laravel::config();
@@ -75,6 +75,6 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 
 #[cfg(not(feature = "webhooks"))]
-pub async fn migrate(_tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(_tx: &mut Transaction<'_>) -> laravel::Result<()> {
     Ok(())
 }

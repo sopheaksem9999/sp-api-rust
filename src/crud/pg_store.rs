@@ -1,7 +1,7 @@
 //! PostgreSQL [`RecordStore`] (SPAPI-109): the SQL record store over `laravel::db`.
 //!
 //! One [`PgTx`] is one PostgreSQL transaction on its own pooled connection
-//! (`Connection<Postgres>::begin`), so a request's statements all see the same
+//! (`Connection::begin`), so a request's statements all see the same
 //! `set_config('app.tenant_id', .., true)` and it ends with the transaction (see the store
 //! contract in [`crate::http::middleware::pg_tenant`] and `docs/store-requirements.md`).
 //!
@@ -42,8 +42,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use laravel::db::sqlx::postgres::PgRow;
-use laravel::db::sqlx::{AssertSqlSafe, Postgres, Row};
+use laravel::db::{AssertSqlSafe, Row};
 use laravel::db::{Connection, Transaction};
 use serde_json::{Map, Value};
 
@@ -67,7 +66,7 @@ const UTC_STATEMENT: &str = "SELECT set_config('TimeZone', 'UTC', true)";
 /// Where a store gets its connection.
 #[derive(Clone)]
 enum Source {
-    Fixed(Connection<Postgres>),
+    Fixed(Connection),
     /// The application's default `laravel::db` connection, resolved when a transaction begins
     /// (the store is built before the database manager is ready).
     Default,
@@ -86,7 +85,7 @@ pub struct PgRecordStore {
 impl PgRecordStore {
     /// A store on `connection` (for example `laravel::db::default_connection()?.typed()`, which
     /// fails when the connection is not PostgreSQL).
-    pub fn new(connection: Connection<Postgres>) -> Self {
+    pub fn new(connection: Connection) -> Self {
         Self {
             connection: Source::Fixed(connection),
             log_statements: false,
@@ -104,11 +103,10 @@ impl PgRecordStore {
 
     /// The connection transactions run on; an error when the default connection is not
     /// PostgreSQL.
-    pub fn connection(&self) -> Result<Connection<Postgres>, SpApiError> {
+    pub fn connection(&self) -> Result<Connection, SpApiError> {
         match &self.connection {
             Source::Fixed(connection) => Ok(connection.clone()),
             Source::Default => laravel::db::default_connection()
-                .and_then(|connection| connection.typed::<Postgres>())
                 .map_err(db_error),
         }
     }
@@ -182,7 +180,7 @@ impl PgRecordStore {
 
 /// One open PostgreSQL transaction of a [`PgRecordStore`].
 pub struct PgTx {
-    tx: Transaction<'static, Postgres>,
+    tx: Transaction<'static>,
     /// The tenant the context currently carries (`None`: nothing applied yet; `Some(None)`:
     /// applied as no tenant).
     tenant: Option<Option<String>>,
@@ -199,7 +197,7 @@ impl PgTx {
         &mut self,
         sql: String,
         binds: Vec<BindValue>,
-    ) -> Result<Vec<PgRow>, SpApiError> {
+    ) -> Result<Vec<Row>, SpApiError> {
         if let Some(log) = &mut self.log {
             log.push(sql.clone());
         }
@@ -267,7 +265,7 @@ impl PgTx {
         self.apply_tenant(tenant).await?;
         let rows = self.rows(sql, binds).await?;
         rows.iter()
-            .map(|row| row.try_get::<Value, _>("record").map_err(sqlx_error))
+            .map(|row| row.try_get::<Value>("record").map_err(sqlx_error))
             .collect()
     }
 }
@@ -287,10 +285,11 @@ fn db_error(error: laravel::Error) -> SpApiError {
 /// neither the constraint nor the values (they can reveal other tenants' data).
 fn constraint_error(error: &laravel::Error) -> Option<SpApiError> {
     let code = error.chain().find_map(|cause| {
-        match cause.downcast_ref::<laravel::db::sqlx::Error>()? {
-            laravel::db::sqlx::Error::Database(db) => db.code().map(|c| c.into_owned()),
-            _ => None,
-        }
+        cause
+            .downcast_ref::<laravel::db::DatabaseError>()?
+            .as_server_error()?
+            .code
+            .clone()
     })?;
     let message = match code.as_str() {
         "23505" => "A record with the same unique value already exists.",
@@ -305,7 +304,7 @@ fn constraint_error(error: &laravel::Error) -> Option<SpApiError> {
     Some(SpApiError::validation("Validation failed", errors))
 }
 
-fn sqlx_error(_: laravel::db::sqlx::Error) -> SpApiError {
+fn sqlx_error(_: laravel::Error) -> SpApiError {
     internal("Database error.")
 }
 
@@ -522,9 +521,9 @@ fn key_predicates(
     Ok(true)
 }
 
-fn first_record(rows: &[PgRow]) -> Result<Option<Value>, SpApiError> {
+fn first_record(rows: &[Row]) -> Result<Option<Value>, SpApiError> {
     rows.first()
-        .map(|row| row.try_get::<Value, _>("record").map_err(sqlx_error))
+        .map(|row| row.try_get::<Value>("record").map_err(sqlx_error))
         .transpose()
 }
 
