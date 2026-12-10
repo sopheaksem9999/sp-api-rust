@@ -33,6 +33,7 @@ use crate::query::memory_eval::{apply_keyset, apply_last_boundary, row_matches, 
 use crate::query::parser::FilterExpr;
 use crate::query::select::SelectTree;
 use crate::schema::{IdType, RelationDef, RelationKind, TableRegistry, TableSchema};
+pub use crate::triggers::PublishAction;
 use crate::triggers::{RecordEvent, RecordTrigger, TriggerContext, TriggerRegistry};
 
 /// Parsed optimistic concurrency expectation from `If-Match` or the `expected_version` body field.
@@ -1196,6 +1197,116 @@ impl<S: RecordStore> RecordService<S> {
 
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    /// Publishes a record lifecycle event for a write performed outside the CRUD routes (for
+    /// example, an RPC function writing via SQL), running permission cache flush, webhook
+    /// redaction, query cache invalidation, audit observer, realtime broadcast, and webhooks.
+    /// Call this after the application's own transaction has committed.
+    pub async fn publish_event(
+        &self,
+        table: &str,
+        action: PublishAction,
+        record_before: Option<Value>,
+        record_after: Option<Value>,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        self.publish_event_inner(table, action, record_before, record_after, opts, false)
+            .await
+    }
+
+    /// Like [`Self::publish_event`], but skips the audit observer (for callers that already
+    /// wrote their own audit row).
+    pub async fn publish_event_without_audit(
+        &self,
+        table: &str,
+        action: PublishAction,
+        record_before: Option<Value>,
+        record_after: Option<Value>,
+        opts: &WriteOptions,
+    ) -> Result<(), SpApiError> {
+        self.publish_event_inner(table, action, record_before, record_after, opts, true)
+            .await
+    }
+
+    /// Publishes a batch of [`RecordEvent`]s through the same sinks as a CRUD write.
+    pub async fn publish_events(
+        &self,
+        events: Vec<RecordEvent>,
+        opts: &WriteOptions,
+        skip_audit: bool,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        self.emit_events_with_options(events, opts, skip_audit)
+            .await;
+    }
+
+    async fn publish_event_inner(
+        &self,
+        table: &str,
+        action: PublishAction,
+        record_before: Option<Value>,
+        record_after: Option<Value>,
+        opts: &WriteOptions,
+        skip_audit: bool,
+    ) -> Result<(), SpApiError> {
+        let schema = self.registry.get(table)?.clone();
+        let sanitize = |row: Value| sanitize_row(row, &schema);
+        let before = record_before.map(sanitize);
+        let after = record_after.map(sanitize);
+        let primary = match action {
+            PublishAction::Deleted | PublishAction::ForceDeleted => after
+                .clone()
+                .or_else(|| before.clone())
+                .unwrap_or_else(|| Value::Object(Map::new())),
+            PublishAction::Created | PublishAction::Updated | PublishAction::Restored => after
+                .clone()
+                .or_else(|| before.clone())
+                .unwrap_or_else(|| Value::Object(Map::new())),
+        };
+        let id = primary
+            .get(&schema.primary_key)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let event = match action {
+            PublishAction::Created => RecordEvent::RecordCreated {
+                table: schema.name.clone(),
+                id,
+                record: primary,
+                tenant_id: opts.tenant_id.clone(),
+                nested: false,
+            },
+            PublishAction::Updated => RecordEvent::RecordUpdated {
+                table: schema.name.clone(),
+                id,
+                record: primary,
+                tenant_id: opts.tenant_id.clone(),
+                previous: before,
+            },
+            PublishAction::Deleted => RecordEvent::RecordDeleted {
+                table: schema.name.clone(),
+                id,
+                record: primary,
+                tenant_id: opts.tenant_id.clone(),
+            },
+            PublishAction::Restored => RecordEvent::RecordRestored {
+                table: schema.name.clone(),
+                id,
+                record: primary,
+                tenant_id: opts.tenant_id.clone(),
+            },
+            PublishAction::ForceDeleted => RecordEvent::RecordForceDeleted {
+                table: schema.name.clone(),
+                id,
+                record: primary,
+                tenant_id: opts.tenant_id.clone(),
+            },
+        };
+        self.emit_events_with_options(vec![event], opts, skip_audit)
+            .await;
+        Ok(())
     }
 
     pub async fn show(
@@ -3285,6 +3396,15 @@ impl<S: RecordStore> RecordService<S> {
     /// skip the invalidation or the sink. A failing or panicking invalidation never stops the
     /// sink.
     async fn emit_events(&self, events: Vec<RecordEvent>, opts: &WriteOptions) {
+        self.emit_events_with_options(events, opts, false).await;
+    }
+
+    async fn emit_events_with_options(
+        &self,
+        events: Vec<RecordEvent>,
+        opts: &WriteOptions,
+        skip_audit: bool,
+    ) {
         self.flush_permissions_if_grants_changed(&events);
         #[cfg(feature = "webhooks")]
         let events: Vec<RecordEvent> = events
@@ -3292,15 +3412,19 @@ impl<S: RecordStore> RecordService<S> {
             .map(|event| crate::modules::webhooks::redact_event(event, &self.registry))
             .collect();
         #[cfg(feature = "audit")]
-        let audit = self.audit.clone().map(|observer| {
-            (
-                observer,
-                events.clone(),
-                crate::modules::audit::AuditContext::capture(opts),
-            )
-        });
+        let audit = if skip_audit {
+            None
+        } else {
+            self.audit.clone().map(|observer| {
+                (
+                    observer,
+                    events.clone(),
+                    crate::modules::audit::AuditContext::capture(opts),
+                )
+            })
+        };
         #[cfg(not(feature = "audit"))]
-        let _ = opts;
+        let _ = (opts, skip_audit);
         #[cfg(feature = "webhooks")]
         let webhook = self
             .webhook
