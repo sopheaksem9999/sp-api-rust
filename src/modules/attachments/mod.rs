@@ -39,6 +39,7 @@
 #![allow(clippy::result_large_err, clippy::too_many_arguments)]
 
 pub mod cleanup;
+pub mod core;
 pub mod form;
 mod handlers;
 pub mod image;

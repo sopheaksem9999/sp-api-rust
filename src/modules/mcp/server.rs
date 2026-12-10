@@ -34,6 +34,8 @@ pub struct McpRuntime {
     pub limiter: Arc<McpRateLimiter>,
     /// Failed schema-token attempts, across every source.
     pub schema_failures: Arc<FailureThrottle>,
+    #[cfg(feature = "attachments")]
+    pub attachments: Option<Arc<crate::modules::attachments::AttachmentRuntime>>,
 }
 
 impl McpRuntime {
@@ -44,7 +46,18 @@ impl McpRuntime {
             record,
             limiter: Arc::new(McpRateLimiter::new()),
             schema_failures: Arc::new(FailureThrottle::default()),
+            #[cfg(feature = "attachments")]
+            attachments: None,
         }
+    }
+
+    #[cfg(feature = "attachments")]
+    pub fn with_attachments(
+        mut self,
+        attachments: Arc<crate::modules::attachments::AttachmentRuntime>,
+    ) -> Self {
+        self.attachments = Some(attachments);
+        self
     }
 }
 
@@ -277,12 +290,19 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
     }
 
     fn executor(&self) -> ToolExecutor<'a, S> {
-        ToolExecutor::new(
+        let exec = ToolExecutor::new(
             self.service,
             &self.runtime.settings,
             &self.runtime.record,
             self.schema_only,
-        )
+        );
+        #[cfg(feature = "attachments")]
+        let exec = if let Some(att) = &self.runtime.attachments {
+            exec.with_attachments(att)
+        } else {
+            exec
+        };
+        exec
     }
 
     fn initialize(&self, params: &Value) -> Value {

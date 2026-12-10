@@ -20,6 +20,7 @@
 //! notification is ignored; batches are size capped; RPC function tools, the app-registered
 //! tool / resource / prompt extension points and the Laravel MCP driver are not ported.
 
+pub mod attachment_tools;
 pub mod catalog;
 pub mod executor;
 pub mod http;
@@ -33,7 +34,7 @@ pub use catalog::{SCHEMA_TOOLS, ToolCatalog, reserved_table_name, usable_table_n
 pub use executor::ToolExecutor;
 pub use server::{McpOutcome, McpRuntime, McpServer};
 pub use settings::{
-    ExposureMode, FailureThrottle, MIN_SCHEMA_TOKEN_DISTINCT, MIN_SCHEMA_TOKEN_LEN, McpRateLimiter,
-    McpSettings,
+    AttachmentMcpSettings, ExposureMode, FailureThrottle, MIN_SCHEMA_TOKEN_DISTINCT,
+    MIN_SCHEMA_TOKEN_LEN, McpRateLimiter, McpSettings,
 };
 pub use tool::{McpCaller, McpPrincipal, ToolAction, ToolDefinition, ToolError, ToolResult};

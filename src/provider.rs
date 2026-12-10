@@ -735,6 +735,10 @@ impl ServiceProvider for SpApiRustServiceProvider {
             }
         }
         #[cfg(feature = "attachments")]
+        let mut att_runtime_arc: Option<
+            std::sync::Arc<crate::modules::attachments::AttachmentRuntime>,
+        > = None;
+        #[cfg(feature = "attachments")]
         {
             use crate::modules::attachments::{
                 AttachmentRuntime, AttachmentSettings, AttachmentTrigger, LaravelDiskStorage,
@@ -774,7 +778,9 @@ impl ServiceProvider for SpApiRustServiceProvider {
                 if let Some(clock) = hooks.clock.clone() {
                     runtime = runtime.with_clock(clock);
                 }
-                register_rpc(&mut rpc, &std::sync::Arc::new(runtime.clone()));
+                let arc_rt = std::sync::Arc::new(runtime.clone());
+                register_rpc(&mut rpc, &arc_rt);
+                att_runtime_arc = Some(arc_rt);
                 records.register_trigger(
                     crate::modules::attachments::SP_ATTACHMENTS,
                     std::sync::Arc::new(
@@ -849,10 +855,19 @@ impl ServiceProvider for SpApiRustServiceProvider {
         #[cfg(feature = "mcp")]
         {
             use crate::modules::mcp::{McpRuntime, McpSettings};
-            app.instance(McpRuntime::new(
-                McpSettings::from_config(app.config().section::<crate::config::SpMcpConfig>()),
+            let mcp_settings =
+                McpSettings::from_config(app.config().section::<crate::config::SpMcpConfig>());
+            let runtime = McpRuntime::new(
+                mcp_settings,
                 app.config().section::<SpRecordConfig>().clone(),
-            ));
+            );
+            #[cfg(feature = "attachments")]
+            let runtime = if let Some(att_rt) = att_runtime_arc {
+                runtime.with_attachments(att_rt)
+            } else {
+                runtime
+            };
+            app.instance(runtime);
             app.commands().add::<crate::modules::mcp::stdio::McpServe>();
         }
         app.instance(crate::console::ConsoleSettings {
@@ -911,6 +926,25 @@ impl ServiceProvider for SpApiRustServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        #[cfg(feature = "mcp")]
+        {
+            let mcp_settings = crate::modules::mcp::McpSettings::from_config(
+                app.config().section::<crate::config::SpMcpConfig>(),
+            );
+            #[cfg(feature = "attachments")]
+            let (att_enabled, att_max_upload) = {
+                let att_cfg = app.config().section::<crate::config::SpAttachmentsConfig>();
+                (att_cfg.enabled, att_cfg.max_upload_kb.saturating_mul(1024))
+            };
+            #[cfg(not(feature = "attachments"))]
+            let (att_enabled, att_max_upload) = (false, 0u64);
+            if let Err(err) = mcp_settings
+                .attachments
+                .validate(att_max_upload, att_enabled)
+            {
+                return Err(laravel::abort_with(500, err));
+            }
+        }
         let cfg = app.config().section::<SpRecordConfig>();
         if cfg.default_per_page == 0 || cfg.default_per_page > cfg.per_page_max {
             return Err(laravel::abort_with(
