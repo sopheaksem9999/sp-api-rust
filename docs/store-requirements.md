@@ -29,11 +29,11 @@ Known behaviours:
 - A null upsert key inserts a new row, like a unique index; an upsert whose key matches a trashed row updates that row in place.
 - Do not mix tables with different tenant id types in one transaction.
 
-### Audit, attachments and webhooks stay in memory
+### Attachments and webhooks stay in memory
 
-With the PostgreSQL store active, the audit trail, webhook endpoints and deliveries, and attachment records still use their in-memory stores. Enabling any of these modules is a boot error naming the module unless the host calls `SpApiRegistry::acknowledge_in_memory_store()`; when acknowledged, boot prints a warning that lists them. Durable stores for them are follow-up work. The migrations create their SQL tables, but nothing reads them yet.
+With the PostgreSQL store active, audit logs persist to PostgreSQL `sp_audit_logs`, while webhook endpoints and deliveries and attachment records still use their in-memory stores. Enabling webhooks or attachments is a boot error naming the module unless the host calls `SpApiRegistry::acknowledge_in_memory_store()`; when acknowledged, boot prints a warning that lists them. Durable stores for them are follow-up work. The migrations create their SQL tables, but nothing reads them yet.
 
-Commands that delete rows (`sp-api:clean-audit-logs`, `sp-api:clean-webhook-deliveries`) refuse to run against the in-memory store unless the host calls `SpApiRegistry::acknowledge_in_memory_store()`.
+`sp-api:clean-audit-logs` runs against PostgreSQL when `SP_API_RECORD_STORE=postgres`; in memory mode (and for `sp-api:clean-webhook-deliveries` in all modes), retention commands refuse to run unless the host calls `SpApiRegistry::acknowledge_in_memory_store()`.
 
 ### Live tests
 

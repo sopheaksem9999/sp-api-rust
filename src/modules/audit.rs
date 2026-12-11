@@ -48,6 +48,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::{Action, AuthenticatedPrincipal, BoxFuture};
 use crate::config::SpAuditConfig;
+use crate::crud::active::ActiveRecordStore;
 use crate::crud::sanitize;
 use crate::crud::service::{InMemoryRecordStore, ListOptions, RecordService, RecordStore};
 use crate::crud::validation::WriteOptions;
@@ -344,7 +345,7 @@ pub struct AuditLogJob {
 impl AuditLogJob {
     async fn handle(
         self,
-        service: Inject<AuditLogService<InMemoryRecordStore>>,
+        service: Inject<AuditLogService<ActiveRecordStore>>,
     ) -> laravel::Result<()> {
         service.persist(self).await.map_err(|error| {
             laravel::abort_with(
@@ -1888,8 +1889,8 @@ fn tenant_mismatch() -> SpApiError {
 
 /// The tenant every audit read is pinned to (PHP `resolveAuditTenantId`): the request tenant;
 /// a `tenant_id` parameter may repeat it but never switch it.
-fn resolve_tenant(
-    service: &AuditLogService,
+fn resolve_tenant<S: RecordStore + Clone + 'static>(
+    service: &AuditLogService<S>,
     ctx: &RpcContext,
 ) -> Result<Option<String>, SpApiError> {
     let Some(column) = service.tenant_column() else {
@@ -2001,7 +2002,10 @@ fn path_param(ctx: &RpcContext, name: &str) -> String {
     ctx.params.get(name).cloned().unwrap_or_default()
 }
 
-async fn stats_fn(service: AuditLogService, ctx: RpcContext) -> Result<Value, SpApiError> {
+async fn stats_fn<S: RecordStore + Clone + 'static>(
+    service: AuditLogService<S>,
+    ctx: RpcContext,
+) -> Result<Value, SpApiError> {
     let tenant = resolve_tenant(&service, &ctx)?;
     let query = |key: &str| {
         ctx.query
@@ -2038,7 +2042,10 @@ async fn stats_fn(service: AuditLogService, ctx: RpcContext) -> Result<Value, Sp
         .await
 }
 
-async fn timeline_fn(service: AuditLogService, ctx: RpcContext) -> Result<Value, SpApiError> {
+async fn timeline_fn<S: RecordStore + Clone + 'static>(
+    service: AuditLogService<S>,
+    ctx: RpcContext,
+) -> Result<Value, SpApiError> {
     let tenant = resolve_tenant(&service, &ctx)?;
     let entity_type = table_name_from_entity_type(&path_param(&ctx, "entityType"));
     let entity_id = path_param(&ctx, "entityId");
@@ -2057,7 +2064,10 @@ async fn timeline_fn(service: AuditLogService, ctx: RpcContext) -> Result<Value,
     Ok(Value::Array(timeline))
 }
 
-async fn field_stats_fn(service: AuditLogService, ctx: RpcContext) -> Result<Value, SpApiError> {
+async fn field_stats_fn<S: RecordStore + Clone + 'static>(
+    service: AuditLogService<S>,
+    ctx: RpcContext,
+) -> Result<Value, SpApiError> {
     let tenant = resolve_tenant(&service, &ctx)?;
     let entity_type = table_name_from_entity_type(&path_param(&ctx, "entityType"));
     let entity_id = path_param(&ctx, "entityId");
@@ -2081,7 +2091,10 @@ async fn field_stats_fn(service: AuditLogService, ctx: RpcContext) -> Result<Val
 /// `field-stats/{entityType}/{entityId}/{field}` as functions of `sp_audit_logs`
 /// (`GET /{api}/sp_audit_logs/{rpc}/...`). They need authentication (`401` / `10002`) and
 /// the [`MANAGE_AUDIT_LOGS`] permission (`403` / `10008`).
-pub fn register_rpc(registry: &mut RpcRegistry, service: &AuditLogService) {
+pub fn register_rpc<S: RecordStore + Clone + 'static>(
+    registry: &mut RpcRegistry,
+    service: &AuditLogService<S>,
+) {
     let table = service.settings().table.clone();
     let stats = service.clone();
     registry.register_table(

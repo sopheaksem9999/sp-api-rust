@@ -1720,19 +1720,12 @@ fn without(skip: &str) -> Vec<(&'static str, &'static str)> {
 #[cfg(feature = "audit")]
 #[laravel::test]
 #[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
-async fn postgres_store_with_audit_enabled_requires_acknowledgement() {
+async fn postgres_store_with_audit_enabled_boots_without_acknowledgement() {
     let db = fresh_database().await;
-    let err = pg_app(&db, &without("SP_AUDIT_ENABLED"), false)
+    pg_app(&db, &without("SP_AUDIT_ENABLED"), false)
         .boot()
         .await
-        .expect_err("audit is in memory")
-        .to_string();
-    assert!(err.contains("audit"), "{err}");
-    assert!(err.contains("acknowledge_in_memory_store"), "{err}");
-    pg_app(&db, &without("SP_AUDIT_ENABLED"), true)
-        .boot()
-        .await
-        .expect("acknowledged");
+        .expect("audit persists to PostgreSQL without acknowledge_in_memory_store");
 }
 
 #[cfg(feature = "attachments")]
@@ -1792,7 +1785,7 @@ async fn acknowledged_boot_warns_listing_gated_modules() {
         assert!(warning.contains(name), "{warning}");
     }
     #[cfg(feature = "audit")]
-    assert!(warning.contains("audit"), "{warning}");
+    assert!(!warning.contains("audit"), "{warning}");
     #[cfg(feature = "webhooks")]
     assert!(warning.contains("webhooks"), "{warning}");
 }
@@ -2516,4 +2509,187 @@ async fn pg_store_host_record_trigger_rejects_invalid_plan_and_rolls_back() {
         Some("0".to_owned()),
         "rejected trigger must roll back the transaction on PostgreSQL"
     );
+}
+
+#[cfg(feature = "audit")]
+#[laravel::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn audit_module_persists_crud_rows_to_pg_sp_audit_logs() {
+    use std::time::Duration;
+
+    let db = fresh_database().await;
+    {
+        let owner = db.owner_conn().await;
+        owner
+            .conn
+            .query(AssertSqlSafe(
+                "CREATE TABLE sp_audit_logs (
+                    id bigserial PRIMARY KEY,
+                    tenant_id varchar(191),
+                    entity_name varchar(255),
+                    entity_type varchar(255),
+                    entity_id varchar(255),
+                    user_id varchar(255),
+                    event varchar(255),
+                    title varchar(255),
+                    subject varchar(255),
+                    recap text,
+                    old_data jsonb,
+                    new_data jsonb,
+                    metadata jsonb,
+                    ip_address varchar(255),
+                    user_agent varchar(255),
+                    request_id varchar(255),
+                    created_at timestamptz,
+                    updated_at timestamptz
+                );
+                GRANT SELECT, INSERT, UPDATE, DELETE ON sp_audit_logs TO sp_store_test_role;
+                GRANT USAGE, SELECT ON SEQUENCE sp_audit_logs_id_seq TO sp_store_test_role;"
+                    .to_owned(),
+            ))
+            .statement()
+            .await
+            .expect("create sp_audit_logs table");
+    }
+
+    let url = pg_url(&db);
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL".to_owned(), url),
+            ("SP_API_RECORD_STORE".to_owned(), "postgres".to_owned()),
+            ("SP_API_RECORD_STORE_VALIDATE".to_owned(), "true".to_owned()),
+            ("SP_ENABLE_TENANT_ID".to_owned(), "true".to_owned()),
+            ("SP_AUDIT_ENABLED".to_owned(), "true".to_owned()),
+            ("SP_AUDIT_QUEUE_ENABLED".to_owned(), "false".to_owned()),
+            ("SP_ATTACHMENTS_ENABLED".to_owned(), "false".to_owned()),
+            ("SP_WEBHOOKS_ENABLED".to_owned(), "false".to_owned()),
+        ])
+        .with_providers(|providers| {
+            providers.add(SpApiRustServiceProvider::new(|reg| {
+                reg.register_table(
+                    harness::docs()
+                        .auth_read(false)
+                        .auth_write(false)
+                        .conflict_key(["tenant_id", "title"]),
+                );
+                // Override sp_audit_logs auth so the test can also verify HTTP reads without
+                // needing a permission store table in the snapshot.
+                reg.register_table(
+                    sp_api_rust::modules::audit::audit_logs_table(
+                        sp_api_rust::schema::IdType::Integer,
+                        Some("tenant_id"),
+                    )
+                    .auth_read(false),
+                );
+            }));
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(sp_api_rust::http::middleware::RequestIdMiddleware);
+            middleware.append(sp_api_rust::http::PackageEnvelopeErrorMiddleware);
+        })
+        .with_routing(|routing, config| {
+            let sp_cfg = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| {
+                sp_api_rust::http::router::register_api_routes(route, &sp_cfg);
+            });
+        })
+        .create();
+    app.boot()
+        .await
+        .expect("boots with audit enabled and no acknowledge_in_memory_store");
+
+    // 1. Create
+    let created = app
+        .post("/api/v1/store_docs")
+        .header("X-Tenant-ID", UUID_A)
+        .header("User-Agent", "sp-api-test/1.0")
+        .header("X-Request-ID", "req-audit-1")
+        .json(json!({"title": "Audit Doc v1", "body": {"k": "v1"}}))
+        .await;
+    created.assert_status(201);
+    let doc_id = created.json()["data"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Update
+    app.put(format!("/api/v1/store_docs/{doc_id}"))
+        .header("X-Tenant-ID", UUID_A)
+        .header("User-Agent", "sp-api-test/1.0")
+        .header("X-Request-ID", "req-audit-2")
+        .json(json!({"title": "Audit Doc v2", "body": {"k": "v2"}}))
+        .await
+        .assert_ok();
+
+    // 3. Soft delete
+    app.delete(format!("/api/v1/store_docs/{doc_id}"))
+        .header("X-Tenant-ID", UUID_A)
+        .header("User-Agent", "sp-api-test/1.0")
+        .header("X-Request-ID", "req-audit-3")
+        .await
+        .assert_successful();
+
+    // 4. Restore
+    app.post(format!("/api/v1/store_docs/{doc_id}/restore"))
+        .header("X-Tenant-ID", UUID_A)
+        .header("User-Agent", "sp-api-test/1.0")
+        .header("X-Request-ID", "req-audit-4")
+        .await
+        .assert_ok();
+
+    // The audit observer runs on a detached task after commit; wait briefly for all 4 rows.
+    let mut rows = Vec::new();
+    for _ in 0..40 {
+        rows = raw(
+            &db,
+            &format!(
+                "SELECT event, tenant_id, entity_type, entity_id, \
+                 old_data::text, new_data::text, metadata::text, \
+                 user_agent, request_id, created_at::text, updated_at::text \
+                 FROM sp_audit_logs WHERE entity_id = '{doc_id}' ORDER BY id ASC"
+            ),
+        )
+        .await;
+        if rows.len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(rows.len(), 4, "expected 4 persisted audit rows: {rows:?}");
+    let events: Vec<Option<&str>> = rows.iter().map(|r| r[0].as_deref()).collect();
+    assert_eq!(
+        events,
+        vec![
+            Some("created"),
+            Some("updated"),
+            Some("deleted"),
+            Some("updated"),
+        ]
+    );
+    for row in &rows {
+        assert_eq!(row[1].as_deref(), Some(UUID_A));
+        assert_eq!(row[2].as_deref(), Some("store_docs"));
+        assert_eq!(row[3].as_deref(), Some(doc_id.as_str()));
+        assert_eq!(row[7].as_deref(), Some("sp-api-test/1.0"));
+        assert!(row[9].is_some(), "created_at must be populated");
+        assert!(row[10].is_some(), "updated_at must be populated");
+    }
+    assert_eq!(rows[0][8].as_deref(), Some("req-audit-1"));
+    assert_eq!(rows[1][8].as_deref(), Some("req-audit-2"));
+    assert_eq!(rows[2][8].as_deref(), Some("req-audit-3"));
+    assert_eq!(rows[3][8].as_deref(), Some("req-audit-4"));
+    assert!(
+        rows[3][6]
+            .as_deref()
+            .is_some_and(|m| m.contains("\"restored\":true")),
+        "restore row must mark metadata.restored=true: {:?}",
+        rows[3][6]
+    );
+
+    // Reading via the REST endpoint returns the persisted rows from PostgreSQL.
+    let list = app
+        .get(format!("/api/v1/sp_audit_logs?entity_id=eq.{doc_id}"))
+        .header("X-Tenant-ID", UUID_A)
+        .await;
+    list.assert_ok();
+    assert_eq!(list.json()["data"].as_array().unwrap().len(), 4);
 }

@@ -52,7 +52,7 @@ cargo run -- sp-api:clean-webhook-deliveries --dry-run
 
 Both accept `--dry-run`, `--force`, `--days N` and `--batch-size N` (`1..=10000`, default `1000`). The command never prompts: pass `--dry-run` to preview or `--force` to delete, otherwise it exits with an error. `--days` overrides the retention setting; a zero or missing retention is an error. They cover all tenants and delete in bounded batches. The webhook command removes only terminal rows (`success`, `failed`, `dropped`), never pending ones.
 
-Because the only record store today is in memory, both refuse to run unless the host has acknowledged that with `SpApiRegistry::acknowledge_in_memory_store()`. See [Store requirements](/rust/store-requirements).
+`sp-api:clean-audit-logs` runs against PostgreSQL when `SP_API_RECORD_STORE=postgres`; against the in-memory store (and for `sp-api:clean-webhook-deliveries`), it refuses to run unless the host has acknowledged that with `SpApiRegistry::acknowledge_in_memory_store()`. See [Store requirements](/rust/store-requirements).
 
 ## PostgreSQL RLS
 

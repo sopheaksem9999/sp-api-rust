@@ -9,6 +9,7 @@ use sp_api_rust::SpApiRustServiceProvider;
 use sp_api_rust::auth::{
     AccessControl, AuthenticatedPrincipal, InMemoryPermissionStore, PermissionService,
 };
+use sp_api_rust::crud::active::ActiveRecordStore;
 use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
 use sp_api_rust::crud::validation::WriteOptions;
 use sp_api_rust::http::middleware::ClientContext;
@@ -530,7 +531,7 @@ fn http_app(queue: InMemoryAuditQueue) -> Application {
 }
 
 async fn drain_app(app: &Application, queue: &InMemoryAuditQueue) {
-    let audit = app.resolve::<AuditLogService>().await;
+    let audit = app.resolve::<AuditLogService<ActiveRecordStore>>().await;
     settle().await;
     for job in queue.take_jobs() {
         audit.persist(job).await.unwrap();
@@ -1824,4 +1825,24 @@ async fn user_relation_helper_embeds_only_what_the_users_schema_exposes() {
     let rows = rows.expect("select on the user relation works").rows;
     assert_eq!(rows[0]["user"]["name"], json!("Ann"));
     assert!(rows[0]["user"].get("password").is_none());
+}
+
+#[test]
+fn gated_modules_excludes_audit_when_enabled() {
+    let mut cfg = laravel::config::Config::default();
+    let audit = sp_api_rust::config::SpAuditConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.set(audit);
+    #[cfg(feature = "webhooks")]
+    cfg.set(sp_api_rust::config::SpWebhooksConfig::default());
+    #[cfg(feature = "attachments")]
+    cfg.set(sp_api_rust::config::SpAttachmentsConfig::default());
+    let gated = sp_api_rust::provider::gated_modules(&cfg, false);
+    assert!(
+        gated.listed.iter().all(|(name, _)| *name != "audit"),
+        "audit must not be gated when it persists to PostgreSQL: {:?}",
+        gated.listed
+    );
 }

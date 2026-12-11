@@ -2,23 +2,26 @@
 
 ## Unreleased
 
+## 0.2.2
+
 ### Added
 
 - **MCP attachment tools (`SP_MCP_ATTACHMENTS`)** (SPAPI-101). Added the six wire-compatible MCP attachment tools (`attachment_list`, `attachment_get`, `attachment_read`, `attachment_upload`, `attachment_create_upload_url`, `attachment_complete_upload`), backed by a shared context-free `attachments::core` module, boot-time settings validation, two-layer MCP/attachment scopes, and the shared 280-case `mcp-attachment-vectors.json` contract test suite. Documented in `docs/modules.md` and `docs/configuration.md`.
 - **Public `RecordService::publish_event` API** (SPAPI-112). Application and RPC handlers writing outside CRUD routes can now call `publish_event`, `publish_event_without_audit`, or `publish_events` on `RecordService` (via `ctx.records()`) after commit to run permission cache flush, webhook redaction/dispatch, query-cache invalidation, realtime broadcast, and (unless skipped) audit logging. Documented in `docs/tables-and-schema.md`.
 - **Host `RecordTrigger` registration on any table** (SPAPI-110). `SpApiRegistry::record_trigger(table, trigger)` registers per-table `RecordTrigger` hooks onto `RecordService` at boot (inside the write transaction, in registration order, rolling back on error). Added `TriggerContext` (`actor_id`, `tenant_id`, `current` row) and non-breaking `*_with_context` default methods on `RecordTrigger`. Documented in `docs/tables-and-schema.md`.
 - **PostgreSQL record store** (SPAPI-109). `PgRecordStore` serves and changes the rows of an existing Laravel PostgreSQL schema: tenant isolation and RLS context, own-record checks under row locks, transactional writes, cursor lists, relation loading, upserts on declared unique keys, and constraint errors as 422. Select it with `SP_API_RECORD_STORE=postgres`; startup validates tables, columns and upsert-key indexes (`SP_API_RECORD_STORE_VALIDATE`). New: `TableSchema::conflict_key`, `ActiveRecordStore`, the `find_by_id_for_update` / `find_by_keys_for_update` store methods (default implementations).
-- With the PostgreSQL store, enabling audit, webhooks or attachments requires `acknowledge_in_memory_store()` (they are still in-memory).
+- With the PostgreSQL store, enabling webhooks or attachments requires `acknowledge_in_memory_store()` (they are still in-memory).
 
 ### Changed
 
-- Builds on `laravel-rust` 0.2.
+- Builds on `laravel-rust` 0.3.
 - `RecordService<InMemoryRecordStore>` is now `RecordService<ActiveRecordStore>` in the crate's wiring.
 
 ### Fixed
 
 - PostgreSQL SQL from the query compiler now casts text binds on `timestamptz`, `date`, `uuid`, `bigint` and `numeric` columns (filters, cursors, tenant predicates, relation loads). Two pinned Postgres strings changed.
 - The tenant header and actor id are taken in the form of integer columns, so a create on a table with a `BigInt` tenant no longer fails with 422 (also on the in-memory store).
+- **PostgreSQL `sp_audit_logs` persistence** (SPAPI-114). Generic CRUD audit entries now persist to PostgreSQL `sp_audit_logs` when `SP_API_RECORD_STORE=postgres` via `AuditLogService<ActiveRecordStore>` (including queued `AuditLogJob` and audit RPC endpoints). `audit` is no longer gated behind `acknowledge_in_memory_store()`, and `sp-api:clean-audit-logs` runs on PostgreSQL without it.
 
 ## 0.2.1
 
