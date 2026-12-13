@@ -567,3 +567,112 @@ fn is_loopback_host(host: &str) -> bool {
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::AttachmentMcpSettings;
+
+    const MODULE_MAX: u64 = 10_240 * 1024;
+
+    fn enabled() -> AttachmentMcpSettings {
+        AttachmentMcpSettings {
+            enabled: true,
+            ..AttachmentMcpSettings::default()
+        }
+    }
+
+    #[test]
+    fn disabled_settings_are_never_checked() {
+        let settings = AttachmentMcpSettings {
+            enabled: false,
+            max_inline_read_bytes: 0,
+            max_inline_upload_bytes: 0,
+            read_scope: String::new(),
+            write_scope: String::new(),
+        };
+        assert_eq!(settings.validate(0, false), Ok(()));
+    }
+
+    #[test]
+    fn defaults_pass_when_enabled_with_the_module_on() {
+        assert_eq!(enabled().validate(MODULE_MAX, true), Ok(()));
+    }
+
+    #[test]
+    fn enabled_without_the_attachments_module_fails() {
+        assert_eq!(
+            enabled().validate(MODULE_MAX, false),
+            Err("SP_MCP_ATTACHMENTS is true, but the attachments module is disabled.".to_owned())
+        );
+    }
+
+    #[test]
+    fn inline_read_cap_must_be_between_1024_and_the_module_max() {
+        for bad in [0, 1023, (MODULE_MAX + 1) as usize] {
+            let settings = AttachmentMcpSettings {
+                max_inline_read_bytes: bad,
+                ..enabled()
+            };
+            let err = settings.validate(MODULE_MAX, true).unwrap_err();
+            assert!(
+                err.starts_with("SP_MCP_ATTACHMENTS_MAX_INLINE_READ_BYTES"),
+                "{err}"
+            );
+        }
+        for good in [1024, MODULE_MAX as usize] {
+            let settings = AttachmentMcpSettings {
+                max_inline_read_bytes: good,
+                ..enabled()
+            };
+            assert_eq!(settings.validate(MODULE_MAX, true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn inline_upload_cap_must_be_between_1024_and_the_module_max() {
+        for bad in [0, 1023, (MODULE_MAX + 1) as usize] {
+            let settings = AttachmentMcpSettings {
+                max_inline_upload_bytes: bad,
+                ..enabled()
+            };
+            let err = settings.validate(MODULE_MAX, true).unwrap_err();
+            assert!(
+                err.starts_with("SP_MCP_ATTACHMENTS_MAX_INLINE_UPLOAD_BYTES"),
+                "{err}"
+            );
+        }
+        for good in [1024, MODULE_MAX as usize] {
+            let settings = AttachmentMcpSettings {
+                max_inline_upload_bytes: good,
+                ..enabled()
+            };
+            assert_eq!(settings.validate(MODULE_MAX, true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn empty_scopes_fail() {
+        for (read, write) in [("", "attachment:write"), ("attachment:read", "")] {
+            let settings = AttachmentMcpSettings {
+                read_scope: read.to_owned(),
+                write_scope: write.to_owned(),
+                ..enabled()
+            };
+            assert_eq!(
+                settings.validate(MODULE_MAX, true),
+                Err("SP_MCP_ATTACHMENTS_READ_SCOPE and SP_MCP_ATTACHMENTS_WRITE_SCOPE must not be empty.".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_only_scopes_are_trimmed_to_empty_and_fail() {
+        let config = crate::config::SpMcpConfig {
+            attachments_enabled: true,
+            attachments_read_scope: "   ".to_owned(),
+            ..Default::default()
+        };
+        let settings = AttachmentMcpSettings::from_config(&config);
+        assert!(settings.validate(MODULE_MAX, true).is_err());
+    }
+}

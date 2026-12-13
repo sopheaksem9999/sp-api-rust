@@ -106,8 +106,7 @@ impl PgRecordStore {
     pub fn connection(&self) -> Result<Connection, SpApiError> {
         match &self.connection {
             Source::Fixed(connection) => Ok(connection.clone()),
-            Source::Default => laravel::db::default_connection()
-                .map_err(db_error),
+            Source::Default => laravel::db::default_connection().map_err(db_error),
         }
     }
 

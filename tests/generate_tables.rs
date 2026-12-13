@@ -24,7 +24,7 @@ async fn tables_are_read_from_the_database_and_rendered(_app: Application) {
         "CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL REFERENCES customers(id), reference VARCHAR(64) NOT NULL, total NUMERIC, placed_at DATETIME, deleted_at DATETIME)",
         "CREATE TABLE order_tags (order_id INTEGER NOT NULL, tag VARCHAR(20) NOT NULL, PRIMARY KEY (order_id, tag))",
     ] {
-        db.query(laravel::db::sqlx::AssertSqlSafe(sql.to_owned()))
+        db.query(laravel::db::AssertSqlSafe(sql.to_owned()))
             .statement()
             .await
             .unwrap();

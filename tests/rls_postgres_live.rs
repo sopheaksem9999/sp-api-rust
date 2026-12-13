@@ -16,7 +16,8 @@
 //! does with it. The role is `SET ROLE` to a plain role because a superuser or the table owner
 //! bypasses row-level security, which would make every assertion pass for the wrong reason.
 
-use laravel::db::sqlx::{self, AssertSqlSafe, Connection, PgConnection, Row};
+use laravel::config::database::{ConnectionConfig, Database as DatabaseConfig};
+use laravel::db::{AssertSqlSafe, Connection, DatabaseManager};
 use sp_api_rust::auth::rls::PgRlsInspector;
 use sp_api_rust::http::middleware::pg_tenant::{PgTenantContextMode, tenant_context_statement};
 use sp_api_rust::query::compiler::{BindValue, CompiledWhere};
@@ -32,23 +33,36 @@ const TABLES: [(&str, &str, &str, &str); 3] = [
     ("sp_rls_text", "text", "acme", "beta"),
 ];
 
-async fn connect() -> PgConnection {
-    let url = std::env::var("SP_API_TEST_PG_URL").expect("SP_API_TEST_PG_URL is not set");
-    PgConnection::connect(&url)
-        .await
-        .expect("could not connect to SP_API_TEST_PG_URL")
+struct LiveConn {
+    conn: Connection,
+    _manager: DatabaseManager,
 }
 
-async fn run(conn: &mut PgConnection, sql: &str) {
-    sqlx::query(AssertSqlSafe(sql.to_owned()))
-        .execute(&mut *conn)
+async fn connect() -> LiveConn {
+    let url = std::env::var("SP_API_TEST_PG_URL").expect("SP_API_TEST_PG_URL is not set");
+    let manager = DatabaseManager::new(&DatabaseConfig::default(), env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = ConnectionConfig::new(url);
+    cfg.max_connections = 1;
+    let conn = manager
+        .connect(cfg)
+        .expect("could not connect to SP_API_TEST_PG_URL");
+    LiveConn {
+        conn,
+        _manager: manager,
+    }
+}
+
+async fn run(live: &mut LiveConn, sql: &str) {
+    live.conn
+        .query(AssertSqlSafe(sql.to_owned()))
+        .statement()
         .await
         .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"));
 }
 
 /// Runs one of the crate's tenant statements (`set_config($1, $2, is_local)`).
-async fn apply(conn: &mut PgConnection, statement: &CompiledWhere) {
-    let mut query = sqlx::query(AssertSqlSafe(statement.sql.clone()));
+async fn apply(live: &mut LiveConn, statement: &CompiledWhere) {
+    let mut query = live.conn.query(AssertSqlSafe(statement.sql.clone()));
     for bind in &statement.binds {
         query = match bind {
             BindValue::String(value) => query.bind(value.clone()),
@@ -57,35 +71,40 @@ async fn apply(conn: &mut PgConnection, statement: &CompiledWhere) {
         };
     }
     query
-        .execute(&mut *conn)
+        .statement()
         .await
         .unwrap_or_else(|e| panic!("`{}` failed: {e}", statement.sql));
 }
 
 /// The rows the role sees, or the database error (a cast error is the failure under test).
-async fn rows(conn: &mut PgConnection, table: &str) -> Result<Vec<String>, String> {
-    sqlx::query(AssertSqlSafe(format!("SELECT v FROM {table} ORDER BY id")))
-        .fetch_all(&mut *conn)
+async fn rows(live: &mut LiveConn, table: &str) -> Result<Vec<String>, String> {
+    live.conn
+        .query(AssertSqlSafe(format!("SELECT v FROM {table} ORDER BY id")))
+        .select()
         .await
-        .map(|rows| rows.iter().map(|r| r.get::<String, _>("v")).collect())
+        .map(|rows| {
+            rows.iter()
+                .map(|r| r.try_get::<String>("v").expect("v column"))
+                .collect()
+        })
         .map_err(|e| e.to_string())
 }
 
-async fn set(conn: &mut PgConnection, mode: PgTenantContextMode, tenant: Option<&str>) {
+async fn set(live: &mut LiveConn, mode: PgTenantContextMode, tenant: Option<&str>) {
     let statement = tenant_context_statement(mode, tenant).expect("mode is not off");
-    apply(conn, &statement).await;
+    apply(live, &statement).await;
 }
 
-async fn cleanup(conn: &mut PgConnection) {
-    run(conn, "RESET ROLE").await;
+async fn cleanup(live: &mut LiveConn) {
+    run(live, "RESET ROLE").await;
     for (table, ..) in TABLES {
-        run(conn, &format!("DROP TABLE IF EXISTS {table}")).await;
+        run(live, &format!("DROP TABLE IF EXISTS {table}")).await;
     }
-    run(conn, &format!("DROP ROLE IF EXISTS {ROLE}")).await;
+    run(live, &format!("DROP ROLE IF EXISTS {ROLE}")).await;
 }
 
 /// Creates the fixtures as the connecting user and enables RLS with the crate's own statements.
-async fn fixtures(conn: &mut PgConnection) {
+async fn fixtures(conn: &mut LiveConn) {
     cleanup(conn).await;
     run(conn, &format!("CREATE ROLE {ROLE} NOLOGIN")).await;
     for (table, cast, a, b) in TABLES {
@@ -114,11 +133,17 @@ async fn the_policy_and_the_tenant_statements_work_on_a_reused_connection() {
     run(&mut conn, &format!("SET ROLE {ROLE}")).await;
 
     // The queries must run as a role that row-level security applies to.
-    let superuser: bool = sqlx::query("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-        .fetch_one(&mut conn)
+    let superuser: bool = conn
+        .conn
+        .query(AssertSqlSafe(
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user".to_owned(),
+        ))
+        .select_one()
         .await
         .unwrap()
-        .get("rolsuper");
+        .expect("rolsuper row")
+        .try_get("rolsuper")
+        .unwrap();
     assert!(
         !superuser,
         "the test role must not bypass row-level security"

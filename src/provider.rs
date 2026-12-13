@@ -591,8 +591,8 @@ impl ServiceProvider for SpApiRustServiceProvider {
         app.instance(self.meta_registry.clone());
         #[allow(unused_mut)]
         let mut rpc = self.registry.rpc_registry().clone();
-        // The in-memory store: the record store itself in `memory` mode, and what audit and
-        // webhooks keep using in `postgres` mode (they are gated then, see `boot`).
+        // The in-memory store: the record store itself in `memory` mode, and what webhooks
+        // keeps using in `postgres` mode (gated then, see `boot`). Audit uses `active_store`.
         let record_store = InMemoryRecordStore::new();
         let active_store =
             match RecordStoreKind::parse(&app.config().section::<SpRecordConfig>().store) {
@@ -611,7 +611,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
         let query_cache = QueryCacheService::new(cache_config, store);
         app.instance(query_cache.clone());
         #[allow(unused_mut)]
-        let mut records = RecordService::new(active_store, tables.clone())
+        let mut records = RecordService::new(active_store.clone(), tables.clone())
             .with_access_control(self.registry.access().clone())
             .with_query_cache(query_cache);
         for (table, trigger) in &self.registry.record_triggers.0 {
@@ -630,7 +630,7 @@ impl ServiceProvider for SpApiRustServiceProvider {
             if audit.enabled {
                 let settings = AuditSettings::from_config(&audit);
                 let service =
-                    AuditLogService::new(record_store.clone(), tables.clone(), settings.clone());
+                    AuditLogService::new(active_store.clone(), tables.clone(), settings.clone());
                 let queue: std::sync::Arc<dyn crate::modules::audit::AuditQueue> =
                     match &self.registry.audit_queue {
                         Some(handle) => handle.0.clone(),
@@ -1074,15 +1074,11 @@ impl GatedModules {
     }
 }
 
-/// The enabled modules the PostgreSQL record store does not back: audit and webhooks keep an
+/// The enabled modules the PostgreSQL record store does not back: webhooks keep an
 /// in-memory store, and attachments are not verified against it.
 pub fn gated_modules(config: &Config, acknowledged: bool) -> GatedModules {
     #[allow(unused_mut)]
     let mut listed: Vec<(&'static str, &'static str)> = Vec::new();
-    #[cfg(feature = "audit")]
-    if config.section::<crate::config::SpAuditConfig>().enabled {
-        listed.push(("audit", "audit rows are kept in memory"));
-    }
     #[cfg(feature = "webhooks")]
     if config
         .section::<crate::config::SpWebhooksConfig>()

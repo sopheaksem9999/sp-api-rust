@@ -828,7 +828,7 @@ mod audit_cleanup {
             // The record store this crate wires is in memory: against any other database the
             // command would report "nothing to delete" and prune nothing. Refuse, never lie.
             let table_known = records.registry().get(&settings.audit.table).is_ok();
-            if !settings.audit_store_acknowledged || !table_known {
+            if !table_known || (records.store().is_memory() && !settings.audit_store_acknowledged) {
                 console.error(
                     "Refusing to run: the audit table is not backed by the record store this command operates on (the shipped store is in memory). Prune the audit table in your database, or declare the in-memory store with SpApiRegistry::acknowledge_in_memory_store().",
                 );

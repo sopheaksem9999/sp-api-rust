@@ -170,6 +170,10 @@ impl<T: Serialize> IntoResponse for ApiResponse<T> {
         if let Some(body) = self.raw_body.take() {
             return body.with_status(status).with_headers(headers);
         }
-        Json(self).with_status(status).with_headers(headers)
+        let mut response = Json(self).with_status(status).with_headers(headers);
+        response
+            .extensions_mut()
+            .insert(crate::http::package_error::PackageEnvelopeRendered);
+        response
     }
 }

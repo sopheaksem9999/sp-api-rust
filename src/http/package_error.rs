@@ -10,7 +10,12 @@ fn request_id_from_extensions(request: &Request) -> String {
         .unwrap_or_default()
 }
 
-/// Converts non-JSON `404`, `405`, and `429` responses on package routes into [`SpApiError`] JSON envelopes.
+/// Marker extension attached to responses already rendered as a package JSON envelope.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackageEnvelopeRendered;
+
+/// Converts `404`, `405`, and `429` responses on package routes into [`SpApiError`] JSON envelopes
+/// unless the response is already marked with [`PackageEnvelopeRendered`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PackageEnvelopeErrorMiddleware;
 
@@ -22,13 +27,11 @@ impl Middleware for PackageEnvelopeErrorMiddleware {
         let request_id = request_id_from_extensions(&request);
         let response = next.run(request).await;
 
-        let is_json = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("application/json"));
-
-        if is_json {
+        if response
+            .extensions()
+            .get::<PackageEnvelopeRendered>()
+            .is_some()
+        {
             return Ok(response);
         }
 
