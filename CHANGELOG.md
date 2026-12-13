@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Tests
+
+- **`SP_MCP_ATTACHMENTS` boot validation is now covered** (SPAPI-129). Unit tests for every `AttachmentMcpSettings::validate` branch (module off, inline read/upload caps outside `1024..=max_upload_kb*1024`, empty or whitespace scopes) and `tests/mcp_attachments_boot.rs`, which boots the provider with each bad setting and checks the error. No behaviour change: the check has run at boot since 0.2.2.
+
 ## 0.2.2
 
 ### Added
