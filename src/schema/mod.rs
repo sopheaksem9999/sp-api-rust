@@ -207,6 +207,8 @@ pub struct TableSchema {
     /// PHP `mcpActions`: the actions (`list`, `read`, `create`, `update`, `delete`) agents
     /// may call; `None` allows all of them.
     pub mcp_actions: Option<Vec<String>>,
+    /// Overrides generic MCP exposure for the dedicated attachment tools.
+    pub mcp_attachment_tools: Option<bool>,
     /// Column sets the table upserts on (`INSERT .. ON CONFLICT (cols)`), declared with
     /// [`TableSchema::conflict_key`]. The SQL store checks at startup that each is backed by a
     /// unique index of the database, which is what makes `ON CONFLICT` safe.
@@ -245,6 +247,7 @@ impl TableSchema {
             never_cached: false,
             mcp: None,
             mcp_actions: None,
+            mcp_attachment_tools: None,
             conflict_keys: Vec::new(),
         }
     }
@@ -441,6 +444,11 @@ impl TableSchema {
         S: Into<String>,
     {
         self.mcp_actions = Some(actions.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn mcp_attachment_tools(mut self, exposed: bool) -> Self {
+        self.mcp_attachment_tools = Some(exposed);
         self
     }
 

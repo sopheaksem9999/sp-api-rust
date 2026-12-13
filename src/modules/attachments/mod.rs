@@ -553,6 +553,7 @@ pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
     };
     let attachments = stamps(
         base(SP_ATTACHMENTS, &[SP_ATTACHMENTS, "attachment"])
+            .mcp_attachment_tools(true)
             .id_type(IdType::Uuid)
             .can_create(false)
             .can_update(true)

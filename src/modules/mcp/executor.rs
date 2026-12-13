@@ -181,11 +181,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             return Err(ToolError::not_found());
         }
         if self.honour_mcp
-            && let Ok(schema) = self.service.registry().get("sp_attachments")
-            && !self
-                .settings
-                .mode
-                .allows(schema, att_tool.exposure_action())
+            && !super::attachment_tools::exposed(self.service.registry(), self.settings, att_tool)
         {
             return Err(ToolError::not_found());
         }

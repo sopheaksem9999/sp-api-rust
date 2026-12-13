@@ -102,6 +102,7 @@ impl VectorEnv {
 
         let mut tables = attachment_tables(Some("tenant_id"));
         tables[0].mcp = Some(true);
+        tables[0].mcp_attachment_tools = None;
         tables[0].userstamps = false;
         tables[0].owner_column = None;
         tables[0].columns.retain(|name, _| name != "created_by");

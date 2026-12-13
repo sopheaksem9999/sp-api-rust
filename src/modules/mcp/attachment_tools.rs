@@ -242,23 +242,36 @@ impl AttachmentTool {
 }
 
 /// Returns the attachment tools exposed by `catalog` under `settings`.
+/// Dedicated attachment tools can be enabled while keeping the raw tables hidden.
+pub(super) fn exposed(
+    registry: &TableRegistry,
+    settings: &McpSettings,
+    tool: AttachmentTool,
+) -> bool {
+    let Ok(schema) = registry.get("sp_attachments") else {
+        return true;
+    };
+    match schema.mcp_attachment_tools {
+        None => settings.mode.allows(schema, tool.exposure_action()),
+        Some(enabled) => {
+            enabled
+                && schema.mcp_actions.as_ref().is_none_or(|actions| {
+                    actions
+                        .iter()
+                        .any(|action| action == tool.exposure_action())
+                })
+        }
+    }
+}
+
 pub fn catalog_tools(registry: &TableRegistry, settings: &McpSettings) -> Vec<ToolDefinition> {
     if !settings.attachments.enabled {
         return Vec::new();
     }
-    let schema = registry.get("sp_attachments").ok();
     AttachmentTool::ALL
         .into_iter()
-        .filter(|tool| {
-            if settings.read_only && tool.changes_data() {
-                return false;
-            }
-            match schema {
-                Some(s) => settings.mode.allows(s, tool.exposure_action()),
-                // Unknown table stays registered and refuses calls with `Unknown table`.
-                None => true,
-            }
-        })
+        .filter(|tool| !settings.read_only || !tool.changes_data())
+        .filter(|tool| exposed(registry, settings, *tool))
         .map(AttachmentTool::definition)
         .collect()
 }
@@ -1290,7 +1303,11 @@ mod tests {
     #[test]
     fn tools_absent_when_flag_off_and_six_listed_when_on() {
         let mut reg = TableRegistry::default();
-        reg.register_table(TableSchema::new("sp_attachments").mcp(true));
+        reg.register_table(
+            TableSchema::new("sp_attachments")
+                .mcp(false)
+                .mcp_attachment_tools(true),
+        );
         let mut settings = McpSettings::from_config(&crate::config::SpMcpConfig::default());
         settings.read_only = false;
 
@@ -1304,6 +1321,39 @@ mod tests {
         let ro_tools = catalog_tools(&reg, &settings);
         assert_eq!(ro_tools.len(), 3);
         assert!(ro_tools.iter().all(|t| !t.changes_data()));
+    }
+
+    #[cfg(feature = "attachments")]
+    #[test]
+    fn catalog_keeps_raw_attachment_tables_hidden_and_checks_attachment_scopes() {
+        use crate::modules::mcp::{McpPrincipal, catalog::ToolCatalog};
+
+        let mut registry = TableRegistry::default();
+        for table in crate::modules::attachments::attachment_tables(Some("tenant_id")) {
+            registry.register_table(table);
+        }
+        let mut settings = McpSettings::from_config(&crate::config::SpMcpConfig::default());
+        settings.mode = crate::modules::mcp::settings::ExposureMode::All;
+        settings.read_only = false;
+        settings.attachments.enabled = true;
+        let catalog = ToolCatalog::new(&registry, &settings);
+        let attachments = |scopes: &[&str]| {
+            let principal = McpPrincipal::new(scopes.iter().copied());
+            let tools = catalog.tools(false, Some(&principal));
+            assert!(
+                !tools
+                    .iter()
+                    .any(|tool| tool.name.ends_with("_sp_attachments"))
+            );
+            tools
+                .into_iter()
+                .filter(|tool| AttachmentTool::from_name(&tool.name).is_some())
+                .count()
+        };
+
+        assert_eq!(attachments(&["mcp:read", "mcp:write"]), 0);
+        assert_eq!(attachments(&["mcp:read", "attachment:read"]), 3);
+        assert_eq!(attachments(&["mcp:write", "attachment:write"]), 6);
     }
 
     #[test]
