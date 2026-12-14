@@ -10,6 +10,10 @@
 - **`sp-api:generate-tables --dir DIR`** writes one folder per table in the same layout (skips existing files, `--force` overwrites). `--output` and stdout are unchanged.
 - `sp-api:setup` prints the folder layout and the commands.
 
+### Documentation
+
+- `docs/getting-started.md` (SPAPI-157): states `laravel-rust` 0.3 (was 0.1), real repository URL, a compiled quick start (`tests/quick_start.rs`, with a drift test), the first-run flow and the many-tables folder pattern; every internal link is checked by a test.
+
 ### Fixed
 
 - `sp-api:generate-tables` existed but was never registered with the console; the provider now registers it.
