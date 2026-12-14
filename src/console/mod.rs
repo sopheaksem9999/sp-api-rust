@@ -4,6 +4,10 @@
 //! without a console. Output names settings (keys, tables, counts); it never prints an
 //! environment value, connection string, key or token.
 //!
+//! Every command shared with PHP also answers to its `sp-laravel-api:<name>` name (hidden clap
+//! aliases; `generate-tables` also answers to `generate-all-configs` and
+//! `generate-record-tables-from-db`).
+//!
 //! Registered by the provider: `setup`, `validate`, `list-tables`, `cache:status`,
 //! `enable-pgsql-rls`, (with the `audit` feature) `clean-audit-logs` and (with `webhooks`)
 //! `clean-webhook-deliveries`. The
@@ -84,7 +88,7 @@ pub fn list_table_rows(registry: &TableRegistry) -> Vec<[String; 6]> {
 
 /// List all tables registered in the schema registry.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:list-tables")]
+#[command(name = "sp-api:list-tables", aliases = ["sp-laravel-api:list-tables"])]
 pub(crate) struct ListTables {}
 
 #[laravel::console::command]
@@ -148,7 +152,7 @@ pub fn setup_lines() -> Vec<String> {
 
 /// Explain what setup does (and does not) do.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:setup")]
+#[command(name = "sp-api:setup", aliases = ["sp-laravel-api:setup"])]
 pub(crate) struct Setup {
     /// Accepted for PHP parity; there is nothing to overwrite.
     #[arg(long)]
@@ -427,7 +431,7 @@ pub fn validate(registry: &TableRegistry, settings: &ConsoleSettings) -> Vec<Fin
 
 /// Validate the package configuration and the registered tables.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:validate")]
+#[command(name = "sp-api:validate", aliases = ["sp-laravel-api:validate"])]
 pub(crate) struct Validate {
     /// Accepted for PHP parity; nothing is changed (there is nothing to publish).
     #[arg(long)]
@@ -473,7 +477,7 @@ fn is_cli_tenant(value: &str) -> bool {
 
 /// Show current cache namespace versions for one table or all tables.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:cache:status")]
+#[command(name = "sp-api:cache:status", aliases = ["sp-laravel-api:cache:status"])]
 pub(crate) struct CacheStatus {
     /// Table to inspect (default: all registered tables).
     table: Option<String>,
@@ -596,7 +600,7 @@ pub fn refuse_unless_postgres(driver: laravel::db::Driver) -> Result<(), &'stati
 
 /// Enable PostgreSQL Row-Level Security on tenant-scoped tables.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:enable-pgsql-rls")]
+#[command(name = "sp-api:enable-pgsql-rls", aliases = ["sp-laravel-api:enable-pgsql-rls"])]
 pub(crate) struct EnablePgsqlRls {
     /// Connection name (default: the application's default connection).
     #[arg(long)]
@@ -801,7 +805,7 @@ mod audit_cleanup {
 
     /// Clean audit logs older than the retention period.
     #[derive(clap::Parser)]
-    #[command(name = "sp-api:clean-audit-logs")]
+    #[command(name = "sp-api:clean-audit-logs", aliases = ["sp-laravel-api:clean-audit-logs"])]
     pub(crate) struct CleanAuditLogs {
         /// Show what would be deleted without deleting.
         #[arg(long)]
@@ -1067,7 +1071,7 @@ mod function_schema_tests {
 
 /// Generate `TableSchema` source from the database (PHP `generate-all-configs`).
 #[derive(clap::Parser)]
-#[command(name = "sp-api:generate-tables")]
+#[command(name = "sp-api:generate-tables", aliases = ["sp-laravel-api:generate-tables", "sp-laravel-api:generate-all-configs", "sp-laravel-api:generate-record-tables-from-db"])]
 pub(crate) struct GenerateTables {
     /// Connection name (default: the application's default connection).
     #[arg(long)]
@@ -1134,5 +1138,111 @@ impl GenerateTables {
             None => console.line(source),
         }
         Ok(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PHP `sp-laravel-api:` aliases
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod php_alias_tests {
+    use laravel::console::clap::{self, CommandFactory};
+
+    /// Every shared command: the Rust name, then the PHP names that must reach it.
+    fn expected() -> Vec<(clap::Command, Vec<&'static str>)> {
+        let mut v = vec![
+            (super::Setup::command(), vec!["sp-laravel-api:setup"]),
+            (
+                super::ListTables::command(),
+                vec!["sp-laravel-api:list-tables"],
+            ),
+            (
+                super::CacheStatus::command(),
+                vec!["sp-laravel-api:cache:status"],
+            ),
+            (
+                super::EnablePgsqlRls::command(),
+                vec!["sp-laravel-api:enable-pgsql-rls"],
+            ),
+            (
+                super::GenerateTables::command(),
+                vec![
+                    "sp-laravel-api:generate-tables",
+                    "sp-laravel-api:generate-all-configs",
+                    "sp-laravel-api:generate-record-tables-from-db",
+                ],
+            ),
+            (super::Validate::command(), vec!["sp-laravel-api:validate"]),
+        ];
+        #[cfg(feature = "audit")]
+        v.push((
+            super::CleanAuditLogs::command(),
+            vec!["sp-laravel-api:clean-audit-logs"],
+        ));
+        #[cfg(feature = "openapi")]
+        v.push((
+            crate::modules::openapi::commands::ExportOpenApi::command(),
+            vec!["sp-laravel-api:export-openapi"],
+        ));
+        #[cfg(feature = "exporters")]
+        {
+            v.push((
+                crate::modules::exporters::commands::ExportBruno::command(),
+                vec!["sp-laravel-api:export-bruno"],
+            ));
+            v.push((
+                crate::modules::exporters::commands::ExportPostman::command(),
+                vec!["sp-laravel-api:export-postman"],
+            ));
+        }
+        #[cfg(feature = "attachments")]
+        v.push((
+            crate::modules::attachments::cleanup::CleanTempAttachments::command(),
+            vec!["sp-laravel-api:clean-temp-attachments"],
+        ));
+        #[cfg(feature = "mcp")]
+        v.push((
+            crate::modules::mcp::stdio::McpServe::command(),
+            vec!["sp-laravel-api:mcp"],
+        ));
+        v
+    }
+
+    #[test]
+    fn every_shared_command_answers_to_its_php_name() {
+        for (command, php_names) in expected() {
+            let aliases: Vec<&str> = command.get_all_aliases().collect();
+            for php in php_names {
+                assert!(
+                    aliases.contains(&php),
+                    "{} lacks alias {php}",
+                    command.get_name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_php_name_parses_on_a_console_with_the_rust_name() {
+        let mut root = clap::Command::new("app").subcommand_required(true);
+        for (command, _) in expected() {
+            root = root.subcommand(command);
+        }
+        for name in [
+            "sp-laravel-api:list-tables",
+            "sp-laravel-api:generate-all-configs",
+        ] {
+            let m = root.clone().try_get_matches_from(["app", name]).unwrap();
+            let (sub, _) = m.subcommand().unwrap();
+            assert!(sub.starts_with("sp-api:"), "{name} resolved to {sub}");
+        }
+        // Both names are one command, not two: a duplicate would fail the host's boot.
+        assert!(
+            root.clone()
+                .try_get_matches_from(["app", "sp-api:setup"])
+                .is_ok()
+        );
+        root.debug_assert();
     }
 }

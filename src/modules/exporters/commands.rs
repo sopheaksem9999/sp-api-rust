@@ -22,7 +22,7 @@ use crate::modules::openapi::commands::resolve_output;
 
 /// Export the OpenAPI spec to a Bruno collection folder with a sub-folder per table.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:export-bruno")]
+#[command(name = "sp-api:export-bruno", aliases = ["sp-laravel-api:export-bruno"])]
 pub(crate) struct ExportBruno {
     /// Output folder. Defaults to api-client/bruno (relative to the project root).
     #[arg(long)]
@@ -64,7 +64,7 @@ impl ExportBruno {
 
 /// Export the OpenAPI spec to a Postman v2.1 collection file.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:export-postman")]
+#[command(name = "sp-api:export-postman", aliases = ["sp-laravel-api:export-postman"])]
 pub(crate) struct ExportPostman {
     /// Output file. Defaults to api-client/postman/collection.json (relative to the project root).
     #[arg(long)]

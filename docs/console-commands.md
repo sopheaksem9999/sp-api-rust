@@ -12,7 +12,7 @@ keywords:
 
 # Console Commands
 
-The provider registers these commands. The PHP package uses the prefix `sp-laravel-api:`; here it is `sp-api:`. The old `sp-api-rust:` prefix is not kept as an alias. Output names settings, tables and counts, never environment values, connection strings or tokens.
+The provider registers these commands. The PHP package uses the prefix `sp-laravel-api:`; here the canonical prefix is `sp-api:`, and every command shared with PHP also answers to its `sp-laravel-api:<name>` name (hidden clap aliases), so scripts and runbooks written for PHP keep working. `sp-laravel-api:generate-all-configs` and `sp-laravel-api:generate-record-tables-from-db` are aliases of `sp-api:generate-tables`. Rust-only commands (`sp-api:clean-webhook-deliveries`) have no alias. The old `sp-api-rust:` prefix is not kept as an alias. Output names settings, tables and counts, never environment values, connection strings or tokens.
 
 Examples use `cargo run --` as the console entry point; use whatever starts your application's console.
 

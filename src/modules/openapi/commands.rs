@@ -11,7 +11,7 @@ use super::fs::write_single_file;
 
 /// Export the OpenAPI 3.1 specification generated from the registered tables.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:export-openapi")]
+#[command(name = "sp-api:export-openapi", aliases = ["sp-laravel-api:export-openapi"])]
 pub(crate) struct ExportOpenApi {
     /// Output file (relative to the project root). Defaults to `SP_LARAVEL_API_OPENAPI_OUTPUT`.
     #[arg(long)]

@@ -132,7 +132,7 @@ pub fn valid_principal(id: &str) -> bool {
 
 /// Run the MCP stdio server.
 #[derive(clap::Parser)]
-#[command(name = "sp-api:mcp")]
+#[command(name = "sp-api:mcp", aliases = ["sp-laravel-api:mcp"])]
 pub(crate) struct McpServe {
     /// The user every call runs as (required unless --schema-only). Their permissions
     /// apply exactly as over HTTP.

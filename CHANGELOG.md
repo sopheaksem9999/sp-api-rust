@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **PHP command names as aliases** (SPAPI-156). `sp-laravel-api:{setup,validate,list-tables,generate-tables,export-openapi,export-bruno,export-postman,clean-audit-logs,clean-temp-attachments,enable-pgsql-rls,cache:status,mcp}` now reach the matching `sp-api:` command, and `sp-laravel-api:generate-all-configs` / `generate-record-tables-from-db` reach `sp-api:generate-tables`. Implemented with hidden clap aliases; `sp-api:` stays canonical.
+
 ## 0.2.3
 
 ### Tests

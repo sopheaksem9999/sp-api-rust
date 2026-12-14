@@ -195,7 +195,7 @@ async fn remove_one(
 
 /// `sp-api:clean-temp-attachments` (PHP `sp-laravel-api:clean-temp-attachments`).
 #[derive(clap::Parser)]
-#[command(name = "sp-api:clean-temp-attachments")]
+#[command(name = "sp-api:clean-temp-attachments", aliases = ["sp-laravel-api:clean-temp-attachments"])]
 pub(crate) struct CleanTempAttachments {
     /// Show what would be deleted without deleting.
     #[arg(long)]

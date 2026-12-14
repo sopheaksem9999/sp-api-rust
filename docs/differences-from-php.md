@@ -16,7 +16,7 @@ The PHP package and the JS client own the wire contract, and the Rust crate foll
 
 ## Rust surface
 
-- Console commands use the prefix `sp-api:` instead of `sp-laravel-api:`.
+- Console commands use the prefix `sp-api:` instead of `sp-laravel-api:`. Every shared command also accepts the PHP `sp-laravel-api:<name>` form as an alias (`generate-all-configs` and `generate-record-tables-from-db` resolve to `sp-api:generate-tables`); `sp-api:` is the canonical name shown in listings.
 - Settings are `SP_*` environment keys; a few PHP names stay as aliases (the `SP_LARAVEL_API_WEBHOOKS_*` keys). See [Configuration](/rust/configuration).
 - Tables are declared with the `TableSchema` builder, and modules are Cargo features.
 - Pagination is cursor only. `page` is rejected with `422` and `error_code` `10004`.
