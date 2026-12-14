@@ -672,6 +672,23 @@ pub fn apply_keyset(
     sort: &SortSpec,
     schema: &TableSchema,
 ) -> Result<Vec<Value>, SpApiError> {
+    apply_keyset_limit(
+        rows,
+        q,
+        sort,
+        schema,
+        (q.per_page as usize).saturating_add(1),
+    )
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn apply_keyset_limit(
+    rows: Vec<Value>,
+    q: &CursorQuery,
+    sort: &SortSpec,
+    schema: &TableSchema,
+    limit: usize,
+) -> Result<Vec<Value>, SpApiError> {
     if let Some(token) = &q.cursor {
         validate_keyset_token(token, &q.cursor_column, schema)?;
     }
@@ -699,7 +716,7 @@ pub fn apply_keyset(
         },
     };
     sort_rows(&mut rows, &order, schema);
-    rows.truncate((q.per_page as usize).saturating_add(1));
+    rows.truncate(limit);
     Ok(rows)
 }
 

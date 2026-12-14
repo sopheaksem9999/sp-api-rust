@@ -485,6 +485,26 @@ pub struct SpMcpConfig {
     /// loopback origin; non-empty = exactly these origins and nothing else (Rust-only).
     #[env("SP_MCP_ALLOWED_ORIGINS", separator = ",", default = Vec::<String>::new())]
     pub allowed_origins: Vec<String>,
+    #[env("SP_MCP_READ_PLAN_ENABLED", default = false)]
+    pub read_plan_enabled: bool,
+    #[env("SP_MCP_READ_PLAN_ALLOWLIST", separator = ",", default = Vec::<String>::new())]
+    pub read_plan_allowlist: Vec<String>,
+    #[env("SP_MCP_READ_PLAN_MAX_BYTES", default = 16384)]
+    pub read_plan_max_bytes: u64,
+    #[env("SP_MCP_READ_PLAN_MAX_DEPTH", default = 24)]
+    pub read_plan_max_depth: u64,
+    #[env("SP_MCP_READ_PLAN_MAX_STEPS", default = 8)]
+    pub read_plan_max_steps: u64,
+    #[env("SP_MCP_READ_PLAN_MAX_CALLS", default = 8)]
+    pub read_plan_max_calls: u64,
+    #[env("SP_MCP_READ_PLAN_MAX_ROWS", default = 100)]
+    pub read_plan_max_rows: u64,
+    #[env("SP_MCP_READ_PLAN_MAX_DURATION_MS", default = 2000)]
+    pub read_plan_max_duration_ms: u64,
+    #[env("SP_MCP_READ_PLAN_MAX_INTERMEDIATE_BYTES", default = 131072)]
+    pub read_plan_max_intermediate_bytes: u64,
+    #[env("SP_MCP_READ_PLAN_MAX_RESULT_BYTES", default = 32768)]
+    pub read_plan_max_result_bytes: u64,
     /// PHP `record.mcp.attachments.enabled`: exposes the six MCP attachment tools.
     #[env("SP_MCP_ATTACHMENTS", default = false)]
     pub attachments_enabled: bool,

@@ -58,6 +58,10 @@ impl<'a> ToolCatalog<'a> {
         let mut tools = self.schema();
         if !schema_only {
             tools.extend(self.data(Some(self.settings.read_only), true));
+            let names = self.plan_tools();
+            if !names.is_empty() {
+                tools.push(self.settings.read_plan.definition(&names));
+            }
             tools.extend(super::attachment_tools::catalog_tools(
                 self.registry,
                 self.settings,
@@ -80,6 +84,18 @@ impl<'a> ToolCatalog<'a> {
                 })
                 .collect(),
         }
+    }
+
+    pub(super) fn plan_tools(&self) -> Vec<String> {
+        let settings = &self.settings.read_plan;
+        if !self.settings.data_enabled || !settings.usable() {
+            return Vec::new();
+        }
+        self.data(Some(true), true)
+            .into_iter()
+            .map(|tool| tool.name)
+            .filter(|name| settings.allowlist.contains(name))
+            .collect()
     }
 
     /// The four schema discovery tools: always available.

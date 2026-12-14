@@ -332,6 +332,12 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
             }
         };
         let settings = &self.runtime.settings;
+        if name == super::read_plan::NAME {
+            return self
+                .read_plan(&args, caller)
+                .await
+                .map(|result| result.to_wire());
+        }
         let result = run_guarded(&self.executor(), name, &args, caller, settings).await?;
         let wire = result.to_wire();
         let size = serde_json::to_vec(&wire)
@@ -345,6 +351,70 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
             .to_wire());
         }
         Ok(wire)
+    }
+    async fn read_plan(&self, args: &Value, caller: &McpCaller) -> Result<ToolResult, ToolError> {
+        use super::read_plan::{Plan, ReadPage};
+        let settings = &self.runtime.settings;
+        if self.schema_only {
+            return Err(ToolError::not_found());
+        }
+        let eligible = ToolCatalog::new(self.service.registry(), settings).plan_tools();
+        if eligible.is_empty() {
+            return Err(ToolError::not_found());
+        }
+        if caller
+            .scopes
+            .as_ref()
+            .is_some_and(|p| !settings.can_read(p))
+        {
+            return Err(ToolError::forbidden());
+        }
+
+        let mut budget = settings.read_plan.clone();
+        budget.max_result_bytes = budget.max_result_bytes.min(settings.max_result_bytes);
+        let tenant = self.runtime.record.tenant_column.as_str();
+        let plan = Plan::parse(args, &budget, &eligible, tenant)?;
+        let executor = self.executor();
+        let executor = &executor;
+        let rate_key = caller.rate_key();
+        let rate_key = rate_key.as_deref();
+        let cap = settings.max_per_page.min(self.runtime.record.per_page_max) as usize;
+        Ok(plan
+            .run(
+                &budget,
+                cap,
+                tenant,
+                settings.tool_timeout,
+                |name, args, index| async move {
+                    if index > 0
+                        && let Some(key) = rate_key
+                        && self
+                            .runtime
+                            .limiter
+                            .hit(key, 1, settings.rate_limit_per_minute)
+                            .is_err()
+                    {
+                        return Err("rate_limited");
+                    }
+                    let mut response = AssertUnwindSafe(executor.plan_read(&name, &args, caller))
+                        .catch_unwind()
+                        .await
+                        .map_err(|_| "read_failed")??;
+                    let data = response.get_mut("data").ok_or("read_failed")?.take();
+                    let complete = if name.starts_with("list_") {
+                        let rows = data.as_array().ok_or("read_failed")?;
+                        let limit = args
+                            .pointer("/queryParams/limit")
+                            .and_then(Value::as_u64)
+                            .ok_or("read_failed")?;
+                        (rows.len() as u64) < limit
+                    } else {
+                        true
+                    };
+                    Ok(ReadPage { data, complete })
+                },
+            )
+            .await)
     }
 }
 

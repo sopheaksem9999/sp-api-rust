@@ -29,7 +29,7 @@ use crate::helpers::{PaginatedQueryPlan, paginate_query_scoped, parse_relation_s
 use crate::query::aggregates::TrashedMode;
 use crate::query::catalog::DbDialect;
 use crate::query::cursor::{CursorMeta, CursorOptions, CursorPaginator};
-use crate::query::memory_eval::{apply_keyset, apply_last_boundary, row_matches, validate_filter};
+use crate::query::memory_eval::{apply_last_boundary, row_matches, validate_filter};
 use crate::query::parser::FilterExpr;
 use crate::query::select::SelectTree;
 use crate::schema::{IdType, RelationDef, RelationKind, TableRegistry, TableSchema};
@@ -882,7 +882,13 @@ impl RecordStore for InMemoryRecordStore {
 
             let total = cursor.include_total.then_some(base.len() as u64);
             let boundary_rows = apply_last_boundary(&base, cursor, &query.sort, schema, total)?;
-            let rows = apply_keyset(base, cursor, &query.sort, schema)?;
+            let rows = crate::query::memory_eval::apply_keyset_limit(
+                base,
+                cursor,
+                &query.sort,
+                schema,
+                plan.limit as usize,
+            )?;
             Ok(StoreListPage {
                 rows,
                 total,
@@ -1386,7 +1392,8 @@ impl<S: RecordStore> RecordService<S> {
         opts: &WriteOptions,
         list_opts: &ListOptions,
     ) -> Result<ListResult, SpApiError> {
-        self.list_inner(table, params, opts, list_opts, None).await
+        self.list_inner(table, params, opts, list_opts, None, false)
+            .await
     }
 
     /// [`Self::list`] through the query cache (`GET /{table}`): when the cache is configured
@@ -1401,7 +1408,20 @@ impl<S: RecordStore> RecordService<S> {
         list_opts: &ListOptions,
         ctx: &CacheRequestContext,
     ) -> Result<ListResult, SpApiError> {
-        self.list_inner(table, params, opts, list_opts, Some(ctx))
+        self.list_inner(table, params, opts, list_opts, Some(ctx), false)
+            .await
+    }
+
+    /// Read the first bounded set of rows without counting or fetching cursor boundary rows.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn list_for_plan(
+        &self,
+        table: &str,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+        list_opts: &ListOptions,
+    ) -> Result<ListResult, SpApiError> {
+        self.list_inner(table, params, opts, list_opts, None, true)
             .await
     }
 
@@ -1412,6 +1432,7 @@ impl<S: RecordStore> RecordService<S> {
         opts: &WriteOptions,
         list_opts: &ListOptions,
         cache: Option<&CacheRequestContext>,
+        bounded: bool,
     ) -> Result<ListResult, SpApiError> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
@@ -1460,7 +1481,7 @@ impl<S: RecordStore> RecordService<S> {
         let scopes = self
             .own_scopes(&schema, &SelectTree::default(), opts)
             .await?;
-        let plan = paginate_query_scoped(
+        let mut plan = paginate_query_scoped(
             params,
             &schema,
             Some(&self.registry),
@@ -1471,6 +1492,10 @@ impl<S: RecordStore> RecordService<S> {
             &list_opts.cursor,
             (!scopes.is_empty()).then_some(&scopes),
         )?;
+        if bounded {
+            plan.cursor_query.include_total = false;
+            plan.limit = plan.cursor_query.per_page;
+        }
         if plan.list_query.distinct {
             return Err(SpApiError::new(
                 422,
