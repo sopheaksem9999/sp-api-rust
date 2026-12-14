@@ -71,7 +71,7 @@ The data server needs `--principal` (1 to 128 printable characters, no whitespac
 
 ## Not ported
 
-The PHP `agent` and `boost` commands, the other `make:*` generators and the column sync and migration helpers have no Rust counterpart. See [Differences from PHP](/rust/differences-from-php).
+The PHP `agent`, `boost` and `make-mcp-*` commands (PHP-only: Laravel for Rust has no Laravel Boost; the framework ships `AGENTS.md`, `CLAUDE.md` and `.agents/skills/`), the other `make:*` generators and the column sync and migration helpers have no Rust counterpart. See [Differences from PHP](/rust/differences-from-php).
 
 ## Related Docs
 

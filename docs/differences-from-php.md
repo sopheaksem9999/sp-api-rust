@@ -49,7 +49,7 @@ These were ruled as PHP even where a stricter choice was possible:
 
 ## Not ported
 
-- Commands: `agent`, `boost`, the other `make:*` generators, and the column sync and legacy-migration helpers.
+- Commands: `agent`, `boost` and the `make-mcp-*` generators are PHP-only. They exist to wire Laravel Boost, and Laravel for Rust has no Laravel Boost; the framework ships its own `AGENTS.md`, `CLAUDE.md` and `.agents/skills/` for coding agents, so the Rust crate has nothing to install. The other `make:*` generators, and the column sync and legacy-migration helpers.
 - MCP: tools for RPC functions, the `McpTool`, resource and prompt extension hooks, the Laravel MCP driver, and `run_record_hooks` (hooks cannot be bypassed in Rust).
 - Audit: encryption, IP hashing, archive and anonymisation settings, finance-specific `recap_entities` detail recaps, per-item (`items.*`) changes, and automatic auth events. Record auth events yourself through the audit service.
 - Webhooks: a restored event, and delivery-id or timestamp headers.

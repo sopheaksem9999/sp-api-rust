@@ -12,6 +12,7 @@
 
 ### Documentation
 
+- `docs/differences-from-php.md` (SPAPI-158): `agent`, `boost` and `make-mcp-*` are PHP-only because Laravel for Rust has no Laravel Boost.
 - `docs/getting-started.md` (SPAPI-157): states `laravel-rust` 0.3 (was 0.1), real repository URL, a compiled quick start (`tests/quick_start.rs`, with a drift test), the first-run flow and the many-tables folder pattern; every internal link is checked by a test.
 
 ### Fixed
