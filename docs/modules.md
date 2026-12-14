@@ -86,6 +86,48 @@ Two endpoints, both off by default:
 
 Exposure defaults are stricter than PHP: `SP_MCP_MODE=allowlist` shows only tables with `mcp(true)`, `SP_MCP_READ_ONLY=true` removes write tools, and the schema token must be at least 16 bytes.
 
+### MCP read plans
+
+`sp_api_run_plan` runs dependent generated reads under the same caller and tenant over Data MCP HTTP and stdio. Enable it with `SP_MCP_READ_PLAN_ENABLED=true` and set `SP_MCP_READ_PLAN_ALLOWLIST` to a comma-separated list such as `list_orders,read_orders`. The feature is off by default. Only eligible generated reads enter the allowlist. Schema MCP never registers the tool.
+
+The optional limits use these environment variables:
+
+| Setting | Default |
+| --- | ---: |
+| `SP_MCP_READ_PLAN_MAX_BYTES` | 16384 |
+| `SP_MCP_READ_PLAN_MAX_DEPTH` | 24 |
+| `SP_MCP_READ_PLAN_MAX_STEPS` | 8 |
+| `SP_MCP_READ_PLAN_MAX_CALLS` | 8 |
+| `SP_MCP_READ_PLAN_MAX_ROWS` | 100 |
+| `SP_MCP_READ_PLAN_MAX_DURATION_MS` | 2000 |
+| `SP_MCP_READ_PLAN_MAX_INTERMEDIATE_BYTES` | 131072 |
+| `SP_MCP_READ_PLAN_MAX_RESULT_BYTES` | 32768 |
+
+Out-of-range limits disable the plan tool. Each attempted inner read consumes a principal rate-limit charge. A request or batch message that was already charged uses that charge for its first read.
+
+```json
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "latest",
+      "tool": "list_orders",
+      "arguments": {"queryParams": {"limit": 1, "select": "id"}}
+    },
+    {
+      "id": "order",
+      "tool": "read_orders",
+      "bindings": [{"target": ["id"], "step": "latest", "path": [0, "id"]}]
+    }
+  ],
+  "output": {"step": "order", "op": "value", "path": ["status"]}
+}
+```
+
+The result appears as structured content and compact JSON text. A list that reaches the row limit can be incomplete, so this example can return `{"version":1,"value":"open","complete":false,"incompleteSteps":["latest"]}`. Use a direct tool for relationship includes or pagination. A plan only accepts flat read arguments and can return a value, project fields, count rows, or count groups from its selected step.
+
+The plan deadline drops a pending read future. If a database driver cannot interrupt the statement, set a database statement timeout for a hard bound on its execution.
+
 ### MCP attachment tools
 
 Set `SP_MCP_ATTACHMENTS=true` (requires the `attachments` module to be enabled) to register six attachment tools (`attachment_list`, `attachment_get`, `attachment_read`, `attachment_upload`, `attachment_create_upload_url`, `attachment_complete_upload`), governed by attachment-specific exposure, `SP_MCP_READ_ONLY`, two-layer scopes (`mcp:read|mcp:write` plus `attachment:read|attachment:write`), and `view:attachment` / `create:attachment` / `delete:attachment` permissions.

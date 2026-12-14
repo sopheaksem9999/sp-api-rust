@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.4.0
+
+### Added
+
+- **Read plans for Data MCP over HTTP and stdio** (SPAPI-167). Opt in to `sp_api_run_plan` with an explicit allowlist of generated record reads. Version 1 lets later steps use earlier results and return a value, projection, count, or grouped count. Each read uses the current caller and tenant, shares the principal rate limit, and is bounded by the configured row, time, and output limits. Counts from incomplete reads are marked incomplete.
+
+### Fixed
+
+- Keep attachment-only UUID parsing behind the `attachments` feature so MCP builds without attachments.
+
 ## 0.3.0
 
 ### Added

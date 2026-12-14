@@ -24,6 +24,7 @@ pub mod attachment_tools;
 pub mod catalog;
 pub mod executor;
 pub mod http;
+mod read_plan;
 pub mod schema_tools;
 pub mod server;
 pub mod settings;
@@ -32,6 +33,7 @@ pub mod tool;
 
 pub use catalog::{SCHEMA_TOOLS, ToolCatalog, reserved_table_name, usable_table_name};
 pub use executor::ToolExecutor;
+pub use read_plan::ReadPlanSettings;
 pub use server::{McpOutcome, McpRuntime, McpServer};
 pub use settings::{
     AttachmentMcpSettings, ExposureMode, FailureThrottle, MIN_SCHEMA_TOKEN_DISTINCT,

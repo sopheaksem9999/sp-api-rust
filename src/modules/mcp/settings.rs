@@ -176,6 +176,7 @@ pub struct McpSettings {
     pub allowed_origins: Vec<String>,
     schema_token: Option<String>,
     pub attachments: AttachmentMcpSettings,
+    pub read_plan: super::ReadPlanSettings,
 }
 
 impl std::fmt::Debug for McpSettings {
@@ -212,6 +213,7 @@ impl Default for McpSettings {
             allowed_origins: Vec::new(),
             schema_token: None,
             attachments: AttachmentMcpSettings::default(),
+            read_plan: super::ReadPlanSettings::default(),
         }
     }
 }
@@ -242,6 +244,7 @@ impl McpSettings {
                 .collect(),
             schema_token: config.schema_token.clone(),
             attachments: AttachmentMcpSettings::from_config(config),
+            read_plan: super::ReadPlanSettings::from_config(config),
         }
     }
 

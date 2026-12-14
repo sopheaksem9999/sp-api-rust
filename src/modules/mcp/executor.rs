@@ -161,11 +161,27 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         if let Some(att_tool) = super::attachment_tools::AttachmentTool::from_name(name) {
             return self.call_attachment_tool(att_tool, args, caller).await;
         }
-        match self.call_data_tool(name, args, caller).await {
+        match self.call_data_tool(name, args, caller, false).await {
             Ok(result) => Ok(result),
             Err(Stop::Rpc(error)) => Err(error),
             Err(Stop::Tool(message)) => Ok(ToolResult::error(clip(&message, MAX_ERROR_MESSAGE))),
         }
+    }
+
+    pub(super) async fn plan_read(
+        &self,
+        name: &str,
+        args: &Value,
+        caller: &McpCaller,
+    ) -> Result<Value, &'static str> {
+        let result = self
+            .call_data_tool(name, args, caller, true)
+            .await
+            .map_err(|_| "read_failed")?;
+        result
+            .structured
+            .and_then(|mut value| value.get_mut("response").map(Value::take))
+            .ok_or("read_failed")
     }
 
     async fn call_attachment_tool(
@@ -247,6 +263,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         name: &str,
         args: &Value,
         caller: &McpCaller,
+        plan: bool,
     ) -> Result<ToolResult, Stop> {
         let (word, table) = name.split_once('_').ok_or_else(ToolError::not_found)?;
         let action = ToolAction::parse(word).ok_or_else(ToolError::not_found)?;
@@ -316,17 +333,22 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
                     .cursor
                     .default_per_page
                     .min(list_opts.cursor.per_page_max);
-                let page = self
-                    .service
-                    .list_cached(
-                        table,
-                        &params,
-                        &opts,
-                        &list_opts,
-                        &CacheRequestContext::new(),
-                    )
-                    .await
-                    .map_err(map_error)?;
+                let page = if plan {
+                    self.service
+                        .list_for_plan(table, &params, &opts, &list_opts)
+                        .await
+                } else {
+                    self.service
+                        .list_cached(
+                            table,
+                            &params,
+                            &opts,
+                            &list_opts,
+                            &CacheRequestContext::new(),
+                        )
+                        .await
+                }
+                .map_err(map_error)?;
                 let rows: Vec<Value> = page
                     .rows
                     .into_iter()

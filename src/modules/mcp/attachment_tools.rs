@@ -483,6 +483,7 @@ fn required_list_string(map: &Map<String, Value>, key: &str) -> Result<Option<St
     Ok(Some(s.to_owned()))
 }
 
+#[cfg(feature = "attachments")]
 fn parse_uuid_arg(map: &Map<String, Value>, key: &str) -> Result<String, ToolError> {
     let raw = map
         .get(key)

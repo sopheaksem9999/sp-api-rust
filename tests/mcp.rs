@@ -3425,3 +3425,208 @@ fn the_entropy_floor_is_eight_distinct_bytes() {
     assert!(eight.schema_token_usable());
     assert!(eight.verify_schema_token(Some("abcdefghabcdefgh")));
 }
+
+#[laravel::test]
+async fn read_plans_use_generated_reads_and_hold_tenant_context() {
+    let app = build(|cfg| {
+        tenanted(cfg);
+        let mcp = cfg.section_mut::<SpMcpConfig>();
+        mcp.read_plan_enabled = true;
+        mcp.read_plan_allowlist = vec!["list_invoices".into(), "read_invoices".into()];
+    });
+    let created = rpc_tenant(
+        &app,
+        "c-1",
+        "north",
+        call(
+            1,
+            "create_invoices",
+            json!({"payload":{"number":"north-1"}}),
+        ),
+    )
+    .await;
+    assert!(created.json()["error"].is_null(), "{:?}", created.json());
+    let created = rpc_tenant(
+        &app,
+        "c-2",
+        "south",
+        call(
+            2,
+            "create_invoices",
+            json!({"payload":{"number":"south-1"}}),
+        ),
+    )
+    .await;
+    assert!(created.json()["error"].is_null(), "{:?}", created.json());
+    let plan = json!({
+        "version":1,
+        "steps":[{"id":"one","tool":"list_invoices","arguments":{"queryParams":{"select":"id"}}},
+            {"id":"two","tool":"read_invoices","bindings":[{"target":["id"],"step":"one","path":[0,"id"]}]}],
+        "output":{"step":"two","op":"value","path":["number"]}});
+    let (north, south) = tokio::join!(
+        rpc_tenant(
+            &app,
+            "v-1",
+            "north",
+            call(3, "sp_api_run_plan", plan.clone())
+        ),
+        rpc_tenant(
+            &app,
+            "v-1",
+            "south",
+            call(3, "sp_api_run_plan", plan.clone())
+        ),
+    );
+    for (res, number) in [(north, "north-1"), (south, "south-1")] {
+        assert_eq!(
+            res.json()["result"]["structuredContent"]["value"],
+            number,
+            "{:?}",
+            res.json()
+        );
+    }
+    let list = rpc_as(&app, "v-1", msg(4, "tools/list", json!({}))).await;
+    assert!(
+        list.json()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "sp_api_run_plan")
+    );
+    let mut invalid = plan;
+    invalid["steps"][1]["bindings"][0]["target"] = json!(["queryParams", "tenant_id"]);
+    let refused = rpc_tenant(&app, "v-1", "north", call(5, "sp_api_run_plan", invalid)).await;
+    assert_eq!(rpc_code(&refused), -32602);
+}
+
+#[laravel::test]
+async fn read_plan_stdio_and_batch_accounting_use_the_same_runtime() {
+    let app = build(|cfg| {
+        writable(cfg);
+        let mcp = cfg.section_mut::<SpMcpConfig>();
+        mcp.read_plan_enabled = true;
+        mcp.read_plan_allowlist = vec!["list_invoices".into()];
+        mcp.rate_limit_per_minute = 3;
+    });
+    let (service, runtime) = direct(&app, None).await;
+    let server = McpServer::new(&service, &runtime, false);
+    let plan = call(
+        2,
+        "sp_api_run_plan",
+        json!({"version":1,"steps":[
+        {"id":"first","tool":"list_invoices"},{"id":"second","tool":"list_invoices"}],
+        "output":{"step":"second","op":"count"}}),
+    );
+    let inputs = [
+        json!([msg(1, "ping", json!({})), plan]),
+        msg(3, "ping", json!({})),
+    ];
+    let input = inputs
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let mut out = Vec::new();
+    serve(
+        &server,
+        &clerk(),
+        Cursor::new(input.into_bytes()),
+        &mut out,
+        8192,
+    )
+    .await
+    .unwrap();
+    let body = String::from_utf8(out).unwrap();
+    let mut lines = body
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let batch = lines.next().unwrap();
+    assert_eq!(
+        batch[1]["result"]["structuredContent"]["value"], 0,
+        "{batch}"
+    );
+    assert_eq!(lines.next().unwrap()["error"]["code"], -32000);
+}
+
+#[laravel::test]
+#[ignore = "local protocol benchmark; run with --ignored --nocapture"]
+async fn benchmark_mcp_read_plan() {
+    let app = build(|cfg| {
+        writable(cfg);
+        let mcp = cfg.section_mut::<SpMcpConfig>();
+        mcp.read_plan_enabled = true;
+        mcp.read_plan_allowlist = vec!["list_invoices".into(), "read_invoices".into()];
+    });
+    let (service, runtime) = direct(&app, None).await;
+    let server = McpServer::new(&service, &runtime, false);
+    let caller = clerk();
+    let setup = call(1, "create_invoices", json!({"payload":{"number":"sample"}}));
+    let seeded = server
+        .handle_body(&serde_json::to_vec(&setup).unwrap(), &caller)
+        .await
+        .body
+        .unwrap();
+    assert!(seeded["error"].is_null(), "{seeded}");
+    for mode in ["default", "projected", "plan"] {
+        for iteration in 0..21 {
+            let started = std::time::Instant::now();
+            let mut requests = Vec::new();
+            let mut text = Vec::new();
+            let plan = json!({"version":1,"steps":[
+                {"id":"ids","tool":"list_invoices","arguments":{"queryParams":{"select":"id"}}},
+                {"id":"selected","tool":"read_invoices","arguments":{"queryParams":{"select":"number"}},
+                 "bindings":[{"target":["id"],"step":"ids","path":[0,"id"]}]}],
+                "output":{"step":"selected","op":"value","path":["number"]}});
+            let first = if mode == "plan" {
+                call(2, "sp_api_run_plan", plan)
+            } else {
+                let q = if mode == "projected" {
+                    json!({"select":"id"})
+                } else {
+                    json!({})
+                };
+                call(2, "list_invoices", json!({"queryParams":q}))
+            };
+            requests.push(first.to_string());
+            let first = server
+                .handle_body(requests[0].as_bytes(), &caller)
+                .await
+                .body
+                .unwrap();
+            let first = &first["result"];
+            text.push(first["content"][0]["text"].as_str().unwrap().to_owned());
+            let number = if mode == "plan" {
+                first["structuredContent"]["value"].clone()
+            } else {
+                let id = &first["structuredContent"]["response"]["data"][0]["id"];
+                let mut q = json!({});
+                if mode == "projected" {
+                    q["select"] = json!("number");
+                }
+                requests
+                    .push(call(3, "read_invoices", json!({"id":id,"queryParams":q})).to_string());
+                let second = server
+                    .handle_body(requests[1].as_bytes(), &caller)
+                    .await
+                    .body
+                    .unwrap();
+                text.push(
+                    second["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+                second["result"]["structuredContent"]["response"]["data"]["number"].clone()
+            };
+            assert_eq!(number, "sample");
+            let us = started.elapsed().as_micros();
+            if iteration > 0 {
+                println!(
+                    "SPAPI_BENCH {}",
+                    json!({"mode":mode,"us":us,"requests":requests,"text":text})
+                );
+            }
+        }
+    }
+}
