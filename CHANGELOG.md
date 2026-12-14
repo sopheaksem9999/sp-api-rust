@@ -18,6 +18,7 @@
 ### Fixed
 
 - `sp-api:generate-tables` existed but was never registered with the console; the provider now registers it.
+- `SP_MCP_ATTACHMENTS=true` exposes the dedicated attachment tools on the built-in schema while keeping generic attachment table access closed. The tools still enforce MCP scopes and file permissions (SPCRM-152).
 
 ## 0.2.3
 

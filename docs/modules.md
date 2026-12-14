@@ -88,7 +88,9 @@ Exposure defaults are stricter than PHP: `SP_MCP_MODE=allowlist` shows only tabl
 
 ### MCP attachment tools
 
-Set `SP_MCP_ATTACHMENTS=true` (requires the `attachments` module to be enabled) to register six attachment tools (`attachment_list`, `attachment_get`, `attachment_read`, `attachment_upload`, `attachment_create_upload_url`, `attachment_complete_upload`), governed by `sp_attachments` table exposure, `SP_MCP_READ_ONLY`, two-layer scopes (`mcp:read|mcp:write` plus `attachment:read|attachment:write`), and `view:attachment` / `create:attachment` / `delete:attachment` permissions.
+Set `SP_MCP_ATTACHMENTS=true` (requires the `attachments` module to be enabled) to register six attachment tools (`attachment_list`, `attachment_get`, `attachment_read`, `attachment_upload`, `attachment_create_upload_url`, `attachment_complete_upload`), governed by attachment-specific exposure, `SP_MCP_READ_ONLY`, two-layer scopes (`mcp:read|mcp:write` plus `attachment:read|attachment:write`), and `view:attachment` / `create:attachment` / `delete:attachment` permissions.
+
+The built-in `sp_attachments` schema enables the dedicated tools while keeping generic MCP table access disabled. A host schema can set `.mcp_attachment_tools(false)` to disable these tools or use `.mcp_actions(...)` to narrow their available actions. Host schemas without an attachment-specific setting use the existing table exposure rules.
 
 Known limits:
 - Signed preview links returned by `attachment_read` for oversized files stay valid until their TTL expires and can be replayed within that window.
