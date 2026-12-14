@@ -28,6 +28,8 @@ exporters = ["openapi"]
 # Contract/test harness (`sp_api_rust::testing`); enabled for the crate's own tests and
 # examples by the self dev-dependency below. Not for production builds.
 testing = []
+# `sp_api_rust::build_helpers`: record discovery for a host's build.rs (std only).
+build-helpers = []
 full = [
     "sqlite",
     "postgres",
@@ -43,6 +45,7 @@ full = [
     "mcp",
     "ai",
     "exporters",
+    "build-helpers",
 ]
 
 [dependencies]
@@ -67,6 +70,8 @@ md-5 = { version = "0.11", optional = true }
 
 [dev-dependencies]
 sp-api-rust = { path = ".", default-features = false, features = ["testing"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing"] }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
 
 [[example]]

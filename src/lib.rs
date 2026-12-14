@@ -4,6 +4,8 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "ai")]
 pub mod ai;
 pub mod auth;
+#[cfg(feature = "build-helpers")]
+pub mod build_helpers;
 pub mod cache;
 pub mod config;
 pub mod console;

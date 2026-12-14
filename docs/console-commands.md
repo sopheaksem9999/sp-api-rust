@@ -20,6 +20,8 @@ Examples use `cargo run --` as the console entry point; use whatever starts your
 | --- | --- | --- |
 | `sp-api:setup [--force]` | core | Prints the environment keys and next steps. Publishes nothing; `--force` is accepted and ignored |
 | `sp-api:validate [--fix]` | core | Checks configuration and registered tables. Exit code `1` on errors; `--fix` is accepted and ignored |
+| `sp-api:make-table {name} [--table T] [--tenant] [--soft-deletes] [--force] [--dir DIR]` | core | Creates `src/record/{name}/{name}_table.rs` with `register_{name}`. Aliases `sp-api:record`, `sp-api:make-record-table`. See [Record folders](/rust/record-discovery) |
+| `sp-api:generate-tables [--connection C] [--table T] [--output FILE \| --dir DIR] [--force]` | core | Reads the database and prints `TableSchema` source; with `--dir` writes one folder per table (skips existing files unless `--force`) |
 | `sp-api:list-tables` | core | Lists key, table, permission name, auth read/write, soft delete and tenant |
 | `sp-api:export-openapi [--output FILE] [--format json\|yaml] [--pretty]` | `openapi` | Writes the OpenAPI specification file (default `SP_LARAVEL_API_OPENAPI_OUTPUT`) |
 | `sp-api:export-bruno` | `exporters` | Exports a Bruno collection |
@@ -69,7 +71,7 @@ The data server needs `--principal` (1 to 128 printable characters, no whitespac
 
 ## Not ported
 
-The PHP `record`, `agent` and `boost` commands, `make:*` generators and the column sync and migration helpers have no Rust counterpart. See [Differences from PHP](/rust/differences-from-php).
+The PHP `agent` and `boost` commands, the other `make:*` generators and the column sync and migration helpers have no Rust counterpart. See [Differences from PHP](/rust/differences-from-php).
 
 ## Related Docs
 

@@ -901,7 +901,9 @@ impl ServiceProvider for SpApiRustServiceProvider {
             .add::<crate::console::Validate>()
             .add::<crate::console::ListTables>()
             .add::<crate::console::CacheStatus>()
-            .add::<crate::console::EnablePgsqlRls>();
+            .add::<crate::console::EnablePgsqlRls>()
+            .add::<crate::console::GenerateTables>()
+            .add::<crate::console::MakeTable>();
         #[cfg(feature = "audit")]
         if app
             .config()

@@ -5,6 +5,14 @@
 ### Added
 
 - **PHP command names as aliases** (SPAPI-156). `sp-laravel-api:{setup,validate,list-tables,generate-tables,export-openapi,export-bruno,export-postman,clean-audit-logs,clean-temp-attachments,enable-pgsql-rls,cache:status,mcp}` now reach the matching `sp-api:` command, and `sp-laravel-api:generate-all-configs` / `generate-record-tables-from-db` reach `sp-api:generate-tables`. Implemented with hidden clap aliases; `sp-api:` stays canonical.
+- **Record discovery build helper** (SPAPI-155), feature `build-helpers`. `sp_api_rust::build_helpers::{discover_records, RecordDiscovery}` generate `$OUT_DIR/records.rs` (`declare_record_modules!`, `register_discovered_records`, `document_discovered_records`) from `src/record/{name}/{name}_table.rs`. Sorted output; errors for a folder without a table file or with an invalid name. Output is byte-identical to the CRM host's hand-written `build.rs` on its tree. Migration note in `docs/record-discovery.md`.
+- **`sp-api:make-table {name} [--table --tenant --soft-deletes --force --dir]`** (aliases `sp-api:record`, `sp-api:make-record-table` and the `sp-laravel-api:` forms) writes `{dir}/{name}/{name}_table.rs`; it refuses to overwrite without `--force`.
+- **`sp-api:generate-tables --dir DIR`** writes one folder per table in the same layout (skips existing files, `--force` overwrites). `--output` and stdout are unchanged.
+- `sp-api:setup` prints the folder layout and the commands.
+
+### Fixed
+
+- `sp-api:generate-tables` existed but was never registered with the console; the provider now registers it.
 
 ## 0.2.3
 

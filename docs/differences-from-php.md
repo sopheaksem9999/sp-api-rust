@@ -18,6 +18,7 @@ The PHP package and the JS client own the wire contract, and the Rust crate foll
 
 - Console commands use the prefix `sp-api:` instead of `sp-laravel-api:`. Every shared command also accepts the PHP `sp-laravel-api:<name>` form as an alias (`generate-all-configs` and `generate-record-tables-from-db` resolve to `sp-api:generate-tables`); `sp-api:` is the canonical name shown in listings.
 - Settings are `SP_*` environment keys; a few PHP names stay as aliases (the `SP_LARAVEL_API_WEBHOOKS_*` keys). See [Configuration](/rust/configuration).
+- `sp-api:make-table` (aliases `record`, `make-record-table`) scaffolds a table file in the folder layout instead of a PHP config array; see [Record folders](/rust/record-discovery).
 - Tables are declared with the `TableSchema` builder, and modules are Cargo features.
 - Pagination is cursor only. `page` is rejected with `422` and `error_code` `10004`.
 - `sp-api:clean-webhook-deliveries`, `SP_LARAVEL_API_DOCS_ENABLED` and the per-tenant webhook caps have no PHP counterpart.
@@ -48,7 +49,7 @@ These were ruled as PHP even where a stricter choice was possible:
 
 ## Not ported
 
-- Commands: `record`, `agent`, `boost`, the `make:*` generators, and the column sync and legacy-migration helpers.
+- Commands: `agent`, `boost`, the other `make:*` generators, and the column sync and legacy-migration helpers.
 - MCP: tools for RPC functions, the `McpTool`, resource and prompt extension hooks, the Laravel MCP driver, and `run_record_hooks` (hooks cannot be bypassed in Rust).
 - Audit: encryption, IP hashing, archive and anonymisation settings, finance-specific `recap_entities` detail recaps, per-item (`items.*`) changes, and automatic auth events. Record auth events yourself through the audit service.
 - Webhooks: a restored event, and delivery-id or timestamp headers.

@@ -22,6 +22,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod generate_tables;
+pub mod record_layout;
 
 use laravel::console::{Console, clap};
 use laravel::container::Inject;
@@ -147,7 +148,25 @@ pub fn setup_lines() -> Vec<String> {
     ];
     lines.extend(ENV_KEYS.iter().map(|k| format!("  {k}")));
     lines.push("Run `sp-api:validate` to check the configuration.".to_owned());
+    lines.extend(layout_lines());
     lines
+}
+
+/// The folder convention and the commands that work with it (printed by `setup`).
+pub fn layout_lines() -> Vec<String> {
+    [
+        "One folder per table (discovered by build.rs, see `sp_api_rust::build_helpers`):",
+        "  src/record/{name}/{name}_table.rs   fn register_{name}(registry: &mut SpApiRegistry)",
+        "  src/record/{name}/{name}_functions.rs, {name}_docs.rs   optional extras",
+        "  build.rs: sp_api_rust::build_helpers::discover_records(\"src/record\")?;",
+        "Commands:",
+        "  sp-api:make-table {name} [--table T --tenant --soft-deletes --force --dir src/record]",
+        "  sp-api:generate-tables --dir src/record   one folder per existing database table",
+        "  sp-api:list-tables, sp-api:validate",
+    ]
+    .iter()
+    .map(|l| (*l).to_owned())
+    .collect()
 }
 
 /// Explain what setup does (and does not) do.
@@ -1020,6 +1039,22 @@ mod webhook_cleanup {
 }
 
 #[cfg(test)]
+mod setup_layout_tests {
+    #[test]
+    fn setup_prints_the_layout_and_commands() {
+        let text = super::setup_lines().join("\n");
+        for needle in [
+            "src/record/{name}/{name}_table.rs",
+            "discover_records",
+            "sp-api:make-table",
+            "sp-api:generate-tables --dir",
+        ] {
+            assert!(text.contains(needle), "setup output lacks {needle}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod function_schema_tests {
     use super::*;
     use crate::modules::rpc::RpcFunction;
@@ -1066,6 +1101,76 @@ mod function_schema_tests {
 }
 
 // ---------------------------------------------------------------------------
+// make-table
+// ---------------------------------------------------------------------------
+
+/// Create `src/record/{name}/{name}_table.rs` with a `register_{name}` function.
+#[derive(clap::Parser)]
+#[command(
+    name = "sp-api:make-table",
+    aliases = [
+        "sp-api:record",
+        "sp-api:make-record-table",
+        "sp-laravel-api:make-table",
+        "sp-laravel-api:record",
+        "sp-laravel-api:make-record-table",
+    ]
+)]
+pub(crate) struct MakeTable {
+    /// Record name: lowercase snake case, also the folder and module name.
+    name: String,
+    /// Database table name (default: the record name).
+    #[arg(long)]
+    table: Option<String>,
+    /// Scope the table to a tenant (uses `SP_TENANT_COLUMN`).
+    #[arg(long)]
+    tenant: bool,
+    /// Add a `deleted_at` column and enable soft deletes.
+    #[arg(long)]
+    soft_deletes: bool,
+    /// Overwrite the file when it already exists.
+    #[arg(long)]
+    force: bool,
+    /// Root folder of the records.
+    #[arg(long, default_value = record_layout::DEFAULT_RECORD_DIR)]
+    dir: String,
+}
+
+#[laravel::console::command]
+impl MakeTable {
+    async fn handle(
+        self,
+        console: &mut Console,
+        settings: Inject<ConsoleSettings>,
+    ) -> laravel::Result<u8> {
+        let options = record_layout::Scaffold {
+            table: self.table.clone(),
+            tenant_column: self.tenant.then(|| settings.record.tenant_column.clone()),
+            soft_deletes: self.soft_deletes,
+        };
+        match record_layout::make_table(
+            std::path::Path::new(&self.dir),
+            &self.name,
+            &options,
+            self.force,
+        ) {
+            Ok((path, _)) => {
+                console.info(format!("Created {}.", path.display()));
+                console.line(format!(
+                    "The build.rs record discovery picks up `{0}` and calls `register_{0}`; add the columns, then run `sp-api:validate`.",
+                    self.name
+                ));
+                Ok(0)
+            }
+            Err(message) => {
+                console.error(message);
+                Ok(1)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // generate-tables
 // ---------------------------------------------------------------------------
 
@@ -1080,9 +1185,12 @@ pub(crate) struct GenerateTables {
     #[arg(long = "table")]
     tables: Vec<String>,
     /// Write the source to this file instead of printing it.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dir")]
     output: Option<String>,
-    /// Overwrite `--output` when it already exists.
+    /// Write one `{name}/{name}_table.rs` per table under this folder (e.g. `src/record`).
+    #[arg(long)]
+    dir: Option<String>,
+    /// Overwrite `--output`, or existing table files under `--dir`.
     #[arg(long)]
     force: bool,
 }
@@ -1125,6 +1233,26 @@ impl GenerateTables {
         if plan.schemas.is_empty() {
             console.warn("No new tables to generate.");
             return Ok(0);
+        }
+        if let Some(dir) = &self.dir {
+            let mut failed = false;
+            for entry in
+                record_layout::write_layout(std::path::Path::new(dir), &plan.schemas, self.force)
+            {
+                match entry.outcome {
+                    Ok(written) => console.line(format!(
+                        "{}: {} ({})",
+                        entry.name,
+                        written,
+                        entry.path.display()
+                    )),
+                    Err(reason) => {
+                        failed = true;
+                        console.error(format!("{}: {reason}", entry.name));
+                    }
+                }
+            }
+            return Ok(u8::from(failed));
         }
         let source = generate_tables::render(&plan.schemas, &tenant);
         match &self.output {

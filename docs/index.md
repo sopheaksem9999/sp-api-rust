@@ -49,9 +49,10 @@ These pages are not repeated here. They describe both backends:
 1. [Getting started](/rust/getting-started): requirements, install and the first table.
 2. [Tables and schema](/rust/tables-and-schema): columns, relations and per-table switches.
 3. [Configuration](/rust/configuration): every environment key.
-4. [Console commands](/rust/console-commands): the `sp-api:*` commands.
-5. [Modules](/rust/modules): permissions, audit, webhooks, attachments, realtime, OpenAPI and MCP.
-6. [Store requirements](/rust/store-requirements) and [Differences from PHP](/rust/differences-from-php).
+4. [Record folders and build discovery](/rust/record-discovery): one folder per table.
+5. [Console commands](/rust/console-commands): the `sp-api:*` commands.
+6. [Modules](/rust/modules): permissions, audit, webhooks, attachments, realtime, OpenAPI and MCP.
+7. [Store requirements](/rust/store-requirements) and [Differences from PHP](/rust/differences-from-php).
 
 ## Related Docs
 

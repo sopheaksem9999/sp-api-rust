@@ -66,6 +66,24 @@ let provider = SpApiRustServiceProvider::new(|registry| {
 
 Register `provider` with your application the way you register any `laravel-rust` provider.
 
+## Many tables: one folder each
+
+Past a few tables, keep `src/record/{name}/{name}_table.rs` per table and let `build.rs` discover them with `sp_api_rust::build_helpers` (feature `build-helpers`):
+
+```rust
+// build.rs
+fn main() -> Result<(), sp_api_rust::build_helpers::DiscoverError> {
+    sp_api_rust::build_helpers::discover_records("src/record")
+}
+```
+
+```bash
+cargo run -- sp-api:make-table customers --tenant      # new table file
+cargo run -- sp-api:generate-tables --dir src/record   # one file per existing database table
+```
+
+See [Record folders and build discovery](/rust/record-discovery) for the full setup.
+
 ## Set up and validate
 
 ```bash
