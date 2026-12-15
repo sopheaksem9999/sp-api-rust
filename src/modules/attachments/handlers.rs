@@ -1874,11 +1874,21 @@ async fn get_for_record(rt: &Rt, ctx: &RpcContext, table: &str, record_id: &str)
     let reads_all = authorize_table(ctx, SP_ATTACHMENTS, Action::Read)
         .await
         .is_ok();
+    // With soft deletes on (SPAPI-170) a link to a trashed attachment is hidden with it; the
+    // link row has no trash column of its own.
+    let hide_trashed = ctx
+        .records()
+        .registry()
+        .get(SP_ATTACHMENTS)
+        .is_ok_and(|schema| schema.soft_deletes);
     let mut out = Vec::with_capacity(links.len());
     for link in links {
         let attachment = opt_s(&link, "attachment_id")
             .and_then(|id| attachments.get(&canon(&id)).cloned())
             .map(|row| attachment_json(rt, ctx, row, reads_all));
+        if hide_trashed && attachment.is_none() {
+            continue;
+        }
         let mut link = sanitize_row(ctx, SP_ATTACHMENT_LINKS, link);
         if let Some(map) = link.as_object_mut() {
             map.insert("attachment".to_owned(), attachment.unwrap_or(Value::Null));

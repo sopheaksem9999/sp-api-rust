@@ -129,6 +129,7 @@ See [Record tenancy](/guide/record-tenancy) for how the tenant is resolved.
 | `SP_ATTACHMENTS_READ_RESIZING_MIN` / `_MAX` | `32` / `2000` | Size bounds, clamped to `1..=10000` |
 | `SP_ATTACHMENTS_READ_RESIZING_FORMATS` | `webp,jpg,jpeg,png,gif` | Output formats |
 | `SP_ATTACHMENTS_FOLDER_DELETE_STRATEGY` | `legacy` | `legacy` or `restrict` |
+| `SP_ATTACHMENTS_SOFT_DELETES` | `false` | **Rust-only.** The host's `sp_attachments` and `sp_attachment_folders` tables have a `deleted_at` column; trashed rows are hidden from every read, preview and download. See [Attachments](/rust/modules#attachments) |
 | `SP_ATTACHMENTS_DIRECT_UPLOAD` | `false` | Presigned direct upload |
 | `SP_ATTACHMENTS_PRESIGN_TTL` | `1800` | Presigned URL lifetime in seconds |
 | `SP_ATTACHMENTS_MULTIPART_PART_SIZE` | `104857600` | Multipart part size in bytes |
