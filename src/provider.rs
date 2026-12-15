@@ -496,11 +496,14 @@ fn with_attachment_tables(mut tables: TableRegistry, config: &Config) -> TableRe
     {
         return tables;
     }
+    let soft_deletes = config
+        .section::<crate::config::SpAttachmentsConfig>()
+        .soft_deletes;
     let record = config.section::<SpRecordConfig>();
     let tenant = record
         .enable_tenant_id
         .then_some(record.tenant_column.as_str());
-    for table in crate::modules::attachments::attachment_tables(tenant) {
+    for table in crate::modules::attachments::attachment_tables_with(tenant, soft_deletes) {
         if tables.get(&table.name).is_err() {
             tables.register_table(table);
         }

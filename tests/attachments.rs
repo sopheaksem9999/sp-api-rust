@@ -4881,3 +4881,195 @@ async fn a_failed_restore_keeps_the_failure_class_in_fixed_text() {
     assert!(message.contains("could not be restored"), "{message}");
     assert!(!message.contains("injected") && !message.contains("attachments/"));
 }
+
+// ---------------------------------------------------------------------------
+// SPAPI-170: soft deletes (Trash)
+// ---------------------------------------------------------------------------
+
+fn tenant_opts(tenant: &str) -> WriteOptions {
+    WriteOptions {
+        tenant_enabled: true,
+        tenant_id: Some(tenant.to_owned()),
+        ..WriteOptions::trusted()
+    }
+}
+
+#[test]
+fn soft_deletes_are_off_unless_the_host_turns_them_on() {
+    use sp_api_rust::modules::attachments::{attachment_tables, attachment_tables_with};
+    let flags = |tables: [TableSchema; 3]| tables.map(|t| t.soft_deletes);
+    assert_eq!(flags(attachment_tables(Some("tenant_id"))), [false; 3]);
+    assert_eq!(
+        flags(attachment_tables_with(Some("tenant_id"), false)),
+        [false; 3]
+    );
+    // Links have no trash columns: only attachments and folders follow the flag.
+    assert_eq!(
+        flags(attachment_tables_with(Some("tenant_id"), true)),
+        [true, true, false]
+    );
+}
+
+#[laravel::test]
+async fn a_trashed_attachment_is_hidden_everywhere_and_restorable() {
+    let e = env_with(&[("SP_ATTACHMENTS_SOFT_DELETES", "true")]);
+    let n = e.note("t1", "u1").await;
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    let keep = e.upload_ok("u1", "t1", &[]).await;
+    let url = format!("{BASE}/record/notes/{n}");
+    let res = e
+        .json_call(
+            "POST",
+            &url,
+            "u1",
+            "t1",
+            json!({"attachment_ids": [id, keep]}),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200, "{}", res.text());
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    e.records()
+        .await
+        .delete("sp_attachments", &json!(id), &tenant_opts("t1"), None)
+        .await
+        .unwrap();
+
+    // View, download and record-linked lists no longer show it; the other one stays.
+    for action in ["view", "download"] {
+        let res = e.get(&format!("{BASE}/{id}/{action}"), "u1", "t1").await;
+        assert_eq!(res.status().as_u16(), 404, "{action}");
+    }
+    let linked = data(&e.get(&url, "u1", "t1").await);
+    let ids: Vec<&str> = linked
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["attachment"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [keep.as_str()]);
+    assert_eq!(
+        e.get(&format!("{BASE}/{keep}/view"), "u1", "t1")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    // Trashing keeps the stored file so the row can be restored.
+    assert_eq!(e.storage.len(), 2);
+
+    e.records()
+        .await
+        .restore("sp_attachments", &json!(id), &tenant_opts("t1"))
+        .await
+        .unwrap();
+    let res = e.get(&format!("{BASE}/{id}/view"), "u1", "t1").await;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.text(), "hello");
+}
+
+#[laravel::test]
+async fn a_trashed_attachment_is_not_found_for_other_tenants_too() {
+    let e = env_with(&[("SP_ATTACHMENTS_SOFT_DELETES", "true")]);
+    let id = e.upload_ok("u1", "t1", &[]).await;
+    e.records()
+        .await
+        .delete("sp_attachments", &json!(id), &tenant_opts("t1"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        e.get(&format!("{BASE}/{id}/view"), "adm2", "t2")
+            .await
+            .status()
+            .as_u16(),
+        404
+    );
+}
+
+#[laravel::test]
+async fn a_trashed_folder_is_hidden_from_lists_and_reads() {
+    let e = env_with(&[("SP_ATTACHMENTS_SOFT_DELETES", "true")]);
+    let make = |name: &'static str| {
+        let e = &e;
+        async move {
+            let r = e
+                .json_call(
+                    "POST",
+                    &format!("{BASE}/folders"),
+                    "adm",
+                    "t1",
+                    json!({"name": name}),
+                )
+                .await;
+            assert_eq!(r.status().as_u16(), 200, "{}", r.text());
+            data(&r)["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let trashed = make("gone").await;
+    let kept = make("kept").await;
+    e.records()
+        .await
+        .delete(
+            "sp_attachment_folders",
+            &json!(trashed),
+            &tenant_opts("t1"),
+            None,
+        )
+        .await
+        .unwrap();
+    let listed = data(&e.get(&format!("{BASE}/folders"), "adm", "t1").await);
+    let ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [kept.as_str()]);
+    assert_eq!(
+        e.json_call(
+            "PATCH",
+            &format!("{BASE}/folders/{trashed}"),
+            "adm",
+            "t1",
+            json!({"name": "renamed"}),
+        )
+        .await
+        .status()
+        .as_u16(),
+        404
+    );
+}
+
+#[laravel::test]
+async fn cleanup_purges_expired_temp_rows_for_good_with_soft_deletes_on() {
+    let e = env_with(&[("SP_ATTACHMENTS_SOFT_DELETES", "true")]);
+    let r = e
+        .upload(
+            "u1",
+            "t1",
+            &[("as_temp", "true"), ("temp_timeout_minutes", "1")],
+            Some(("a.txt", "text/plain", b"x".to_vec())),
+        )
+        .await;
+    let id = data(&r)["id"].as_str().unwrap().to_owned();
+    e.advance(300);
+    let rt = e.runtime().await;
+    let rec = e.records().await;
+    let report = clean_temp_attachments(&rt, &rec, false, None)
+        .await
+        .unwrap();
+    assert_eq!((report.found, report.deleted, report.failed), (1, 1, 0));
+    assert_eq!(e.storage.len(), 0);
+    // Not even a trashed tombstone is left behind.
+    assert!(
+        rec.show("sp_attachments", &json!(id), &tenant_opts("t1"), true)
+            .await
+            .is_err()
+    );
+}

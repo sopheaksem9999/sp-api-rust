@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Trash (soft deletes) for attachments** (SPAPI-170). `SP_ATTACHMENTS_SOFT_DELETES=true` (or `attachment_tables_with(tenant, true)`) turns soft deletes on for `sp_attachments` and `sp_attachment_folders`, which then need a host-owned `deleted_at` column. Trashed rows are hidden from lists, folder reads, record-linked lists, `view`, `download` and `preview` (404). A trashed attachment keeps its stored file for restore; the temp-file cleanup and failed-upload rollbacks remove rows permanently. Off by default, so existing hosts are unchanged.
+
 ## 0.4.0
 
 ### Added

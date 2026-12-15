@@ -186,11 +186,15 @@ async fn remove_one(
             }
         }
     }
-    records
-        .delete(SP_ATTACHMENTS, &Value::String(id.to_owned()), &scoped, None)
-        .await
-        .map(|_| true)
-        .map_err(|_| ())
+    super::core::purge_row(
+        records,
+        SP_ATTACHMENTS,
+        &Value::String(id.to_owned()),
+        &scoped,
+    )
+    .await
+    .map(|()| true)
+    .map_err(|_| ())
 }
 
 /// `sp-api:clean-temp-attachments` (PHP `sp-laravel-api:clean-temp-attachments`).

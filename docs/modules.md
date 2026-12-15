@@ -55,6 +55,7 @@ Feature `attachments`. Uploads, temporary files, folders and links, direct (pres
 
 - Storage is a host-provided driver; the image resizer is a host trait.
 - `view`, `download` and `preview` support single `Range` requests (`206`, `416`).
+- **Trash (soft deletes).** Set `SP_ATTACHMENTS_SOFT_DELETES=true` when your `sp_attachments` and `sp_attachment_folders` tables have a nullable `deleted_at` column (`deleted_by_id` and `trash_batch_id` are the host's own). Trashed rows then disappear from lists, folder reads, record-linked lists (a link to a trashed attachment is hidden with it), `view`, `download` and `preview` (404), and a CRUD delete trashes the row instead of removing it. Trashing keeps the stored file so the row can be restored; a permanent delete (`force_delete`) removes it, and the temp-file cleanup and failed-upload rollbacks always remove permanently. The host owns the migration and the trash, restore and purge routes. Off (the default), nothing changes. `sp_attachment_links` has no trash column.
 - With `SP_ATTACHMENTS_REQUIRE_PERMISSION=true`, upload and link functions need `create:attachment`, and unlinking needs `delete:attachment`.
 - A store that cannot seek only serves ranges that end within `SP_ATTACHMENTS_MAX_SERVE_MB`.
 

@@ -529,6 +529,14 @@ impl AttachmentRuntime {
 /// read access to the attachment) that live in the RPC functions, and a link is a read
 /// grant, so the generic routes must not be a way around them.
 pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
+    attachment_tables_with(tenant_column, false)
+}
+
+/// [`attachment_tables`] with `soft_deletes` (SPAPI-170, `SP_ATTACHMENTS_SOFT_DELETES`): the
+/// attachment and folder tables then expect a host-owned `deleted_at` column, hide trashed rows
+/// from every read, and soft-delete over CRUD. Links carry no trash columns; a link to a
+/// trashed attachment is hidden because the attachment is. Off is the unchanged behaviour.
+pub fn attachment_tables_with(tenant_column: Option<&str>, soft_deletes: bool) -> [TableSchema; 3] {
     let base = |name: &str, pms: &[&str]| {
         let mut table = TableSchema::new(name)
             // Never an agent tool, even with SP_MCP_MODE=all (secrets, grants, audit).
@@ -580,7 +588,8 @@ pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
             .column(ColumnDef::new("visibility", ColumnType::String).nullable(false))
             .column(ColumnDef::new("temp_timeout", ColumnType::DateTime))
             .column(ColumnDef::new("created_by", ColumnType::String)),
-    );
+    )
+    .soft_deletes(soft_deletes);
     let folders = stamps(
         base(SP_ATTACHMENT_FOLDERS, &["attachment"])
             .id_type(IdType::Uuid)
@@ -595,7 +604,8 @@ pub fn attachment_tables(tenant_column: Option<&str>) -> [TableSchema; 3] {
             .column(ColumnDef::new("owner_type", ColumnType::String))
             .column(ColumnDef::new("owner_id", ColumnType::String))
             .column(ColumnDef::new("metadata", ColumnType::Json)),
-    );
+    )
+    .soft_deletes(soft_deletes);
     let links = stamps(
         base(SP_ATTACHMENT_LINKS, &["attachment"])
             .can_create(false)
@@ -690,9 +700,13 @@ impl RecordTrigger for AttachmentTrigger {
         &'a self,
         _table: &'a str,
         record: &'a Value,
-        _force: bool,
+        force: bool,
     ) -> TriggerFuture<'a> {
         Box::pin(async move {
+            // A trashed row keeps its file so it can be restored; the purge removes it.
+            if !force {
+                return Ok(());
+            }
             if let (Some(disk), Some(path)) = (
                 record.get("disk").and_then(Value::as_str),
                 record.get("path").and_then(Value::as_str),
