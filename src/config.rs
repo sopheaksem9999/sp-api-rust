@@ -165,6 +165,12 @@ pub struct SpAttachmentsConfig {
     /// PHP `attachments.folder_delete_strategy`: `legacy` | `restrict`.
     #[env("SP_ATTACHMENTS_FOLDER_DELETE_STRATEGY", default = "legacy")]
     pub folder_delete_strategy: String,
+    /// SPAPI-170: the host's `sp_attachments` and `sp_attachment_folders` tables have a
+    /// `deleted_at` column (the host owns the migration and the trash, restore and purge
+    /// routes). Trashed rows are then hidden from every active read, preview and download.
+    /// Off (the default) keeps the tables hard-deleting, exactly as before.
+    #[env("SP_ATTACHMENTS_SOFT_DELETES", default = false)]
+    pub soft_deletes: bool,
     /// PHP `attachments.direct_upload.enabled`.
     #[env("SP_ATTACHMENTS_DIRECT_UPLOAD", default = false)]
     pub direct_upload_enabled: bool,

@@ -724,6 +724,22 @@ pub async fn store_bytes<S: RecordStore>(
     Ok(row)
 }
 
+/// Permanently removes a row this module itself created or expired (a rolled-back upload, an
+/// expired temp file). With soft deletes on (SPAPI-170) a plain `delete` would only trash it and
+/// leave a tombstone for a file that is gone, so these removals force.
+pub(crate) async fn purge_row<S: RecordStore>(
+    records: &RecordService<S>,
+    table: &str,
+    id: &Value,
+    opts: &WriteOptions,
+) -> Result<(), SpApiError> {
+    if records.registry().get(table)?.soft_deletes {
+        records.force_delete(table, id, opts).await.map(|_| ())
+    } else {
+        records.delete(table, id, opts, None).await.map(|_| ())
+    }
+}
+
 pub(crate) async fn discard_attachment<S: RecordStore>(
     records: &RecordService<S>,
     caller: &CoreCaller,
@@ -747,9 +763,7 @@ pub(crate) async fn discard_attachment<S: RecordStore>(
                 }
             }
         }
-        let _ = records
-            .delete(SP_ATTACHMENTS, &json!(id), &opts, None)
-            .await;
+        let _ = purge_row(records, SP_ATTACHMENTS, &json!(id), &opts).await;
     }
 }
 
