@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.5.1
+
+### Added
+
+- **MCP OAuth 2.1 Resource Server** (SPAPI-173):
+  - Opt-in `SpMcpConfig` / `McpSettings` OAuth fields (`oauth_resource`, `oauth_authorization_servers`, `oauth_scopes_supported`, `oauth_resource_metadata_url`).
+  - RFC 9728 Protected Resource Metadata endpoints (`GET /.well-known/oauth-protected-resource` and `GET /.well-known/oauth-protected-resource/{*path}`) and RFC 9728 / RFC 6750 `WWW-Authenticate` challenges on `401` and `403`.
+  - Per-caller `allowed_tools: Option<Vec<String>>` allowlist on `McpPrincipal` enforced across `tools/list`, `resources/list`, `tools/call`, `resources/read`, `sp_api_list_endpoints`, `sp_api_get_endpoint`, and `sp_api_run_plan`.
+  - Streamable HTTP updates: `SUPPORTED_PROTOCOL_VERSIONS` expanded to `["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]`, `202 Accepted` for notification-only POSTs, and `GET {api}/mcp` returning `405 Method Not Allowed` with `Allow: POST`.
+
 ## 0.5.0
 
 ### Added
