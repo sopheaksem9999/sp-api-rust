@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.5.2
+
+### Fixed
+
+- **Single-record `GET /{table}/{id}` (`show` / `show_cached` / MCP `read_*`) `?select=` & nested relation hydration** (SPAPI-176):
+  - Added `RecordService::show_with_params` and updated `show_cached` to parse `?select=` / `?with=`, validate root columns and relation access, hydrate requested `belongs_to` / `has_many` relations (`items(*)`, `account(id,name)`, `owner(id,name)`), and project requested columns.
+  - Updated `show_cached` cache keys to include `select`/`with` parameters and relation dependencies so different projections do not collide and child writes invalidate cached parent reads.
+
 ## 0.5.1
 
 ### Added
