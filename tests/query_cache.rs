@@ -1936,3 +1936,121 @@ async fn a_waiter_that_still_misses_does_not_hold_the_flight() {
         "a waiter is told it waited, so it reads through"
     );
 }
+
+#[tokio::test]
+async fn show_supports_select_nested_relations_and_cache_splitting() {
+    let h = harness();
+    let customer = h
+        .cached
+        .create("customers", json!({"name": "Acme"}), &seed_opts("A", "u1"))
+        .await
+        .unwrap();
+    let cid = customer["id"].clone();
+    h.cached
+        .create(
+            "orders",
+            json!({"customer_id": cid, "total": 120}),
+            &seed_opts("A", "u1"),
+        )
+        .await
+        .unwrap();
+    h.cached
+        .create(
+            "orders",
+            json!({"customer_id": cid, "total": 80}),
+            &seed_opts("A", "u1"),
+        )
+        .await
+        .unwrap();
+
+    let opts = http(Some("A"), Some("u1"));
+
+    // 1. Plain show (no select) returns full record without `orders`.
+    let ctx0 = CacheRequestContext::default();
+    let plain = h
+        .cached
+        .show_cached("customers", &cid, &[], &opts, &ctx0)
+        .await
+        .unwrap();
+    assert_eq!(plain["name"], "Acme");
+    assert!(plain.get("orders").is_none());
+
+    // 2. Show with `select=id,orders(*)` returns projected columns + hydrated `orders` (different cache key!).
+    let ctx1 = CacheRequestContext::default();
+    let with_orders = h
+        .cached
+        .show_cached(
+            "customers",
+            &cid,
+            &[("select", "id,orders(*)")],
+            &opts,
+            &ctx1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx1.stats().hits,
+        0,
+        "different select must not hit plain entry"
+    );
+    assert!(
+        with_orders.get("name").is_none(),
+        "column projection applied"
+    );
+    let orders = with_orders["orders"].as_array().expect("orders hydrated");
+    assert_eq!(orders.len(), 2);
+
+    // 3. Second identical `select` hits cache.
+    let ctx2 = CacheRequestContext::default();
+    let hit = h
+        .cached
+        .show_cached(
+            "customers",
+            &cid,
+            &[("select", "id,orders(*)")],
+            &opts,
+            &ctx2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx2.stats().hits, 1);
+    assert_eq!(hit, with_orders);
+
+    // 4. Writing to child `orders` invalidates the parent `show_cached` entry.
+    h.cached
+        .create(
+            "orders",
+            json!({"customer_id": cid, "total": 50}),
+            &seed_opts("A", "u1"),
+        )
+        .await
+        .unwrap();
+    let ctx3 = CacheRequestContext::default();
+    let refreshed = h
+        .cached
+        .show_cached(
+            "customers",
+            &cid,
+            &[("select", "id,orders(*)")],
+            &opts,
+            &ctx3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx3.stats().hits, 0, "child write invalidated show entry");
+    assert_eq!(refreshed["orders"].as_array().unwrap().len(), 3);
+
+    // 5. Invalid column in `select` returns 422.
+    let err = h
+        .cached
+        .show_cached(
+            "customers",
+            &cid,
+            &[("select", "id,nonexistent_col")],
+            &opts,
+            &CacheRequestContext::default(),
+        )
+        .await
+        .expect_err("unknown column must return 422");
+    assert_eq!(err.status_code(), 422);
+}

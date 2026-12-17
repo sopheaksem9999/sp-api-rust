@@ -3916,3 +3916,107 @@ async fn allowed_tools_on_principal_enforces_discovery_and_execution() {
         .await;
     assert_eq!(rpc_code(&blocked_plan), -32602);
 }
+
+#[tokio::test]
+async fn mcp_read_tool_honours_select_and_nested_relations() {
+    let app = Application::configure()
+        .with_config(|config, _| {
+            let records = config.section_mut::<SpRecordConfig>();
+            records.enable_tenant_id = true;
+            records.tenant_header = "X-Tenant-ID".to_owned();
+            let mcp = config.section_mut::<SpMcpConfig>();
+            mcp.data_enabled = true;
+            mcp.read_only = false;
+            mcp.mode = "allowlist".to_owned();
+        })
+        .with_providers(|providers| {
+            providers.add(sp_api_rust::SpApiRustServiceProvider::new(|reg| {
+                reg.register_table(invoices().auth_read(false).auth_write(false).relation(
+                    RelationDef::new(
+                        "items",
+                        RelationKind::HasMany,
+                        "invoice_items",
+                        "invoice_id",
+                        "id",
+                    ),
+                ));
+                reg.register_table(
+                    TableSchema::new("invoice_items")
+                        .mcp(true)
+                        .auth_read(false)
+                        .auth_write(false)
+                        .tenant("tenant_id")
+                        .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+                        .column(ColumnDef::new("invoice_id", ColumnType::Integer).nullable(false))
+                        .column(ColumnDef::new("description", ColumnType::String).nullable(false))
+                        .column(ColumnDef::new("tenant_id", ColumnType::String).nullable(true)),
+                );
+            }));
+        })
+        .with_routing(|routing, config| {
+            let records = config.section::<SpRecordConfig>().clone();
+            routing.routes(move |route| register_api_routes(route, &records));
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(TestAuth);
+            middleware.append(PackageEnvelopeErrorMiddleware);
+            middleware.append(RequestIdMiddleware);
+        })
+        .create();
+    app.boot().await.unwrap();
+
+    let created_inv = app
+        .post("/api/v1/invoices")
+        .header(PRINCIPAL_HEADER, "u-1")
+        .header("X-Tenant-ID", "t-1")
+        .json(json!({"number": "INV-100", "title": "Main"}))
+        .await;
+    assert_eq!(created_inv.status(), 201);
+    let inv_id = created_inv.json()["data"]["id"].clone();
+
+    let created_item = app
+        .post("/api/v1/invoice_items")
+        .header(PRINCIPAL_HEADER, "u-1")
+        .header("X-Tenant-ID", "t-1")
+        .json(json!({"invoice_id": inv_id, "description": "Consulting"}))
+        .await;
+    assert_eq!(created_item.status(), 201);
+
+    let res = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "u-1")
+        .header("x-test-scopes", "mcp:read")
+        .header("X-Tenant-ID", "t-1")
+        .json(call(
+            1,
+            "read_invoices",
+            json!({
+                "id": inv_id,
+                "queryParams": {"select": "id,number,items(*)"}
+            }),
+        ))
+        .await;
+    assert_eq!(res.status(), 200);
+    let data = &res.json()["result"]["structuredContent"]["response"]["data"];
+    assert_eq!(data["number"], "INV-100");
+    assert!(data.get("title").is_none(), "select projection applied");
+    let items = data["items"]
+        .as_array()
+        .expect("items hydrated on read_invoices");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["description"], "Consulting");
+
+    let rest_res = app
+        .get(format!(
+            "/api/v1/invoices/{inv_id}?select=id,number,items(*)"
+        ))
+        .header(PRINCIPAL_HEADER, "u-1")
+        .header("X-Tenant-ID", "t-1")
+        .await;
+    assert_eq!(rest_res.status(), 200);
+    let rest_data = &rest_res.json()["data"];
+    assert_eq!(rest_data["number"], "INV-100");
+    assert!(rest_data.get("title").is_none());
+    assert_eq!(rest_data["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rest_data["items"][0]["description"], "Consulting");
+}

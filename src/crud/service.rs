@@ -31,7 +31,8 @@ use crate::query::catalog::DbDialect;
 use crate::query::cursor::{CursorMeta, CursorOptions, CursorPaginator};
 use crate::query::memory_eval::{apply_last_boundary, row_matches, validate_filter};
 use crate::query::parser::FilterExpr;
-use crate::query::select::SelectTree;
+use crate::query::relations::TenantScopedIncludes;
+use crate::query::select::{SelectParser, SelectTree};
 use crate::schema::{IdType, RelationDef, RelationKind, TableRegistry, TableSchema};
 pub use crate::triggers::PublishAction;
 use crate::triggers::{RecordEvent, RecordTrigger, TriggerContext, TriggerRegistry};
@@ -1012,6 +1013,15 @@ fn list_key_params<'p>(
         .collect()
 }
 
+/// Only `select` and `with` are interpreted by `show`, so only they split a cached entry.
+fn show_key_params<'p>(params: &[(&'p str, &'p str)]) -> Vec<(&'p str, &'p str)> {
+    params
+        .iter()
+        .copied()
+        .filter(|(key, _)| matches!(key.trim(), "select" | "with"))
+        .collect()
+}
+
 /// Orchestrates dynamic CRUD reads and transactional writes with validation,
 /// optimistic concurrency, nested writes, userstamps, triggers, and events.
 #[derive(Clone)]
@@ -1323,52 +1333,149 @@ impl<S: RecordStore> RecordService<S> {
         include_trashed: bool,
     ) -> Result<Value, SpApiError> {
         let schema = self.registry.get(table)?.clone();
+        self.show_with_select_schema(&schema, id, None, opts, include_trashed)
+            .await
+    }
+
+    /// Reads a single record by primary key, applying `?select=` / `?with=` column projection and
+    /// nested relation includes when provided.
+    pub async fn show_with_params(
+        &self,
+        table: &str,
+        id: &Value,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+        include_trashed: bool,
+    ) -> Result<Value, SpApiError> {
+        let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
+        let tree = self.parse_show_select(&schema, params, opts).await?;
+        self.show_with_select_schema(&schema, id, tree.as_ref(), opts, include_trashed)
+            .await
+    }
+
+    async fn parse_show_select(
+        &self,
+        schema: &TableSchema,
+        params: &[(&str, &str)],
+        opts: &WriteOptions,
+    ) -> Result<Option<SelectTree>, SpApiError> {
+        let mut select_param: Option<&str> = None;
+        let mut with_param: Option<&str> = None;
+        for &(raw_key, value) in params {
+            match raw_key.trim() {
+                "select" => select_param = Some(value),
+                "with" => with_param = Some(value),
+                _ => {}
+            }
+        }
+        if select_param.is_none() && with_param.is_none() {
+            return Ok(None);
+        }
+        let tree = SelectParser::parse(select_param, with_param, ListOptions::default().max_depth)?;
+        if opts.enforce_access {
+            self.authorize_access_includes(&tree, schema, opts).await?;
+        }
+        if !schema.columns.is_empty() {
+            for col in &tree.columns {
+                if !schema.columns.contains_key(col) {
+                    return Err(SpApiError::new(
+                        422,
+                        HttpErrorCode::InvalidRequest,
+                        format!("Unknown column `{col}` on table `{}`", schema.name),
+                    ));
+                }
+            }
+        }
+        TenantScopedIncludes::validate(
+            &tree,
+            schema,
+            &self.registry,
+            opts.tenant_enabled,
+            opts.tenant_id.as_deref(),
+        )?;
+        self.validate_includes(&tree, schema)?;
+        Ok(Some(tree))
+    }
+
+    async fn show_with_select_schema(
+        &self,
+        schema: &TableSchema,
+        id: &Value,
+        tree: Option<&SelectTree>,
+        opts: &WriteOptions,
+        include_trashed: bool,
+    ) -> Result<Value, SpApiError> {
+        self.ensure_tenant_if_required(schema, opts)?;
+        let scope = self.own_scope(schema, opts).await?;
+        #[cfg(feature = "audit")]
+        let audit_allowed = self.audit_read_scope(schema, opts).await?;
+        #[cfg(feature = "webhooks")]
+        let delivery_events = self.webhook_delivery_scope(schema, opts).await?;
+        let relation_scopes = match tree {
+            Some(t) if !t.relations.is_empty() => Some(self.own_scopes(schema, t, opts).await?),
+            _ => None,
+        };
+
         let mut tx = self.store.begin_tx().await?;
-        let found = self
-            .store
-            .find_by_id(
-                &mut tx,
-                &schema,
-                id,
-                opts.tenant_id.as_deref(),
-                include_trashed,
-            )
-            .await;
-        self.store.rollback(tx).await?;
-        let scope = self.own_scope(&schema, opts).await?;
-        #[cfg(feature = "audit")]
-        let audit_allowed = self.audit_read_scope(&schema, opts).await?;
-        #[cfg(feature = "audit")]
-        let found = found.map(|row| {
-            row.filter(|record| {
+        let read = async {
+            let found = self
+                .store
+                .find_by_id(
+                    &mut tx,
+                    schema,
+                    id,
+                    opts.tenant_id.as_deref(),
+                    include_trashed,
+                )
+                .await?;
+            #[cfg(feature = "audit")]
+            let found = found.filter(|record| {
                 audit_allowed.as_ref().is_none_or(|allowed| {
                     record
                         .get("entity_type")
                         .and_then(Value::as_str)
                         .is_some_and(|entity| allowed.contains(entity))
                 })
-            })
-        });
-        #[cfg(feature = "webhooks")]
-        let delivery_events = self.webhook_delivery_scope(&schema, opts).await?;
-        #[cfg(feature = "webhooks")]
-        let found = found.map(|row| {
-            row.filter(|record| {
+            });
+            #[cfg(feature = "webhooks")]
+            let found = found.filter(|record| {
                 delivery_events.as_ref().is_none_or(|allowed| {
                     record
                         .get("event")
                         .and_then(Value::as_str)
                         .is_some_and(|event| allowed.contains(event))
                 })
-            })
-        });
-        match found? {
-            Some(record) if scope.as_ref().is_none_or(|s| s.matches(&record)) => Ok(record),
-            // A row the caller does not own is answered as missing (PHP applies the owner
-            // filter to the by-id query).
-            _ => Err(not_found_error(&schema.name, id)),
+            });
+            let mut record = match found {
+                Some(record) if scope.as_ref().is_none_or(|s| s.matches(&record)) => record,
+                // A row the caller does not own is answered as missing (PHP applies the owner
+                // filter to the by-id query).
+                _ => return Err(not_found_error(&schema.name, id)),
+            };
+            if let (Some(t), Some(scopes)) = (tree, relation_scopes.as_ref()) {
+                let mut rows = vec![record];
+                self.attach_relations(
+                    &mut tx,
+                    &mut rows,
+                    schema,
+                    t,
+                    opts.tenant_id.as_deref(),
+                    scopes,
+                )
+                .await?;
+                record = rows.swap_remove(0);
+            }
+            Ok::<_, SpApiError>(record)
         }
+        .await;
+        let rolled_back = self.store.rollback(tx).await;
+        let record = read?;
+        rolled_back?;
+        Ok(match tree {
+            Some(t) => project_row(record, t),
+            None => record,
+        })
     }
 
     /// Lists one cursor page of `table` (`GET /{table}`).
@@ -1628,29 +1735,49 @@ impl<S: RecordStore> RecordService<S> {
     ) -> Result<Value, SpApiError> {
         let schema = self.registry.get(table)?.clone();
         self.ensure_tenant_if_required(&schema, opts)?;
+        let tree = self.parse_show_select(&schema, params, opts).await?;
         let Some(query_cache) = self
             .query_cache
             .as_ref()
             .filter(|cache| cache.is_cacheable(&schema, CacheAction::Show, params))
         else {
-            let record = self.show(table, id, opts, false).await?;
+            let record = self
+                .show_with_select_schema(&schema, id, tree.as_ref(), opts, false)
+                .await?;
             return Ok(sanitize_record(record, &schema, &self.registry));
         };
 
-        let scope = self.own_scope(&schema, opts).await?;
+        let (own_scopes, dependencies, key_params) = match &tree {
+            Some(t) => {
+                let scopes = if t.relations.is_empty() {
+                    let scope = self.own_scope(&schema, opts).await?;
+                    own_scope_tokens(scope.iter())
+                } else {
+                    let scopes = self.own_scopes(&schema, t, opts).await?;
+                    own_scope_tokens(scopes.iter())
+                };
+                (
+                    scopes,
+                    self.cache_dependencies(&schema, t),
+                    show_key_params(params),
+                )
+            }
+            None => {
+                let scope = self.own_scope(&schema, opts).await?;
+                (own_scope_tokens(scope.iter()), Vec::new(), Vec::new())
+            }
+        };
         let spec = CacheKeySpec {
             action: CacheAction::Show,
             table: &schema,
             id: Some(id),
-            // Show interprets no query parameter, so none may split an entry (admission
-            // above still sees them for `skip_query_params`).
-            params: &[],
+            params: &key_params,
             tenant_enabled: opts.tenant_enabled,
             tenant_id: opts.tenant_id.as_deref(),
             authenticated: opts.actor_id.is_some(),
-            own_scopes: own_scope_tokens(scope.iter()),
+            own_scopes,
             ignore_page_param: false,
-            dependencies: Vec::new(),
+            dependencies,
         };
         let key = query_cache.key(ctx, &spec).await;
         if let Some(key) = &key
@@ -1675,7 +1802,8 @@ impl<S: RecordStore> RecordService<S> {
             drop(flight.take());
         }
         let record = sanitize_record(
-            self.show(table, id, opts, false).await?,
+            self.show_with_select_schema(&schema, id, tree.as_ref(), opts, false)
+                .await?,
             &schema,
             &self.registry,
         );

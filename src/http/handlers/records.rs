@@ -245,8 +245,8 @@ pub async fn show(
     )
     .await?;
 
-    // Show reads no query parameter; they only key the cache. A query string that does not
-    // parse bypasses the cache rather than failing the read.
+    // `show_cached` honours `select`/`with` and uses them in its cache key. A query string
+    // that does not parse bypasses the cache rather than failing the read.
     let record = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
         Ok(Query(pairs)) => {
             let params: Vec<(&str, &str)> = pairs
