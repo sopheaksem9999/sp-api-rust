@@ -189,7 +189,7 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
         }
         if responses.is_empty() {
             return McpOutcome {
-                status: 204,
+                status: 202,
                 body: None,
                 retry_after: None,
             };
@@ -358,7 +358,17 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
         if self.schema_only {
             return Err(ToolError::not_found());
         }
-        let eligible = ToolCatalog::new(self.service.registry(), settings).plan_tools();
+        if caller
+            .scopes
+            .as_ref()
+            .is_some_and(|p| !p.allows_tool(super::read_plan::NAME))
+        {
+            return Err(ToolError::not_found());
+        }
+        let mut eligible = ToolCatalog::new(self.service.registry(), settings).plan_tools();
+        if let Some(principal) = caller.scopes.as_ref() {
+            eligible.retain(|name| principal.allows_tool(name));
+        }
         if eligible.is_empty() {
             return Err(ToolError::not_found());
         }
@@ -418,9 +428,9 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
     }
 }
 
-/// Protocol versions this server speaks, newest last. PHP speaks `2024-11-05` only, and so
-/// does the wire contract the clients are tested against.
-pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 1] = ["2024-11-05"];
+/// Protocol versions this server speaks, newest last.
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 /// MCP version negotiation: the client's version when supported, else the newest supported
 /// one (the client then decides whether it can speak it).

@@ -183,6 +183,7 @@ impl ToolResult {
 pub struct McpPrincipal {
     pub scopes: Vec<String>,
     pub rate_limit_key: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 impl McpPrincipal {
@@ -190,12 +191,42 @@ impl McpPrincipal {
         Self {
             scopes: scopes.into_iter().map(Into::into).collect(),
             rate_limit_key: None,
+            allowed_tools: None,
         }
     }
 
     pub fn rate_limit_key(mut self, key: impl Into<String>) -> Self {
         self.rate_limit_key = Some(key.into());
         self
+    }
+
+    pub fn allowed_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.allowed_tools = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Whether `tool_name` is permitted by `allowed_tools` (`true` when `None`).
+    pub fn allows_tool(&self, tool_name: &str) -> bool {
+        self.allowed_tools
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|t| t == tool_name))
+    }
+
+    /// Table names referenced by `allowed_tools` (`list_<table>`, `read_<table>`,
+    /// `create_<table>`, `update_<table>`, `delete_<table>`); `None` when `allowed_tools` is
+    /// `None`.
+    pub fn allowed_tables(&self) -> Option<Vec<String>> {
+        let list = self.allowed_tools.as_ref()?;
+        let mut tables = Vec::new();
+        for tool in list {
+            if let Some((word, table)) = tool.split_once('_')
+                && ToolAction::parse(word).is_some()
+                && !tables.iter().any(|t| t == table)
+            {
+                tables.push(table.to_owned());
+            }
+        }
+        Some(tables)
     }
 }
 

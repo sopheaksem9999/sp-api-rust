@@ -111,7 +111,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         self
     }
 
-    fn schema_tools(&self) -> SchemaTools<'_> {
+    fn schema_tools<'b>(&'b self, only_tables: Option<&'b [String]>) -> SchemaTools<'b> {
         SchemaTools {
             registry: self.service.registry(),
             record: self.record,
@@ -120,9 +120,35 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             hide_from_agents: self.honour_mcp,
             rest_view: self.schema_only,
             read_only: self.settings.read_only,
-            tables: self.only_tables.as_deref(),
+            tables: only_tables,
             rpc_prefix: &self.settings.rpc_prefix,
         }
+    }
+
+    fn effective_only_tables(&self, caller: &McpCaller) -> Option<Vec<String>> {
+        let caller_tables = if self.honour_mcp {
+            caller.scopes.as_ref().and_then(|p| p.allowed_tables())
+        } else {
+            None
+        };
+        match (&self.only_tables, caller_tables) {
+            (Some(base), Some(allowed)) => Some(
+                base.iter()
+                    .filter(|t| allowed.iter().any(|a| a == *t))
+                    .cloned()
+                    .collect(),
+            ),
+            (Some(base), None) => Some(base.clone()),
+            (None, Some(allowed)) => Some(allowed),
+            (None, None) => None,
+        }
+    }
+
+    fn require_allowed_tool(&self, name: &str, caller: &McpCaller) -> Result<(), ToolError> {
+        if self.honour_mcp && caller.scopes.as_ref().is_some_and(|p| !p.allows_tool(name)) {
+            return Err(ToolError::not_found());
+        }
+        Ok(())
     }
 
     fn require_scope(&self, write: bool, caller: &McpCaller) -> Result<(), ToolError> {
@@ -151,9 +177,10 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         args: &Value,
         caller: &McpCaller,
     ) -> Result<ToolResult, ToolError> {
+        self.require_allowed_tool(name, caller)?;
         if SCHEMA_TOOLS.contains(&name) {
             self.require_scope(false, caller)?;
-            return Ok(self.call_schema_tool(name, args));
+            return Ok(self.call_schema_tool(name, args, caller));
         }
         if self.schema_only {
             return Err(ToolError::not_found());
@@ -190,6 +217,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         args: &Value,
         caller: &McpCaller,
     ) -> Result<ToolResult, ToolError> {
+        self.require_allowed_tool(att_tool.name(), caller)?;
         if !self.settings.attachments.enabled {
             return Err(ToolError::not_found());
         }
@@ -235,9 +263,10 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         }
     }
 
-    fn call_schema_tool(&self, name: &str, args: &Value) -> ToolResult {
+    fn call_schema_tool(&self, name: &str, args: &Value, caller: &McpCaller) -> ToolResult {
         let args = if args.is_null() { &Value::Null } else { args };
-        let tools = self.schema_tools();
+        let effective_tables = self.effective_only_tables(caller);
+        let tools = self.schema_tools(effective_tables.as_deref());
         let outcome = match name {
             "sp_api_list_endpoints" => tools
                 .list_endpoints(args)
@@ -265,6 +294,7 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         caller: &McpCaller,
         plan: bool,
     ) -> Result<ToolResult, Stop> {
+        self.require_allowed_tool(name, caller)?;
         let (word, table) = name.split_once('_').ok_or_else(ToolError::not_found)?;
         let action = ToolAction::parse(word).ok_or_else(ToolError::not_found)?;
         if self.honour_mcp && self.settings.read_only && action.changes_data() {
@@ -593,6 +623,15 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             .get(table)
             .map_err(|_| not_found())?;
         if !usable_table_name(table) || (self.honour_mcp && !self.settings.mode.visible(schema)) {
+            return Err(not_found());
+        }
+        if self.honour_mcp
+            && caller
+                .scopes
+                .as_ref()
+                .and_then(|p| p.allowed_tables())
+                .is_some_and(|tables| !tables.iter().any(|t| t == table))
+        {
             return Err(not_found());
         }
         let data = json!({

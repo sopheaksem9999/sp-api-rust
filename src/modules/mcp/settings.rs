@@ -177,6 +177,10 @@ pub struct McpSettings {
     schema_token: Option<String>,
     pub attachments: AttachmentMcpSettings,
     pub read_plan: super::ReadPlanSettings,
+    pub oauth_resource: Option<String>,
+    pub oauth_authorization_servers: Vec<String>,
+    pub oauth_scopes_supported: Vec<String>,
+    pub oauth_resource_metadata_url: Option<String>,
 }
 
 impl std::fmt::Debug for McpSettings {
@@ -214,6 +218,10 @@ impl Default for McpSettings {
             schema_token: None,
             attachments: AttachmentMcpSettings::default(),
             read_plan: super::ReadPlanSettings::default(),
+            oauth_resource: None,
+            oauth_authorization_servers: Vec::new(),
+            oauth_scopes_supported: Vec::new(),
+            oauth_resource_metadata_url: None,
         }
     }
 }
@@ -245,6 +253,10 @@ impl McpSettings {
             schema_token: config.schema_token.clone(),
             attachments: AttachmentMcpSettings::from_config(config),
             read_plan: super::ReadPlanSettings::from_config(config),
+            oauth_resource: clean_opt(config.oauth_resource.as_deref()),
+            oauth_authorization_servers: clean_list(&config.oauth_authorization_servers),
+            oauth_scopes_supported: clean_list(&config.oauth_scopes_supported),
+            oauth_resource_metadata_url: clean_opt(config.oauth_resource_metadata_url.as_deref()),
         }
     }
 
@@ -329,6 +341,66 @@ impl McpSettings {
     pub fn can_write(&self, principal: &McpPrincipal) -> bool {
         principal.scopes.iter().any(|s| s == &self.scope_write)
     }
+
+    /// Whether RFC 9728 OAuth 2.1 discovery / challenges are configured.
+    pub fn oauth_enabled(&self) -> bool {
+        self.oauth_resource.is_some()
+            || !self.oauth_authorization_servers.is_empty()
+            || self.oauth_resource_metadata_url.is_some()
+    }
+
+    /// Effective RFC 9728 Protected Resource Metadata URL: explicit
+    /// `oauth_resource_metadata_url` if set, otherwise derived from `oauth_resource` as
+    /// `<origin>/.well-known/oauth-protected-resource<mcp_path>`.
+    pub fn effective_oauth_resource_metadata_url(&self) -> Option<String> {
+        if let Some(url) = &self.oauth_resource_metadata_url {
+            return Some(url.clone());
+        }
+        let resource = self.oauth_resource.as_deref()?;
+        derive_metadata_url(resource)
+    }
+
+    /// Space-separated default scopes advertised in `WWW-Authenticate` 401 challenges.
+    pub fn oauth_default_scopes(&self) -> String {
+        if !self.oauth_scopes_supported.is_empty() {
+            self.oauth_scopes_supported.join(" ")
+        } else {
+            self.scope_read.clone()
+        }
+    }
+}
+
+fn clean_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn clean_list(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn derive_metadata_url(resource: &str) -> Option<String> {
+    let (scheme, rest) = resource.split_once("://")?;
+    if scheme.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    Some(format!(
+        "{scheme}://{authority}/.well-known/oauth-protected-resource{path}"
+    ))
 }
 
 /// A fixed-window limiter per key (PHP `ThrottleMcpPrincipal`, in process). Memory is

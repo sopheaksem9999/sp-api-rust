@@ -58,7 +58,10 @@ impl<'a> ToolCatalog<'a> {
         let mut tools = self.schema();
         if !schema_only {
             tools.extend(self.data(Some(self.settings.read_only), true));
-            let names = self.plan_tools();
+            let mut names = self.plan_tools();
+            if let Some(p) = principal {
+                names.retain(|name| p.allows_tool(name));
+            }
             if !names.is_empty() {
                 tools.push(self.settings.read_plan.definition(&names));
             }
@@ -72,6 +75,9 @@ impl<'a> ToolCatalog<'a> {
             Some(principal) => tools
                 .into_iter()
                 .filter(|tool| {
+                    if !principal.allows_tool(&tool.name) {
+                        return false;
+                    }
                     let is_att =
                         super::attachment_tools::AttachmentTool::from_name(&tool.name).is_some();
                     if tool.changes_data() {
@@ -210,6 +216,7 @@ impl<'a> ToolCatalog<'a> {
         if principal.is_some_and(|p| !self.settings.can_read(p)) {
             return Vec::new();
         }
+        let allowed_tables = principal.and_then(McpPrincipal::allowed_tables);
         self.registry
             .tables()
             .filter(|t| {
@@ -217,6 +224,11 @@ impl<'a> ToolCatalog<'a> {
                     && !reserved_table_name(&t.name, &self.settings.rpc_prefix)
             })
             .filter(|t| !honour_exposure || self.settings.mode.visible(t))
+            .filter(|t| {
+                allowed_tables
+                    .as_ref()
+                    .is_none_or(|tables| tables.iter().any(|name| name == &t.name))
+            })
             .map(|t| {
                 json!({
                     "uri": format!("schema://{}", t.name),

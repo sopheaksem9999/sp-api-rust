@@ -54,9 +54,18 @@ impl laravel::http::Middleware for TestAuth {
                 .insert(AuthenticatedPrincipal { id });
         }
         if let Some(scopes) = request.header("x-test-scopes").map(str::to_owned) {
-            request.extensions_mut().insert(
-                McpPrincipal::new(scopes.split(',').map(str::trim)).rate_limit_key("key-1"),
-            );
+            let mut principal =
+                McpPrincipal::new(scopes.split(',').map(str::trim)).rate_limit_key("key-1");
+            if let Some(tools) = request.header("x-test-allowed-tools").map(str::to_owned) {
+                let list: Vec<String> = tools
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                principal = principal.allowed_tools(list);
+            }
+            request.extensions_mut().insert(principal);
         }
         Ok(next.run(request).await)
     }
@@ -957,7 +966,7 @@ async fn json_rpc_envelope_errors_and_notifications() {
     let post = |body: Value| rpc_as(&app, "v-1", body);
 
     let init = post(msg(1, "initialize", json!({}))).await;
-    assert_eq!(init.json()["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init.json()["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init.json()["id"], 1);
     assert_eq!(
         post(msg(2, "ping", json!({}))).await.json()["result"],
@@ -990,11 +999,11 @@ async fn json_rpc_envelope_errors_and_notifications() {
 
     // A notification: no body, even for an unknown method.
     let note = post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
-    note.assert_status(204);
+    note.assert_status(202);
     assert!(note.text().is_empty());
     post(json!({"jsonrpc": "2.0", "method": "no/such"}))
         .await
-        .assert_status(204);
+        .assert_status(202);
 
     let bad_name = post(msg(7, "tools/call", json!({"arguments": {}}))).await;
     assert_eq!(rpc_code(&bad_name), -32602);
@@ -1137,7 +1146,7 @@ async fn malformed_oversized_and_wrongly_typed_bodies_are_refused() {
         json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}]),
     )
     .await;
-    all_notes.assert_status(204);
+    all_notes.assert_status(202);
 }
 
 #[laravel::test]
@@ -1149,7 +1158,7 @@ async fn a_tools_call_notification_is_never_executed() {
         json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "create_invoices", "arguments": {"payload": {"number": "GHOST"}}}}),
     )
     .await;
-    fire_and_forget.assert_status(204);
+    fire_and_forget.assert_status(202);
     let all = data_of(&rpc_as(&app, "c-1", call(1, "list_invoices", json!({}))).await);
     assert_eq!(all["data"].as_array().unwrap().len(), 0);
 }
@@ -2416,30 +2425,34 @@ async fn a_configured_origin_list_is_exclusive() {
 #[laravel::test]
 async fn the_protocol_version_is_negotiated_and_notifications_get_no_content() {
     let app = build(enabled);
-    for requested in [
-        json!("2024-11-05"),
-        json!("2099-01-01"),
-        json!(7),
-        Value::Null,
-    ] {
+    for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
         let res = rpc_as(
             &app,
             "c-1",
-            msg(1, "initialize", json!({"protocolVersion": requested})),
+            msg(1, "initialize", json!({"protocolVersion": supported})),
         )
         .await;
-        assert_eq!(res.json()["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(res.json()["result"]["protocolVersion"], supported);
+    }
+    for unsupported in [json!("2099-01-01"), json!(7), Value::Null] {
+        let res = rpc_as(
+            &app,
+            "c-1",
+            msg(1, "initialize", json!({"protocolVersion": unsupported})),
+        )
+        .await;
+        assert_eq!(res.json()["result"]["protocolVersion"], "2025-11-25");
     }
     let none = rpc_as(&app, "c-1", msg(2, "initialize", json!({}))).await;
-    assert_eq!(none.json()["result"]["protocolVersion"], "2024-11-05");
-    // PHP answers a notification with 204 (not the spec's 202): the contract wins.
+    assert_eq!(none.json()["result"]["protocolVersion"], "2025-11-25");
     let note = rpc_as(
         &app,
         "c-1",
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     )
     .await;
-    note.assert_status(204);
+    note.assert_status(202);
+    note.assert_header("cache-control", "no-store");
 }
 
 #[laravel::test]
@@ -3629,4 +3642,277 @@ async fn benchmark_mcp_read_plan() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SPAPI-173: MCP OAuth 2.1 Resource Server (RFC 9728, allowlist, Streamable HTTP)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oauth_settings_default_to_disabled_and_derive_metadata_url() {
+    let default_cfg = SpMcpConfig::default();
+    assert!(default_cfg.oauth_resource.is_none());
+    assert!(default_cfg.oauth_authorization_servers.is_empty());
+    assert!(default_cfg.oauth_scopes_supported.is_empty());
+    assert!(default_cfg.oauth_resource_metadata_url.is_none());
+
+    let default_settings = McpSettings::from_config(&default_cfg);
+    assert!(!default_settings.oauth_enabled());
+    assert_eq!(
+        default_settings.effective_oauth_resource_metadata_url(),
+        None
+    );
+
+    let derived_cfg = SpMcpConfig {
+        oauth_resource: Some("https://api.example.com/api/v1/mcp".to_owned()),
+        oauth_authorization_servers: vec!["https://auth.example.com".to_owned()],
+        oauth_scopes_supported: vec!["mcp:read".to_owned(), "mcp:write".to_owned()],
+        ..SpMcpConfig::default()
+    };
+    let derived = McpSettings::from_config(&derived_cfg);
+    assert!(derived.oauth_enabled());
+    assert_eq!(
+        derived.effective_oauth_resource_metadata_url().as_deref(),
+        Some("https://api.example.com/.well-known/oauth-protected-resource/api/v1/mcp")
+    );
+    assert_eq!(derived.oauth_default_scopes(), "mcp:read mcp:write");
+
+    let explicit_cfg = SpMcpConfig {
+        oauth_resource_metadata_url: Some("https://custom.example.com/prm.json".to_owned()),
+        ..derived_cfg
+    };
+    let explicit = McpSettings::from_config(&explicit_cfg);
+    assert_eq!(
+        explicit.effective_oauth_resource_metadata_url().as_deref(),
+        Some("https://custom.example.com/prm.json")
+    );
+}
+
+fn oauth_enabled(cfg: &mut Config) {
+    enabled(cfg);
+    let mcp = cfg.section_mut::<SpMcpConfig>();
+    mcp.read_only = false;
+    mcp.oauth_resource = Some("https://api.example.com/api/v1/mcp".to_owned());
+    mcp.oauth_authorization_servers = vec!["https://auth.example.com".to_owned()];
+    mcp.oauth_scopes_supported = vec!["mcp:read".to_owned(), "mcp:write".to_owned()];
+}
+
+#[laravel::test]
+async fn rfc9728_protected_resource_metadata_is_opt_in_and_serves_valid_json() {
+    // Disabled by default: 404.
+    let unconfigured = build(enabled);
+    unconfigured
+        .get("/.well-known/oauth-protected-resource")
+        .await
+        .assert_status(404);
+    unconfigured
+        .get("/.well-known/oauth-protected-resource/api/v1/mcp")
+        .await
+        .assert_status(404);
+
+    // Configured: 200 with RFC 9728 JSON and no-store caching.
+    let configured = build(oauth_enabled);
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/api/v1/mcp",
+    ] {
+        let res = configured.get(path).await;
+        res.assert_status(200);
+        res.assert_header("cache-control", "no-store");
+        assert_eq!(
+            res.json(),
+            json!({
+                "resource": "https://api.example.com/api/v1/mcp",
+                "authorization_servers": ["https://auth.example.com"],
+                "scopes_supported": ["mcp:read", "mcp:write"],
+                "bearer_methods_supported": ["header"],
+            })
+        );
+    }
+}
+
+#[laravel::test]
+async fn www_authenticate_challenges_follow_rfc9728_and_rfc6750() {
+    // Unconfigured: 401 keeps plain `Bearer`.
+    let plain = build(enabled);
+    let plain_401 = plain.post(RPC).json(msg(1, "ping", json!({}))).await;
+    plain_401.assert_status(401);
+    plain_401.assert_header("www-authenticate", "Bearer");
+
+    // Configured: 401 includes resource_metadata and scope on both /mcp and /mcp/message.
+    let app = build(oauth_enabled);
+    for endpoint in ["/api/v1/mcp", "/api/v1/mcp/message"] {
+        let res = app.post(endpoint).json(msg(1, "ping", json!({}))).await;
+        res.assert_status(401);
+        res.assert_header(
+            "www-authenticate",
+            "Bearer resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource/api/v1/mcp\", scope=\"mcp:read mcp:write\"",
+        );
+    }
+
+    // Configured: 403 insufficient scope includes error="insufficient_scope", scope, resource_metadata.
+    let forbidden = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "other")
+        .json(msg(2, "tools/list", json!({})))
+        .await;
+    forbidden.assert_status(403);
+    forbidden.assert_header(
+        "www-authenticate",
+        "Bearer error=\"insufficient_scope\", scope=\"mcp:read\", resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource/api/v1/mcp\"",
+    );
+}
+
+#[laravel::test]
+async fn get_mcp_returns_405_with_allow_post() {
+    let app = build(enabled);
+    let res = app.get(RPC).await;
+    res.assert_status(405);
+    res.assert_header("allow", "POST");
+    res.assert_header("cache-control", "no-store");
+}
+
+#[laravel::test]
+async fn allowed_tools_on_principal_enforces_discovery_and_execution() {
+    let app = build(|cfg| {
+        writable(cfg);
+        let mcp = cfg.section_mut::<SpMcpConfig>();
+        mcp.read_plan_enabled = true;
+        mcp.read_plan_allowlist = vec!["list_invoices".to_owned(), "list_bulletins".to_owned()];
+    });
+
+    let allow = "sp_api_list_endpoints,sp_api_get_endpoint,list_invoices,sp_api_run_plan";
+
+    // 1. tools/list only includes allowlisted tools.
+    let listed = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "mcp:read,mcp:write")
+        .header("x-test-allowed-tools", allow)
+        .json(msg(1, "tools/list", json!({})))
+        .await;
+    let names = tool_names(&listed);
+    assert_eq!(
+        names,
+        vec![
+            "sp_api_list_endpoints",
+            "sp_api_get_endpoint",
+            "list_invoices",
+            "sp_api_run_plan",
+        ]
+    );
+
+    // 2. resources/list only includes schema://invoices (not bulletins).
+    let resources = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "mcp:read")
+        .header("x-test-allowed-tools", allow)
+        .json(msg(2, "resources/list", json!({})))
+        .await;
+    assert_eq!(
+        resources.json()["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["schema://invoices"]
+    );
+
+    // 3. sp_api_list_endpoints and sp_api_get_endpoint restrict tables to allowlisted ones.
+    let eps = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "mcp:read")
+        .header("x-test-allowed-tools", allow)
+        .json(call(3, "sp_api_list_endpoints", json!({})))
+        .await;
+    let ep_tables: Vec<String> = eps.json()["result"]["structuredContent"]["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["table"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(ep_tables.iter().all(|t| t == "invoices"));
+    assert!(!ep_tables.is_empty());
+
+    let denied_ep = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "mcp:read")
+        .header("x-test-allowed-tools", allow)
+        .json(call(
+            4,
+            "sp_api_get_endpoint",
+            json!({"endpoint": "bulletins"}),
+        ))
+        .await;
+    assert_eq!(denied_ep.json()["result"]["isError"], json!(true));
+
+    // 4. tools/call rejects non-allowlisted data and schema tools with -32601.
+    for blocked_tool in [
+        "list_bulletins",
+        "create_invoices",
+        "sp_api_list_permissions",
+    ] {
+        let res = app
+            .post(RPC)
+            .header(PRINCIPAL_HEADER, "c-1")
+            .header("x-test-scopes", "mcp:read,mcp:write")
+            .header("x-test-allowed-tools", allow)
+            .json(call(5, blocked_tool, json!({})))
+            .await;
+        assert_eq!(
+            rpc_code(&res),
+            -32601,
+            "expected -32601 for blocked tool {blocked_tool}, got {}",
+            res.json()
+        );
+    }
+
+    // 5. resources/read rejects schema://bulletins.
+    let blocked_res = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "mcp:read")
+        .header("x-test-allowed-tools", allow)
+        .json(msg(
+            6,
+            "resources/read",
+            json!({"uri": "schema://bulletins"}),
+        ))
+        .await;
+    assert!(!blocked_res.json()["error"].is_null());
+
+    let allowed_res = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "mcp:read")
+        .header("x-test-allowed-tools", allow)
+        .json(msg(
+            7,
+            "resources/read",
+            json!({"uri": "schema://invoices"}),
+        ))
+        .await;
+    assert!(allowed_res.json()["error"].is_null());
+
+    // 6. sp_api_run_plan cannot read non-allowlisted tables (list_bulletins).
+    let blocked_plan = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, "c-1")
+        .header("x-test-scopes", "mcp:read")
+        .header("x-test-allowed-tools", allow)
+        .json(call(
+            8,
+            "sp_api_run_plan",
+            json!({
+                "steps": [{"id": "b", "tool": "list_bulletins", "args": {}}],
+                "output": {"step": "b", "op": "rows"}
+            }),
+        ))
+        .await;
+    assert_eq!(rpc_code(&blocked_plan), -32602);
 }

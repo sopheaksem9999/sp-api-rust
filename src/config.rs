@@ -526,6 +526,19 @@ pub struct SpMcpConfig {
     /// PHP `record.mcp.attachments.scopes.write`.
     #[env("SP_MCP_ATTACHMENTS_WRITE_SCOPE", default = "attachment:write")]
     pub attachments_write_scope: String,
+    /// RFC 9728 OAuth 2.1 Protected Resource identifier (e.g. `https://api.example.com/api/v1/mcp`).
+    #[env("SP_MCP_OAUTH_RESOURCE")]
+    pub oauth_resource: Option<String>,
+    /// RFC 9728 authorization server issuer URLs (comma-separated).
+    #[env("SP_MCP_OAUTH_AUTHORIZATION_SERVERS", separator = ",", default = Vec::<String>::new())]
+    pub oauth_authorization_servers: Vec<String>,
+    /// RFC 9728 scopes supported by this MCP resource server (comma-separated).
+    #[env("SP_MCP_OAUTH_SCOPES_SUPPORTED", separator = ",", default = Vec::<String>::new())]
+    pub oauth_scopes_supported: Vec<String>,
+    /// Explicit RFC 9728 Protected Resource Metadata URL; defaults to
+    /// `<origin>/.well-known/oauth-protected-resource<mcp_path>` when `oauth_resource` is set.
+    #[env("SP_MCP_OAUTH_RESOURCE_METADATA_URL")]
+    pub oauth_resource_metadata_url: Option<String>,
 }
 
 impl std::fmt::Debug for SpMcpConfig {

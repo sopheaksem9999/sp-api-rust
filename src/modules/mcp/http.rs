@@ -207,7 +207,28 @@ pub async fn data(
             body: Some(error_response(&Value::Null, -32001, "Unauthenticated")),
             retry_after: None,
         })
-        .with_header(header::WWW_AUTHENTICATE, "Bearer");
+        .with_header(
+            header::WWW_AUTHENTICATE,
+            www_authenticate_unauthenticated(&runtime.settings),
+        );
+    }
+    let scopes: Option<McpPrincipal> = scopes.map(|Extension(s)| s);
+    if runtime
+        .settings
+        .effective_oauth_resource_metadata_url()
+        .is_some()
+        && let Some(ref p) = scopes
+        && !runtime.settings.can_read(p)
+    {
+        return reply(McpOutcome {
+            status: 403,
+            body: Some(error_response(&Value::Null, -32002, "Forbidden")),
+            retry_after: None,
+        })
+        .with_header(
+            header::WWW_AUTHENTICATE,
+            www_authenticate_insufficient_scope(&runtime.settings, &runtime.settings.scope_read),
+        );
     }
     if !is_json(request.headers()) {
         return rpc_error(415, -32600, "Content-Type must be application/json");
@@ -215,7 +236,6 @@ pub async fn data(
     // The tenant comes from the configured tenant header like every REST call, never from
     // the JSON-RPC body.
     let tenant = header_str(request.headers(), &runtime.record.tenant_header).map(str::to_owned);
-    let scopes: Option<McpPrincipal> = scopes.map(|Extension(s)| s);
     let caller = McpCaller::new(principal, tenant).with_scopes(scopes);
     let Some(body) = read_body(request, runtime.settings.max_body_bytes).await else {
         return rpc_error(413, -32600, "Request body too large");
@@ -224,11 +244,8 @@ pub async fn data(
     reply(server.handle_body(&body, &caller).await)
 }
 
-/// `GET {api}/mcp/sse`: the legacy SSE transport answers `405`, POST only (PHP).
-pub async fn sse(runtime: Inject<McpRuntime>, req_id: Option<Extension<RequestId>>) -> Response {
-    if !runtime.settings.data_enabled {
-        return not_found(&req_id);
-    }
+/// `GET {api}/mcp`: Streamable HTTP POST-only endpoint returns `405` with `Allow: POST`.
+pub async fn method_not_allowed(req_id: Option<Extension<RequestId>>) -> Response {
     harden(
         SpApiError::new(
             405,
@@ -238,5 +255,80 @@ pub async fn sse(runtime: Inject<McpRuntime>, req_id: Option<Extension<RequestId
         .with_allow("POST")
         .with_request_id(request_id(&req_id))
         .into_response(),
+    )
+}
+
+/// `GET {api}/mcp/sse`: the legacy SSE transport answers `405`, POST only (PHP).
+pub async fn sse(runtime: Inject<McpRuntime>, req_id: Option<Extension<RequestId>>) -> Response {
+    if !runtime.settings.data_enabled {
+        return not_found(&req_id);
+    }
+    method_not_allowed(req_id).await
+}
+
+/// `GET /.well-known/oauth-protected-resource` and
+/// `GET /.well-known/oauth-protected-resource/{*path}` (RFC 9728).
+pub async fn oauth_protected_resource(
+    runtime: Inject<McpRuntime>,
+    req_id: Option<Extension<RequestId>>,
+) -> Response {
+    let settings = &runtime.settings;
+    if !settings.oauth_enabled() {
+        return not_found(&req_id);
+    }
+    let mut doc = serde_json::Map::new();
+    if let Some(resource) = &settings.oauth_resource {
+        doc.insert("resource".to_owned(), Value::String(resource.clone()));
+    }
+    doc.insert(
+        "authorization_servers".to_owned(),
+        serde_json::json!(settings.oauth_authorization_servers),
+    );
+    doc.insert(
+        "scopes_supported".to_owned(),
+        serde_json::json!(settings.oauth_scopes_supported),
+    );
+    doc.insert(
+        "bearer_methods_supported".to_owned(),
+        serde_json::json!(["header"]),
+    );
+    let mut response = harden(Json(Value::Object(doc)).with_status(200));
+    response
+        .extensions_mut()
+        .insert(crate::http::package_error::PackageEnvelopeRendered);
+    response
+}
+
+fn sanitize_header_param(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
+        .collect()
+}
+
+fn www_authenticate_unauthenticated(settings: &super::settings::McpSettings) -> String {
+    let Some(metadata_url) = settings.effective_oauth_resource_metadata_url() else {
+        return "Bearer".to_owned();
+    };
+    let metadata_url = sanitize_header_param(&metadata_url);
+    let scopes = sanitize_header_param(&settings.oauth_default_scopes());
+    if scopes.is_empty() {
+        format!("Bearer resource_metadata=\"{metadata_url}\"")
+    } else {
+        format!("Bearer resource_metadata=\"{metadata_url}\", scope=\"{scopes}\"")
+    }
+}
+
+fn www_authenticate_insufficient_scope(
+    settings: &super::settings::McpSettings,
+    required_scope: &str,
+) -> String {
+    let required = sanitize_header_param(required_scope);
+    let Some(metadata_url) = settings.effective_oauth_resource_metadata_url() else {
+        return format!("Bearer error=\"insufficient_scope\", scope=\"{required}\"");
+    };
+    let metadata_url = sanitize_header_param(&metadata_url);
+    format!(
+        "Bearer error=\"insufficient_scope\", scope=\"{required}\", resource_metadata=\"{metadata_url}\""
     )
 }

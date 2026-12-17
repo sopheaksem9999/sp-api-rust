@@ -55,6 +55,20 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
         crate::modules::openapi::http::register_web_routes(router, docs_private);
     }
 
+    // RFC 9728 Protected Resource Metadata (outside `api_prefix`).
+    #[cfg(feature = "mcp")]
+    {
+        use crate::modules::mcp::http as mcp_http;
+        router.get(
+            "/.well-known/oauth-protected-resource",
+            mcp_http::oauth_protected_resource,
+        );
+        router.get(
+            "/.well-known/oauth-protected-resource/{*path}",
+            mcp_http::oauth_protected_resource,
+        );
+    }
+
     // RequestIdMiddleware is idempotent: the package installs it so the request id, client
     // address and user agent are always known to the audit trail, host-installed or not.
     router
@@ -72,6 +86,7 @@ pub fn register_api_routes(router: &mut Router, config: &SpRecordConfig) {
                 use crate::modules::mcp::http as mcp_http;
                 route.post("/mcp/schema", mcp_http::schema);
                 route.post("/mcp", mcp_http::data);
+                route.get("/mcp", mcp_http::method_not_allowed);
                 route.post("/mcp/message", mcp_http::data);
                 route.get("/mcp/sse", mcp_http::sse);
             }
