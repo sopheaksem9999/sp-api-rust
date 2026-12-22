@@ -3765,6 +3765,24 @@ async fn www_authenticate_challenges_follow_rfc9728_and_rfc6750() {
 }
 
 #[laravel::test]
+async fn www_authenticate_401_omits_scope_when_no_scopes_are_configured() {
+    let app = build(|cfg| {
+        oauth_enabled(cfg);
+        cfg.section_mut::<SpMcpConfig>()
+            .oauth_scopes_supported
+            .clear();
+    });
+    for endpoint in ["/api/v1/mcp", "/api/v1/mcp/message"] {
+        let res = app.post(endpoint).json(msg(1, "ping", json!({}))).await;
+        res.assert_status(401);
+        res.assert_header(
+            "www-authenticate",
+            "Bearer resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource/api/v1/mcp\"",
+        );
+    }
+}
+
+#[laravel::test]
 async fn get_mcp_returns_405_with_allow_post() {
     let app = build(enabled);
     let res = app.get(RPC).await;

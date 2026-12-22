@@ -360,13 +360,10 @@ impl McpSettings {
         derive_metadata_url(resource)
     }
 
-    /// Space-separated default scopes advertised in `WWW-Authenticate` 401 challenges.
+    /// Space-separated scopes advertised in `WWW-Authenticate` 401 challenges. Empty when no
+    /// scopes are configured, so the challenge agrees with `scopes_supported` in the metadata.
     pub fn oauth_default_scopes(&self) -> String {
-        if !self.oauth_scopes_supported.is_empty() {
-            self.oauth_scopes_supported.join(" ")
-        } else {
-            self.scope_read.clone()
-        }
+        self.oauth_scopes_supported.join(" ")
     }
 }
 

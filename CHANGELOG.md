@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- MCP `401` `WWW-Authenticate` challenges no longer send `scope="mcp:read"` when `oauth_scopes_supported` is empty; `scope=` is omitted, matching the protected resource metadata (SPAPI-178). `McpSettings::oauth_default_scopes()` returns an empty string in that case. A configured list is sent as before.
+
 ## 0.5.2
 
 ### Fixed
