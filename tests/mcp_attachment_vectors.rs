@@ -24,7 +24,7 @@ use sp_api_rust::modules::attachments::{
 };
 use sp_api_rust::modules::mcp::attachment_tools::{decode_bounded, encode_base64};
 use sp_api_rust::modules::mcp::{
-    ExposureMode, McpCaller, McpPrincipal, McpRuntime, McpServer, McpSettings,
+    ExposureMode, McpCaller, McpPrincipal, McpRuntime, McpServer, McpSettings, McpTenant,
 };
 use sp_api_rust::query::datetime::format_instant;
 use sp_api_rust::schema::{TableRegistry, TableSchema};
@@ -787,4 +787,53 @@ async fn tools_list_and_stdio_and_rate_limit_work_for_attachment_tools() {
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
     assert!(!off_names.iter().any(|n| n.starts_with("attachment_")));
+}
+
+/// SPAPI-177: attachment tools run in the tenant picked from the principal's granted set.
+#[laravel::test]
+async fn attachment_tools_run_in_the_selected_tenant() {
+    let fixture: Value = serde_json::from_str(FIXTURE_JSON).expect("parse fixture");
+    let env = VectorEnv::new(fixture);
+    let att_rt = Arc::new(AttachmentRuntime::new(
+        env.att_settings.clone(),
+        env.storage.clone(),
+    ));
+    let mcp_rt =
+        McpRuntime::new(env.mcp_settings.clone(), env.record_cfg.clone()).with_attachments(att_rt);
+    let server = McpServer::new(&env.service, &mcp_rt, false);
+    let principal = McpPrincipal::new([
+        "mcp:read",
+        "mcp:write",
+        "attachment:read",
+        "attachment:write",
+    ])
+    .tenants([
+        McpTenant::new("tenant-a", "Alpha"),
+        McpTenant::new("tenant-b", "Beta"),
+    ]);
+    let caller = McpCaller::new(Some(AuthenticatedPrincipal { id: "7".to_owned() }), None)
+        .with_scopes(Some(principal));
+    let send = async |tool: &str, args: Value| {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": args}});
+        server
+            .handle_body(body.to_string().as_bytes(), &caller)
+            .await
+            .body
+            .unwrap_or(Value::Null)
+    };
+
+    let none = send("attachment_list", json!({})).await;
+    assert_eq!(none["error"]["code"], -32001, "{none}");
+    let uploaded = send(
+        "attachment_upload",
+        json!({"tenantId": "Alpha", "file_name": "a.txt", "content_base64": "aGVsbG8="}),
+    )
+    .await;
+    let id = uploaded["result"]["structuredContent"]["id"].clone();
+    assert!(id.is_string(), "{uploaded}");
+    let own = send("attachment_get", json!({"tenantId": "tenant-a", "id": id})).await;
+    assert!(own["result"]["isError"].is_null(), "{own}");
+    let other = send("attachment_get", json!({"tenantId": "Beta", "id": id})).await;
+    assert_eq!(other["result"]["isError"], true, "{other}");
 }

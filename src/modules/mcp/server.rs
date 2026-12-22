@@ -380,6 +380,10 @@ impl<'a, S: RecordStore> McpServer<'a, S> {
             return Err(ToolError::forbidden());
         }
 
+        // The whole plan runs in one tenant.
+        let (args, caller) = super::tenant::scoped(args, caller)?;
+        let (args, caller) = (args.as_ref(), caller.as_ref());
+
         let mut budget = settings.read_plan.clone();
         budget.max_result_bytes = budget.max_result_bytes.min(settings.max_result_bytes);
         let tenant = self.runtime.record.tenant_column.as_str();

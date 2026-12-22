@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- MCP tenant selection for a principal granted several tenants (SPAPI-177). `McpPrincipal::tenants([McpTenant::new(id, name).alias(code)])` sets the granted set: `tenantId` on a record tool, attachment tool or read plan picks one by id, name or alias, a tenant outside the set is refused, and a call naming none while several are granted is refused with the choices. The request's tenant header is not consulted while a set is present; an empty set grants nothing. The read-only `sp_api_list_granted_tenants` tool returns the set (include it in `allowed_tools` if you use that list). Without a set nothing changes.
+
+### Changed
+
+- **Source-breaking:** `McpPrincipal` has a new public field, `tenants`. Code that builds it with a struct literal must add it; `McpPrincipal::new` is unaffected.
+
 ## 0.5.3
 
 ### Fixed

@@ -29,6 +29,7 @@ pub mod schema_tools;
 pub mod server;
 pub mod settings;
 pub mod stdio;
+mod tenant;
 pub mod tool;
 
 pub use catalog::{SCHEMA_TOOLS, ToolCatalog, reserved_table_name, usable_table_name};
@@ -39,4 +40,5 @@ pub use settings::{
     AttachmentMcpSettings, ExposureMode, FailureThrottle, MIN_SCHEMA_TOKEN_DISTINCT,
     MIN_SCHEMA_TOKEN_LEN, McpRateLimiter, McpSettings,
 };
+pub use tenant::McpTenant;
 pub use tool::{McpCaller, McpPrincipal, ToolAction, ToolDefinition, ToolError, ToolResult};

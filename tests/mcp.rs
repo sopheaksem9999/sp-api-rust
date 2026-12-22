@@ -27,7 +27,7 @@ use sp_api_rust::http::router::register_api_routes;
 use sp_api_rust::modules::mcp::stdio::serve;
 use sp_api_rust::modules::mcp::{
     ExposureMode, McpCaller, McpPrincipal, McpRateLimiter, McpRuntime, McpServer, McpSettings,
-    ToolCatalog,
+    McpTenant, ToolCatalog,
 };
 use sp_api_rust::schema::{
     ColumnDef, ColumnType, RelationDef, RelationKind, TableRegistry, TableSchema,
@@ -64,6 +64,16 @@ impl laravel::http::Middleware for TestAuth {
                     .map(str::to_owned)
                     .collect();
                 principal = principal.allowed_tools(list);
+            }
+            // `x-test-tenants: id|name|code,id|name|code`
+            if let Some(tenants) = request.header("x-test-tenants").map(str::to_owned) {
+                principal =
+                    principal.tenants(tenants.split(',').filter(|t| !t.is_empty()).map(|t| {
+                        let mut parts = t.split('|');
+                        let id = parts.next().unwrap_or_default();
+                        let tenant = McpTenant::new(id, parts.next().unwrap_or(id));
+                        parts.fold(tenant, McpTenant::alias)
+                    }));
             }
             request.extensions_mut().insert(principal);
         }
@@ -4037,4 +4047,280 @@ async fn mcp_read_tool_honours_select_and_nested_relations() {
     assert!(rest_data.get("title").is_none());
     assert_eq!(rest_data["items"].as_array().unwrap().len(), 1);
     assert_eq!(rest_data["items"][0]["description"], "Consulting");
+}
+
+// ---------------------------------------------------------------------------
+// A principal granted a set of tenants (SPAPI-177)
+// ---------------------------------------------------------------------------
+
+const BOTH: &str = "acme|Acme Corp|AC,globex|Globex|GX";
+
+async fn rpc_granted(
+    app: &Application,
+    user: &str,
+    tenants: &str,
+    header: Option<&str>,
+    body: Value,
+) -> laravel::testing::TestResponse {
+    let mut request = app
+        .post(RPC)
+        .header(PRINCIPAL_HEADER, user)
+        .header("x-test-scopes", "mcp:read,mcp:write")
+        .header("x-test-tenants", tenants);
+    if let Some(tenant) = header {
+        request = request.header("X-Tenant-ID", tenant);
+    }
+    request.json(body).await
+}
+
+fn numbers(res: &laravel::testing::TestResponse) -> Vec<String> {
+    data_of(res)["data"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|r| r["number"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn rpc_message(res: &laravel::testing::TestResponse) -> String {
+    res.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn two_tenants() -> Application {
+    let app = build(tenanted);
+    create_invoice(&app, "c-1", "acme", "A-1", "s").await;
+    create_invoice(&app, "c-1", "globex", "B-1", "s").await;
+    create_invoice(&app, "c-1", "initech", "C-1", "s").await;
+    app
+}
+
+#[laravel::test]
+async fn tenant_id_selects_a_granted_tenant_by_id_name_or_code() {
+    let app = two_tenants().await;
+    for claimed in ["globex", "Globex", "gx"] {
+        let res = rpc_granted(
+            &app,
+            "c-1",
+            BOTH,
+            None,
+            call(1, "list_invoices", json!({"tenantId": claimed})),
+        )
+        .await;
+        assert_eq!(numbers(&res), vec!["B-1"], "{claimed}");
+    }
+    // The selection wins over the request's tenant header.
+    let res = rpc_granted(
+        &app,
+        "c-1",
+        BOTH,
+        Some("initech"),
+        call(2, "list_invoices", json!({"tenantId": "acme"})),
+    )
+    .await;
+    assert_eq!(numbers(&res), vec!["A-1"]);
+    // Writes land in the selected tenant.
+    let created = rpc_granted(
+        &app,
+        "c-1",
+        BOTH,
+        None,
+        call(
+            3,
+            "create_invoices",
+            json!({"tenantId": "GX", "payload": {"number": "B-2"}}),
+        ),
+    )
+    .await;
+    assert_eq!(data_of(&created)["data"]["tenant_id"], "globex");
+}
+
+#[laravel::test]
+async fn a_tenant_outside_the_granted_set_is_refused() {
+    let app = two_tenants().await;
+    for header in [None, Some("initech")] {
+        let res = rpc_granted(
+            &app,
+            "c-1",
+            BOTH,
+            header,
+            call(1, "list_invoices", json!({"tenantId": "initech"})),
+        )
+        .await;
+        assert_eq!(rpc_code(&res), -32001, "{}", res.json());
+        let message = rpc_message(&res);
+        assert!(
+            message.contains("acme") && message.contains("Globex"),
+            "{message}"
+        );
+        assert!(!message.contains("initech"), "{message}");
+    }
+    let object = rpc_granted(
+        &app,
+        "c-1",
+        BOTH,
+        None,
+        call(2, "list_invoices", json!({"tenantId": {"a": 1}})),
+    )
+    .await;
+    assert_eq!(rpc_code(&object), -32001);
+    // An empty set grants nothing, whatever the header says.
+    let empty = rpc_granted(
+        &app,
+        "c-1",
+        "",
+        Some("acme"),
+        call(3, "list_invoices", json!({})),
+    )
+    .await;
+    assert_eq!(rpc_code(&empty), -32001, "{}", empty.json());
+}
+
+#[laravel::test]
+async fn naming_no_tenant_is_refused_with_the_choices_only_when_several_are_granted() {
+    let app = two_tenants().await;
+    for header in [None, Some("acme"), Some("initech")] {
+        let res = rpc_granted(
+            &app,
+            "c-1",
+            BOTH,
+            header,
+            call(1, "list_invoices", json!({})),
+        )
+        .await;
+        assert_eq!(rpc_code(&res), -32001, "{}", res.json());
+        let message = rpc_message(&res);
+        for expected in [
+            "tenantId",
+            "acme",
+            "Acme Corp",
+            "AC",
+            "globex",
+            "Globex",
+            "GX",
+        ] {
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+        assert!(!message.contains("initech"), "{message}");
+    }
+    // One granted tenant needs no naming, and the header cannot swap it.
+    let one = rpc_granted(
+        &app,
+        "c-1",
+        "globex|Globex",
+        Some("acme"),
+        call(2, "list_invoices", json!({})),
+    )
+    .await;
+    assert_eq!(numbers(&one), vec!["B-1"]);
+}
+
+#[laravel::test]
+async fn a_name_shared_by_two_tenants_needs_the_id() {
+    let app = two_tenants().await;
+    let res = rpc_granted(
+        &app,
+        "c-1",
+        "acme|Main,globex|Main",
+        None,
+        call(1, "list_invoices", json!({"tenantId": "main"})),
+    )
+    .await;
+    assert_eq!(rpc_code(&res), -32001, "{}", res.json());
+}
+
+#[laravel::test]
+async fn the_granted_tenants_are_listed_and_described() {
+    let app = build(tenanted);
+    let listed = rpc_granted(
+        &app,
+        "c-1",
+        BOTH,
+        None,
+        call(1, "sp_api_list_granted_tenants", json!({})),
+    )
+    .await;
+    let body = listed.json();
+    assert_eq!(
+        body["result"]["structuredContent"]["tenants"],
+        json!([
+            {"id": "acme", "name": "Acme Corp", "aliases": ["AC"]},
+            {"id": "globex", "name": "Globex", "aliases": ["GX"]},
+        ]),
+        "{body}"
+    );
+
+    let tools = rpc_granted(&app, "c-1", BOTH, None, msg(2, "tools/list", json!({}))).await;
+    assert!(tool_names(&tools).contains(&"sp_api_list_granted_tenants".to_owned()));
+    let body = tools.json();
+    let list = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "list_invoices")
+        .unwrap();
+    let description = list["inputSchema"]["properties"]["tenantId"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        description.contains("sp_api_list_granted_tenants"),
+        "{description}"
+    );
+    assert!(!description.contains("never select"), "{description}");
+}
+
+#[laravel::test]
+async fn without_a_granted_set_nothing_about_tenants_changes() {
+    let app = build(tenanted);
+    let request = |body: Value| {
+        app.post(RPC)
+            .header(PRINCIPAL_HEADER, "c-1")
+            .header("x-test-scopes", "mcp:read")
+            .header("X-Tenant-ID", "acme")
+            .json(body)
+    };
+    let tools = request(msg(1, "tools/list", json!({}))).await;
+    assert!(!tool_names(&tools).contains(&"sp_api_list_granted_tenants".to_owned()));
+    assert!(
+        tools
+            .json()
+            .to_string()
+            .contains("never select another tenant")
+    );
+    let listed = request(call(2, "sp_api_list_granted_tenants", json!({}))).await;
+    assert_eq!(rpc_code(&listed), -32601, "{}", listed.json());
+}
+
+#[laravel::test]
+async fn a_read_plan_runs_in_the_selected_tenant() {
+    let app = build(|cfg| {
+        tenanted(cfg);
+        let mcp = cfg.section_mut::<SpMcpConfig>();
+        mcp.read_plan_enabled = true;
+        mcp.read_plan_allowlist = vec!["list_invoices".to_owned()];
+    });
+    create_invoice(&app, "c-1", "acme", "A-1", "s").await;
+    create_invoice(&app, "c-1", "globex", "B-1", "s").await;
+    let plan = |tenant: Option<&str>| {
+        let mut args = json!({
+            "version": 1,
+            "steps": [{"id": "a", "tool": "list_invoices", "arguments": {"queryParams": {"limit": 10}}}],
+            "output": {"step": "a", "op": "project", "fields": ["number"]},
+        });
+        if let Some(tenant) = tenant {
+            args["tenantId"] = json!(tenant);
+        }
+        call(1, "sp_api_run_plan", args)
+    };
+    let res = rpc_granted(&app, "c-1", BOTH, None, plan(Some("Globex"))).await;
+    let body = res.json();
+    assert_eq!(
+        body["result"]["structuredContent"]["value"],
+        json!([{"number": "B-1"}]),
+        "{body}"
+    );
+    let none = rpc_granted(&app, "c-1", BOTH, None, plan(None)).await;
+    assert_eq!(rpc_code(&none), -32001, "{}", none.json());
 }

@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::schema::{TableRegistry, TableSchema};
 
 use super::settings::{ExposureMode, McpSettings};
+use super::tenant;
 use super::tool::{McpPrincipal, ToolAction, ToolDefinition};
 
 /// Names of the four schema discovery tools.
@@ -69,26 +70,37 @@ impl<'a> ToolCatalog<'a> {
                 self.registry,
                 self.settings,
             ));
+            if principal.is_some_and(|p| p.tenants.is_some()) {
+                tools.push(granted_tenants_tool());
+            }
         }
         match principal {
             None => tools,
-            Some(principal) => tools
-                .into_iter()
-                .filter(|tool| {
-                    if !principal.allows_tool(&tool.name) {
-                        return false;
+            Some(principal) => {
+                let mut tools: Vec<ToolDefinition> = tools
+                    .into_iter()
+                    .filter(|tool| {
+                        if !principal.allows_tool(&tool.name) {
+                            return false;
+                        }
+                        let is_att = super::attachment_tools::AttachmentTool::from_name(&tool.name)
+                            .is_some();
+                        if tool.changes_data() {
+                            self.settings.can_write(principal)
+                                && (!is_att || self.settings.can_write_attachment(principal))
+                        } else {
+                            self.settings.can_read(principal)
+                                && (!is_att || self.settings.can_read_attachment(principal))
+                        }
+                    })
+                    .collect();
+                if let Some(granted) = &principal.tenants {
+                    for tool in &mut tools {
+                        select_tenant_schema(tool, granted.len() > 1);
                     }
-                    let is_att =
-                        super::attachment_tools::AttachmentTool::from_name(&tool.name).is_some();
-                    if tool.changes_data() {
-                        self.settings.can_write(principal)
-                            && (!is_att || self.settings.can_write_attachment(principal))
-                    } else {
-                        self.settings.can_read(principal)
-                            && (!is_att || self.settings.can_read_attachment(principal))
-                    }
-                })
-                .collect(),
+                }
+                tools
+            }
         }
     }
 
@@ -275,6 +287,7 @@ fn define(
             "sp_api_list_endpoints" => "List API endpoints".to_owned(),
             "sp_api_get_endpoint" => "Get API endpoint".to_owned(),
             "sp_api_list_permissions" => "List API permissions".to_owned(),
+            tenant::LIST_NAME => "List granted tenants".to_owned(),
             _ => "Get API guidance".to_owned(),
         },
         other => format!(
@@ -320,6 +333,48 @@ fn tenant_schema() -> Value {
         "maxLength": 128,
         "description": "Optional assertion of the tenant you expect. It must match the tenant of the authenticated request; it can never select another tenant.",
     })
+}
+
+/// With a granted set, `tenantId` selects a tenant, on every tool that reads or writes
+/// records (the attachment tools and the read plan gain the property).
+fn select_tenant_schema(tool: &mut ToolDefinition, required: bool) {
+    let reads_records = tool.table.is_some()
+        || tool.name == super::read_plan::NAME
+        || super::attachment_tools::AttachmentTool::from_name(&tool.name).is_some();
+    if !reads_records {
+        return;
+    }
+    let need = if required {
+        "Required: several tenants are granted."
+    } else {
+        "Optional: one tenant is granted."
+    };
+    if let Some(Value::Object(properties)) = tool.input_schema.get_mut("properties") {
+        properties.insert(
+            "tenantId".to_owned(),
+            json!({
+                "type": "string",
+                "maxLength": 128,
+                "description": format!("The granted tenant this call runs in, by id, name or alias (see {}). {need}", tenant::LIST_NAME),
+            }),
+        );
+    }
+}
+
+fn granted_tenants_tool() -> ToolDefinition {
+    define(
+        tenant::LIST_NAME,
+        "List the tenants this access is granted. Pass one as tenantId to the other tools.",
+        json!({"type": "object", "additionalProperties": false}),
+        json!({
+            "type": "object",
+            "properties": {"tenants": {"type": "array", "items": {"type": "object"}}},
+            "required": ["tenants"],
+            "additionalProperties": false,
+        }),
+        ToolAction::Schema,
+        None,
+    )
 }
 
 fn id_schema() -> Value {

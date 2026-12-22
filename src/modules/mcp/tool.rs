@@ -1,6 +1,7 @@
 //! The transport-free vocabulary of the MCP surface (PHP `ToolDefinition`, `ToolResult`,
 //! `ToolError`, `McpPrincipal`).
 
+use super::tenant::McpTenant;
 use serde_json::{Map, Value, json};
 
 use crate::auth::AuthenticatedPrincipal;
@@ -184,6 +185,9 @@ pub struct McpPrincipal {
     pub scopes: Vec<String>,
     pub rate_limit_key: Option<String>,
     pub allowed_tools: Option<Vec<String>>,
+    /// The tenants a call may pick from with `tenantId`; `None` leaves the request's tenant
+    /// in charge, an empty set grants none.
+    pub tenants: Option<Vec<McpTenant>>,
 }
 
 impl McpPrincipal {
@@ -192,6 +196,7 @@ impl McpPrincipal {
             scopes: scopes.into_iter().map(Into::into).collect(),
             rate_limit_key: None,
             allowed_tools: None,
+            tenants: None,
         }
     }
 
@@ -202,6 +207,11 @@ impl McpPrincipal {
 
     pub fn allowed_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.allowed_tools = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn tenants(mut self, tenants: impl IntoIterator<Item = McpTenant>) -> Self {
+        self.tenants = Some(tenants.into_iter().collect());
         self
     }
 

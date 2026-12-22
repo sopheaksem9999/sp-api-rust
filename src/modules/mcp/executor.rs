@@ -24,6 +24,7 @@ use crate::schema::{IdType, TableSchema};
 use super::catalog::{SCHEMA_TOOLS, reserved_table_name, usable_table_name};
 use super::schema_tools::SchemaTools;
 use super::settings::McpSettings;
+use super::tenant;
 use super::tool::{McpCaller, ToolAction, ToolError, ToolResult, clip};
 
 /// Largest `queryParams` (keys, value and total string length) a call may carry.
@@ -178,6 +179,9 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         caller: &McpCaller,
     ) -> Result<ToolResult, ToolError> {
         self.require_allowed_tool(name, caller)?;
+        if name == tenant::LIST_NAME {
+            return self.list_granted_tenants(caller);
+        }
         if SCHEMA_TOOLS.contains(&name) {
             self.require_scope(false, caller)?;
             return Ok(self.call_schema_tool(name, args, caller));
@@ -193,6 +197,16 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             Err(Stop::Rpc(error)) => Err(error),
             Err(Stop::Tool(message)) => Ok(ToolResult::error(clip(&message, MAX_ERROR_MESSAGE))),
         }
+    }
+
+    fn list_granted_tenants(&self, caller: &McpCaller) -> Result<ToolResult, ToolError> {
+        let granted = caller.scopes.as_ref().and_then(|p| p.tenants.as_ref());
+        let Some(granted) = granted.filter(|_| !self.schema_only) else {
+            return Err(ToolError::not_found());
+        };
+        self.require_scope(false, caller)?;
+        let structured = json!({"tenants": granted});
+        Ok(ToolResult::ok(structured.clone(), structured))
     }
 
     pub(super) async fn plan_read(
@@ -229,6 +243,8 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
         {
             return Err(ToolError::not_found());
         }
+        let (args, caller) = tenant::scoped(args, caller)?;
+        let (args, caller) = (args.as_ref(), caller.as_ref());
         if caller.principal.is_none() || (self.record.enable_tenant_id && caller.tenant.is_none()) {
             return Err(ToolError::unauthenticated());
         }
@@ -326,6 +342,8 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
             return Err(ToolError::not_found().into());
         }
         self.require_scope(action.changes_data(), caller)?;
+        let (args, caller) = tenant::scoped(args, caller)?;
+        let (args, caller) = (args.as_ref(), caller.as_ref());
 
         let rest_action = match action {
             ToolAction::List | ToolAction::Read | ToolAction::Schema => Action::Read,
