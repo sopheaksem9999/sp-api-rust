@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+## 0.7.0
+
 ### Added
 
-- MCP attachment tools `attachment_folder_list`, `attachment_folder_create` (SPAPI-181), `attachment_move` and `attachment_delete` (SPAPI-182), and `replace_old` on `attachment_upload` for folder uploads. Same wire contract as `sp-laravel-api`. Delete is permanent unless `SP_ATTACHMENTS_SOFT_DELETES` is on.
+- MCP attachment tools `attachment_folder_list`, `attachment_folder_create` (SPAPI-181), `attachment_move` and `attachment_delete` (SPAPI-182), and `replace_old` on `attachment_upload` for folder uploads (same folder and file name; linked files are kept). Same wire contract as `sp-laravel-api`. Delete is permanent unless `SP_ATTACHMENTS_SOFT_DELETES` is on, and needs `unlink` access from the attachment authorizer to every linked record.
+
+### Changed
+
+- **Source-breaking:** the public `AttachmentTool` enum has four new variants; an exhaustive `match` on it must handle them.
 
 ## 0.6.0
 
