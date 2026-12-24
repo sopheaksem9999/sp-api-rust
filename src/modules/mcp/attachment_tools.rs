@@ -1188,7 +1188,26 @@ pub async fn call_attachment_tool<S: RecordStore>(
                     .await
                     .map_err(|_| ToolError::forbidden())?;
             }
+            // A folder replace deletes files, so the folder must exist whatever the validation
+            // setting says. Its copies are listed before storing.
             let folder_replace = replace_old && record_type.is_none();
+            let mut folder_id = folder_id;
+            let mut before = Vec::new();
+            if folder_replace {
+                if let Err(e) =
+                    core::check_folder(service, &core_caller, folder_id.as_deref()).await
+                {
+                    return map_core_error(e);
+                }
+                folder_id = folder_id.as_deref().map(core::canon);
+                let folder = folder_id.as_deref().unwrap_or_default();
+                before = match super::attachment_manage::folder_files(service, &core_caller, folder)
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e) => return map_core_error(e),
+                };
+            }
             let row = match core::store_bytes(
                 rt,
                 service,
@@ -1214,7 +1233,13 @@ pub async fn call_attachment_tool<S: RecordStore>(
                 Err(e) => return map_core_error(e),
             };
             if folder_replace {
-                super::attachment_manage::remove_folder_copies(service, &core_caller, &row).await;
+                super::attachment_manage::remove_folder_copies(
+                    service,
+                    &core_caller,
+                    &row,
+                    &before,
+                )
+                .await;
             }
             let id = row.get("id").and_then(Value::as_str).unwrap_or("");
             let link = first_link(service, &core_caller, id).await;

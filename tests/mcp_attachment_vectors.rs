@@ -16,10 +16,10 @@ use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
 use sp_api_rust::crud::validation::WriteOptions;
 use sp_api_rust::modules::attachments::security::{UploadTokenClaims, issue_upload_token};
 use sp_api_rust::modules::attachments::storage::{
-    AttachmentStorage, InMemoryStorage, generate_key,
+    AttachmentStorage, InMemoryStorage, StorageFuture, generate_key,
 };
 use sp_api_rust::modules::attachments::{
-    AttachmentRuntime, AttachmentSettings, FakeDirectDriver, SP_ATTACHMENT_FOLDERS,
+    AttachmentRuntime, AttachmentSettings, FakeDirectDriver, ObjectMeta, SP_ATTACHMENT_FOLDERS,
     SP_ATTACHMENT_LINKS, SP_ATTACHMENTS, attachment_tables, attachment_tables_with,
 };
 use sp_api_rust::modules::mcp::attachment_tools::{decode_bounded, encode_base64};
@@ -707,7 +707,7 @@ async fn mcp_attachment_vectors_replay_all_cases() {
             count += 1;
         }
     }
-    assert_eq!(count, 315, "vector case count");
+    assert_eq!(count, 317, "vector case count");
 }
 
 #[test]
@@ -1011,4 +1011,123 @@ async fn attachment_move_and_delete_stay_in_the_callers_own_records() {
         .await;
     assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
     assert_eq!(link_count(&env, THEIRS).await, 1);
+}
+
+const FOLDER: &str = "70000000-0000-4000-8000-000000000001";
+const RIVAL: &str = "33333333-3333-4333-8333-333333333333";
+
+/// Storage on which another upload of `a.txt` lands while the caller's file is being stored.
+struct Rival {
+    inner: Arc<InMemoryStorage>,
+    records: InMemoryRecordStore,
+    schema: TableSchema,
+}
+
+impl AttachmentStorage for Rival {
+    fn put<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        data: Bytes,
+        content_type: Option<&'a str>,
+    ) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            let service =
+                VectorEnv::build_service(&self.schema, &[], false, "7", self.records.clone());
+            let mut opts = WriteOptions::trusted();
+            opts.tenant_enabled = true;
+            opts.tenant_id = Some("tenant-a".to_owned());
+            let row = json!({"id": RIVAL, "tenant_id": "tenant-a", "folder_id": FOLDER,
+                "disk": "local", "path": "rival", "filename": "a.txt",
+                "mime_type": "text/plain", "size": 1, "visibility": "private"});
+            service
+                .create(SP_ATTACHMENTS, row, &opts)
+                .await
+                .expect("insert rival");
+            self.inner.put(disk, key, data, content_type).await
+        })
+    }
+    fn get<'a>(&'a self, disk: &'a str, key: &'a str, max: u64) -> StorageFuture<'a, Bytes> {
+        self.inner.get(disk, key, max)
+    }
+    fn read_prefix<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        n: usize,
+    ) -> StorageFuture<'a, Bytes> {
+        self.inner.read_prefix(disk, key, n)
+    }
+    fn head<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, Option<ObjectMeta>> {
+        self.inner.head(disk, key)
+    }
+    fn delete<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, ()> {
+        self.inner.delete(disk, key)
+    }
+}
+
+#[tokio::test]
+async fn attachment_folder_replace_keeps_a_copy_stored_meanwhile() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    managed(&mut env).await;
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    env.service
+        .create(
+            SP_ATTACHMENT_FOLDERS,
+            json!({"id": FOLDER, "tenant_id": "tenant-a", "name": "Spec",
+                "scope": "internal", "visibility": "private"}),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let old = "44444444-4444-4444-8444-444444444444";
+    env.service
+        .create(
+            SP_ATTACHMENTS,
+            json!({"id": old, "tenant_id": "tenant-a", "folder_id": FOLDER, "disk": "local",
+                "path": "old", "filename": "a.txt", "mime_type": "text/plain", "size": 1,
+                "visibility": "private"}),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let rt = Arc::new(AttachmentRuntime::new(
+        env.att_settings.clone(),
+        Arc::new(Rival {
+            inner: env.storage.clone(),
+            records: env.service.store().clone(),
+            schema: env.sp_attachments_schema.clone(),
+        }),
+    ));
+    let out = env
+        .call_tool(
+            &rt,
+            "attachment_upload",
+            json!({"file_name": "a.txt", "content_base64": "aGVsbG8=",
+                "folder_id": FOLDER, "replace_old": true}),
+        )
+        .await;
+    assert!(out["result"]["isError"].is_null(), "{out}");
+    let left = env
+        .service
+        .list(
+            SP_ATTACHMENTS,
+            &[("folder_id", &format!("eq.{FOLDER}"))],
+            &opts,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .rows;
+    let ids: Vec<&str> = left.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(
+        !ids.contains(&old),
+        "the older copy must be replaced: {ids:?}"
+    );
+    assert!(
+        ids.contains(&RIVAL),
+        "a copy stored meanwhile must stay: {ids:?}"
+    );
 }

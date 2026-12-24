@@ -86,17 +86,10 @@ async fn folder_list<S: RecordStore>(
     };
     require(service, caller, SP_ATTACHMENT_FOLDERS, Action::Read).await?;
 
-    let mut filters: Vec<(&str, String)> = Vec::new();
-    if let Some(name) = &name {
-        filters.push(("name", core::eq(name)));
-    }
-    if let Some(parent) = &parent_id {
-        filters.push(("parent_id", core::eq(parent)));
-    }
     let mut rows = match core::list_rows(
         service,
         SP_ATTACHMENT_FOLDERS,
-        &filters,
+        &[],
         &core_caller.tenant_opts(),
     )
     .await
@@ -104,6 +97,13 @@ async fn folder_list<S: RecordStore>(
         Ok(rows) => rows,
         Err(e) => return map_core_error(e),
     };
+    // Name and parent are compared here: the filter language would read "(a,b)" or quotes as
+    // syntax, and these two must match exactly.
+    let is = |row: &Value, key: &str, want: &Option<String>| {
+        want.as_deref()
+            .is_none_or(|want| row.get(key).and_then(Value::as_str) == Some(want))
+    };
+    rows.retain(|row| is(row, "name", &name) && is(row, "parent_id", &parent_id));
     let id = |row: &Value| {
         row.get("id")
             .and_then(Value::as_str)
@@ -289,14 +289,31 @@ async fn delete_file<S: RecordStore>(
     }
 }
 
-/// `replace_old` for a folder upload: deletes the other attachments of `kept`'s folder with
-/// exactly its file name. A file linked to a record belongs to that record and stays, as
-/// does one outside the caller's own-records scope. `kept` is stored by now, so a copy that
-/// cannot be removed is left, as other cleanups of the module are.
+/// The attachments of a folder, listed before an upload so that [`remove_folder_copies`]
+/// never removes one stored by a concurrent upload.
+pub(super) async fn folder_files<S: RecordStore>(
+    service: &RecordService<S>,
+    core_caller: &CoreCaller,
+    folder_id: &str,
+) -> Result<Vec<Value>, CoreError> {
+    core::list_rows(
+        service,
+        SP_ATTACHMENTS,
+        &[("folder_id", core::eq(folder_id))],
+        &core_caller.tenant_opts(),
+    )
+    .await
+}
+
+/// `replace_old` for a folder upload: of the files listed `before` `kept` was stored, deletes
+/// those with exactly its file name. A file linked to a record belongs to that record and
+/// stays, as does one outside the caller's own-records scope. `kept` is stored by now, so a
+/// copy that cannot be removed is left, as other cleanups of the module are.
 pub(super) async fn remove_folder_copies<S: RecordStore>(
     service: &RecordService<S>,
     core_caller: &CoreCaller,
     kept: &Value,
+    before: &[Value],
 ) {
     let text = |row: &Value, key: &str| {
         row.get(key)
@@ -305,18 +322,10 @@ pub(super) async fn remove_folder_copies<S: RecordStore>(
             .to_owned()
     };
     let (kept_id, name) = (text(kept, "id"), text(kept, "filename"));
-    let filters = [
-        ("folder_id", core::eq(&text(kept, "folder_id"))),
-        ("filename", core::eq(&name)),
-    ];
     let opts = core_caller.tenant_opts();
-    let Ok(rows) = core::list_rows(service, SP_ATTACHMENTS, &filters, &opts).await else {
-        return;
-    };
-    for row in rows {
-        let id = text(&row, "id");
-        // Compared again: a case-insensitive collation matches more than the name.
-        if id == kept_id || text(&row, "filename") != name {
+    for row in before {
+        let id = text(row, "id");
+        if id == kept_id || text(row, "filename") != name {
             continue;
         }
         if !matches!(owned(service, core_caller, &id).await, Ok(Some(_))) {
