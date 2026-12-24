@@ -20,6 +20,8 @@
 //! notification is ignored; batches are size capped; RPC function tools, the app-registered
 //! tool / resource / prompt extension points and the Laravel MCP driver are not ported.
 
+#[cfg(feature = "attachments")]
+mod attachment_manage;
 pub mod attachment_tools;
 pub mod catalog;
 pub mod executor;
