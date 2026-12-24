@@ -131,7 +131,15 @@ The plan deadline drops a pending read future. If a database driver cannot inter
 
 ### MCP attachment tools
 
-Set `SP_MCP_ATTACHMENTS=true` (requires the `attachments` module to be enabled) to register six attachment tools (`attachment_list`, `attachment_get`, `attachment_read`, `attachment_upload`, `attachment_create_upload_url`, `attachment_complete_upload`), governed by attachment-specific exposure, `SP_MCP_READ_ONLY`, two-layer scopes (`mcp:read|mcp:write` plus `attachment:read|attachment:write`), and `view:attachment` / `create:attachment` / `delete:attachment` permissions.
+Set `SP_MCP_ATTACHMENTS=true` (requires the `attachments` module to be enabled) to register ten attachment tools (`attachment_list`, `attachment_get`, `attachment_read`, `attachment_upload`, `attachment_create_upload_url`, `attachment_complete_upload`, `attachment_folder_list`, `attachment_folder_create`, `attachment_move`, `attachment_delete`), governed by attachment-specific exposure, `SP_MCP_READ_ONLY`, two-layer scopes (`mcp:read|mcp:write` plus `attachment:read|attachment:write`), and `view:attachment` / `create:attachment` / `update:attachment` / `delete:attachment` permissions.
+
+Folders, move and delete:
+
+- `attachment_folder_list` takes `name` (exact), `parent_id`, `limit` (1-100, default 25) and `cursor`; `attachment_folder_create` takes `name` and `parent_id`. Both return folders as `{id, name, parent_id, visibility, created_at}`.
+- `attachment_move` takes `id` and `folder_id`; `folder_id` is required and `null` means the root.
+- `attachment_delete` takes `id` and returns `{id, deleted}`. With `SP_ATTACHMENTS_SOFT_DELETES=true` the file is trashed and keeps its bytes and links; **without it the delete is permanent** and the links go too.
+- Move and delete also need `view:attachment`, and another user's file is not found under own-records scoping.
+- `attachment_upload` with `replace_old` and `folder_id` (no record) deletes the other files of that folder with the same file name, except linked ones. It needs `delete:attachment`. A copy that cannot be removed is left in place.
 
 The built-in `sp_attachments` schema enables the dedicated tools while keeping generic MCP table access disabled. A host schema can set `.mcp_attachment_tools(false)` to disable these tools or use `.mcp_actions(...)` to narrow their available actions. Host schemas without an attachment-specific setting use the existing table exposure rules.
 
