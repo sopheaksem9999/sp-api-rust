@@ -19,8 +19,9 @@ use sp_api_rust::modules::attachments::storage::{
     AttachmentStorage, InMemoryStorage, StorageFuture, generate_key,
 };
 use sp_api_rust::modules::attachments::{
-    AttachmentRuntime, AttachmentSettings, FakeDirectDriver, ObjectMeta, SP_ATTACHMENT_FOLDERS,
-    SP_ATTACHMENT_LINKS, SP_ATTACHMENTS, attachment_tables, attachment_tables_with,
+    AttachmentAccess, AttachmentAuthorizer, AttachmentRuntime, AttachmentSettings,
+    FakeDirectDriver, ObjectMeta, SP_ATTACHMENT_FOLDERS, SP_ATTACHMENT_LINKS, SP_ATTACHMENTS,
+    TargetAction, attachment_tables, attachment_tables_with,
 };
 use sp_api_rust::modules::mcp::attachment_tools::{decode_bounded, encode_base64};
 use sp_api_rust::modules::mcp::{
@@ -1130,4 +1131,54 @@ async fn attachment_folder_replace_keeps_a_copy_stored_meanwhile() {
         ids.contains(&RIVAL),
         "a copy stored meanwhile must stay: {ids:?}"
     );
+}
+
+/// Refuses unlinking from the record `locked` while `on`.
+struct Lock {
+    on: std::sync::atomic::AtomicBool,
+}
+
+impl AttachmentAuthorizer for Lock {
+    fn authorize(&self, access: &AttachmentAccess<'_>) -> bool {
+        !(self.on.load(Ordering::SeqCst)
+            && access.action == TargetAction::Unlink
+            && access.record_id == "locked")
+    }
+}
+
+#[tokio::test]
+async fn attachment_delete_needs_unlink_access_to_every_linked_record() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    managed(&mut env).await;
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    env.service
+        .create(
+            SP_ATTACHMENT_LINKS,
+            json!({"attachment_id": MINE, "record_type": "orders", "record_id": "locked"}),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let lock = Arc::new(Lock {
+        on: std::sync::atomic::AtomicBool::new(true),
+    });
+    let rt = Arc::new(
+        AttachmentRuntime::new(env.att_settings.clone(), env.storage.clone())
+            .with_authorizer(lock.clone()),
+    );
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(
+        out["error"]["message"], "Forbidden: no unlink access to a linked record",
+        "{out}"
+    );
+    assert_eq!(link_count(&env, MINE).await, 2);
+    lock.on.store(false, Ordering::SeqCst);
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
 }

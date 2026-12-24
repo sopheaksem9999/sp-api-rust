@@ -782,7 +782,7 @@ pub async fn call_attachment_tool<S: RecordStore>(
         | AttachmentTool::FolderCreate
         | AttachmentTool::Move
         | AttachmentTool::Delete => {
-            super::attachment_manage::call(service, caller, &core_caller, tool, args).await
+            super::attachment_manage::call(rt, service, caller, &core_caller, tool, args).await
         }
         AttachmentTool::Get => {
             let map = reject_unknown(args, &["id"])?;

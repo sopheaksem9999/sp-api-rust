@@ -137,7 +137,7 @@ Folders, move and delete:
 
 - `attachment_folder_list` takes `name` (exact), `parent_id`, `limit` (1-100, default 25) and `cursor`; `attachment_folder_create` takes `name` and `parent_id`. Both return folders as `{id, name, parent_id, visibility, created_at}`.
 - `attachment_move` takes `id` and `folder_id`; `folder_id` is required and `null` means the root.
-- `attachment_delete` takes `id` and returns `{id, deleted}`. With `SP_ATTACHMENTS_SOFT_DELETES=true` the file is trashed and keeps its bytes and links; **without it the delete is permanent** and the links go too.
+- `attachment_delete` takes `id` and returns `{id, deleted}`. With `SP_ATTACHMENTS_SOFT_DELETES=true` the file is trashed and keeps its bytes and links; **without it the delete is permanent** and the links go too. A file linked to records needs `unlink` access to each one from the record authorizer (`attachment_authorizer`); one refusal keeps the file.
 - Move and delete also need `view:attachment`, and another user's file is not found under own-records scoping.
 - `attachment_upload` with `replace_old` and `folder_id` (no record) deletes the other files of that folder with the same file name, except linked ones. It needs `delete:attachment`. A copy that cannot be removed is left in place. The folder must exist. Only files already there when the upload starts are deleted, so parallel uploads of one name can leave two copies.
 

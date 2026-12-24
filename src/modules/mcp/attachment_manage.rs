@@ -9,7 +9,10 @@ use serde_json::{Map, Value, json};
 use crate::auth::Action;
 use crate::crud::service::{RecordService, RecordStore};
 use crate::modules::attachments::core::{self, CoreCaller, CoreError};
-use crate::modules::attachments::{SP_ATTACHMENT_FOLDERS, SP_ATTACHMENT_LINKS, SP_ATTACHMENTS};
+use crate::modules::attachments::{
+    AttachmentAccess, AttachmentRuntime, SP_ATTACHMENT_FOLDERS, SP_ATTACHMENT_LINKS,
+    SP_ATTACHMENTS, TargetAction,
+};
 
 use super::attachment_tools::{
     AttachmentTool, first_link, map_core_error, meta, ok_result, optional_string, parse_uuid_arg,
@@ -272,7 +275,43 @@ async fn remove<S: RecordStore>(
     Ok(())
 }
 
+/// Deleting a file takes it from every record it is linked to, so the host's record
+/// authorizer must allow unlinking it from each one.
+async fn may_unlink<S: RecordStore>(
+    rt: &AttachmentRuntime,
+    service: &RecordService<S>,
+    core_caller: &CoreCaller,
+    id: &str,
+) -> Result<bool, CoreError> {
+    let Some(authorizer) = &rt.authorizer else {
+        return Ok(true);
+    };
+    let principal = core_caller.require_principal()?;
+    let links = core::list_rows(
+        service,
+        SP_ATTACHMENT_LINKS,
+        &[("attachment_id", core::eq(id))],
+        &core_caller.tenant_opts(),
+    )
+    .await?;
+    let text = |row: &Value, key: &str| match row.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    Ok(links.iter().all(|link| {
+        authorizer.authorize(&AttachmentAccess {
+            principal: &principal.id,
+            action: TargetAction::Unlink,
+            table: &text(link, "record_type"),
+            record_id: &text(link, "record_id"),
+            tenant: core_caller.tenant.as_deref(),
+        })
+    }))
+}
+
 async fn delete_file<S: RecordStore>(
+    rt: &AttachmentRuntime,
     service: &RecordService<S>,
     caller: &McpCaller,
     core_caller: &CoreCaller,
@@ -282,6 +321,16 @@ async fn delete_file<S: RecordStore>(
     let id = parse_uuid_arg(map, "id")?;
     if let Some(refusal) = refuse_change(service, caller, core_caller, &id, Action::Delete).await? {
         return Ok(refusal);
+    }
+    match may_unlink(rt, service, core_caller, &id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ToolError::new(
+                -32002,
+                "Forbidden: no unlink access to a linked record".to_owned(),
+            ));
+        }
+        Err(e) => return map_core_error(e),
     }
     match remove(service, core_caller, &id).await {
         Ok(()) => Ok(ok_result(json!({"id": id, "deleted": true}))),
@@ -346,6 +395,7 @@ pub(super) async fn remove_folder_copies<S: RecordStore>(
 
 /// Executes one folder, move or delete tool call.
 pub(super) async fn call<S: RecordStore>(
+    rt: &AttachmentRuntime,
     service: &RecordService<S>,
     caller: &McpCaller,
     core_caller: &CoreCaller,
@@ -356,7 +406,7 @@ pub(super) async fn call<S: RecordStore>(
         AttachmentTool::FolderList => folder_list(service, caller, core_caller, args).await,
         AttachmentTool::FolderCreate => folder_create(service, caller, core_caller, args).await,
         AttachmentTool::Move => move_file(service, caller, core_caller, args).await,
-        AttachmentTool::Delete => delete_file(service, caller, core_caller, args).await,
+        AttachmentTool::Delete => delete_file(rt, service, caller, core_caller, args).await,
         _ => Err(ToolError::not_found()),
     }
 }
