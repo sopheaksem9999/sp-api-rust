@@ -254,7 +254,8 @@ impl<'a, S: RecordStore> ToolExecutor<'a, S> {
                 self.settings,
                 att_tool.changes_data(),
                 caller,
-            )?;
+            )
+            .map_err(|e| att_tool.scope_refusal(self.settings).unwrap_or(e))?;
         }
         #[cfg(feature = "attachments")]
         {

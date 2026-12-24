@@ -33,16 +33,24 @@ pub enum AttachmentTool {
     Upload,
     CreateUploadUrl,
     CompleteUpload,
+    FolderList,
+    FolderCreate,
+    Move,
+    Delete,
 }
 
 impl AttachmentTool {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::List,
         Self::Get,
         Self::Read,
         Self::Upload,
         Self::CreateUploadUrl,
         Self::CompleteUpload,
+        Self::FolderList,
+        Self::FolderCreate,
+        Self::Move,
+        Self::Delete,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -53,6 +61,10 @@ impl AttachmentTool {
             "attachment_upload" => Self::Upload,
             "attachment_create_upload_url" => Self::CreateUploadUrl,
             "attachment_complete_upload" => Self::CompleteUpload,
+            "attachment_folder_list" => Self::FolderList,
+            "attachment_folder_create" => Self::FolderCreate,
+            "attachment_move" => Self::Move,
+            "attachment_delete" => Self::Delete,
             _ => return None,
         })
     }
@@ -65,21 +77,47 @@ impl AttachmentTool {
             Self::Upload => "attachment_upload",
             Self::CreateUploadUrl => "attachment_create_upload_url",
             Self::CompleteUpload => "attachment_complete_upload",
+            Self::FolderList => "attachment_folder_list",
+            Self::FolderCreate => "attachment_folder_create",
+            Self::Move => "attachment_move",
+            Self::Delete => "attachment_delete",
         }
     }
 
     pub const fn changes_data(self) -> bool {
         matches!(
             self,
-            Self::Upload | Self::CreateUploadUrl | Self::CompleteUpload
+            Self::Upload
+                | Self::CreateUploadUrl
+                | Self::CompleteUpload
+                | Self::FolderCreate
+                | Self::Move
+                | Self::Delete
         )
+    }
+
+    /// The refusal of a tool that names the scope it lacks; `None` keeps the plain one.
+    pub fn scope_refusal(self, settings: &McpSettings) -> Option<ToolError> {
+        let scope = match self {
+            Self::FolderList => &settings.attachments.read_scope,
+            Self::FolderCreate | Self::Move | Self::Delete => &settings.attachments.write_scope,
+            _ => return None,
+        };
+        Some(ToolError::new(
+            -32002,
+            format!("Forbidden: missing scope {scope}"),
+        ))
     }
 
     pub const fn exposure_action(self) -> &'static str {
         match self {
-            Self::List => "list",
+            Self::List | Self::FolderList => "list",
+            Self::Move => "update",
+            Self::Delete => "delete",
             Self::Get | Self::Read => "read",
-            Self::Upload | Self::CreateUploadUrl | Self::CompleteUpload => "create",
+            Self::Upload | Self::CreateUploadUrl | Self::CompleteUpload | Self::FolderCreate => {
+                "create"
+            }
         }
     }
 
@@ -88,7 +126,7 @@ impl AttachmentTool {
         let read_only = !self.changes_data();
         annotations.insert("readOnlyHint".to_owned(), json!(read_only));
         if !read_only {
-            annotations.insert("destructiveHint".to_owned(), json!(false));
+            annotations.insert("destructiveHint".to_owned(), json!(self == Self::Delete));
             annotations.insert("idempotentHint".to_owned(), json!(false));
         }
         annotations.insert("openWorldHint".to_owned(), json!(false));
@@ -225,6 +263,77 @@ impl AttachmentTool {
                 }),
                 json!({"type": "object", "additionalProperties": true}),
                 ToolAction::Create,
+            ),
+            Self::FolderList => (
+                "List attachment folders (id, name, parent_id). Find a folder by its exact name, or the folders inside one with parent_id.",
+                "List attachment folders",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "parent_id": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "cursor": {"type": "string"},
+                    },
+                    "additionalProperties": false,
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "data": {"type": "array", "items": {"type": "object"}},
+                        "next_cursor": {"type": ["string", "null"]},
+                    },
+                    "required": ["data", "next_cursor"],
+                    "additionalProperties": false,
+                }),
+                ToolAction::List,
+            ),
+            Self::FolderCreate => (
+                "Create an attachment folder, at the root or inside another folder (parent_id). Names are not unique: list first.",
+                "Create attachment folder",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "parent_id": {"type": "string"},
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false,
+                }),
+                json!({"type": "object", "additionalProperties": true}),
+                ToolAction::Create,
+            ),
+            Self::Move => (
+                "Move an attachment into a folder, or to the root with folder_id null.",
+                "Move attachment",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "folder_id": {"type": ["string", "null"]},
+                    },
+                    "required": ["id", "folder_id"],
+                    "additionalProperties": false,
+                }),
+                json!({"type": "object", "additionalProperties": true}),
+                ToolAction::Update,
+            ),
+            Self::Delete => (
+                "Delete an attachment. It goes to Trash when the application keeps deleted files; otherwise the delete is permanent.",
+                "Delete attachment",
+                json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"],
+                    "additionalProperties": false,
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}, "deleted": {"type": "boolean"}},
+                    "required": ["id", "deleted"],
+                    "additionalProperties": false,
+                }),
+                ToolAction::Delete,
             ),
         };
 
@@ -447,7 +556,10 @@ fn sanitize_mcp_filename(raw: &Value) -> Result<String, ToolError> {
     Ok(trimmed.to_owned())
 }
 
-fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, ToolError> {
+pub(super) fn optional_string(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ToolError> {
     let Some(val) = map.get(key) else {
         return Ok(None);
     };
@@ -484,7 +596,7 @@ fn required_list_string(map: &Map<String, Value>, key: &str) -> Result<Option<St
 }
 
 #[cfg(feature = "attachments")]
-fn parse_uuid_arg(map: &Map<String, Value>, key: &str) -> Result<String, ToolError> {
+pub(super) fn parse_uuid_arg(map: &Map<String, Value>, key: &str) -> Result<String, ToolError> {
     let raw = map
         .get(key)
         .and_then(Value::as_str)
@@ -528,7 +640,7 @@ fn mcp_context_for(caller: &McpCaller, visibility: &str) -> String {
 }
 
 #[cfg(feature = "attachments")]
-async fn first_link<S: RecordStore>(
+pub(super) async fn first_link<S: RecordStore>(
     records: &RecordService<S>,
     caller: &CoreCaller,
     attachment_id: &str,
@@ -600,12 +712,12 @@ pub fn meta(
 }
 
 #[cfg(feature = "attachments")]
-fn ok_result(val: Value) -> ToolResult {
+pub(super) fn ok_result(val: Value) -> ToolResult {
     ToolResult::ok(val.clone(), val)
 }
 
 #[cfg(feature = "attachments")]
-fn map_core_error(err: CoreError) -> Result<ToolResult, ToolError> {
+pub(super) fn map_core_error(err: CoreError) -> Result<ToolResult, ToolError> {
     match err {
         CoreError::Unauthenticated => Err(ToolError::unauthenticated()),
         CoreError::Forbidden => Err(ToolError::forbidden()),
@@ -666,6 +778,12 @@ pub async fn call_attachment_tool<S: RecordStore>(
     };
 
     match tool {
+        AttachmentTool::FolderList
+        | AttachmentTool::FolderCreate
+        | AttachmentTool::Move
+        | AttachmentTool::Delete => {
+            super::attachment_manage::call(rt, service, caller, &core_caller, tool, args).await
+        }
         AttachmentTool::Get => {
             let map = reject_unknown(args, &["id"])?;
             let id = parse_uuid_arg(map, "id")?;
@@ -1038,9 +1156,9 @@ pub async fn call_attachment_tool<S: RecordStore>(
                     .as_bool()
                     .ok_or_else(|| ToolError::invalid_params("replace_old must be a boolean"))?,
             };
-            if replace_old && record_type.is_none() {
+            if replace_old && record_type.is_none() && folder_id.is_none() {
                 return Err(ToolError::invalid_params(
-                    "replace_old requires record_type and record_id",
+                    "replace_old requires record_type and record_id, or folder_id",
                 ));
             }
             let bytes = decode_bounded(b64, settings.attachments.max_inline_upload_bytes)?;
@@ -1070,6 +1188,26 @@ pub async fn call_attachment_tool<S: RecordStore>(
                     .await
                     .map_err(|_| ToolError::forbidden())?;
             }
+            // A folder replace deletes files, so the folder must exist whatever the validation
+            // setting says. Its copies are listed before storing.
+            let folder_replace = replace_old && record_type.is_none();
+            let mut folder_id = folder_id;
+            let mut before = Vec::new();
+            if folder_replace {
+                if let Err(e) =
+                    core::check_folder(service, &core_caller, folder_id.as_deref()).await
+                {
+                    return map_core_error(e);
+                }
+                folder_id = folder_id.as_deref().map(core::canon);
+                let folder = folder_id.as_deref().unwrap_or_default();
+                before = match super::attachment_manage::folder_files(service, &core_caller, folder)
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e) => return map_core_error(e),
+                };
+            }
             let row = match core::store_bytes(
                 rt,
                 service,
@@ -1085,7 +1223,7 @@ pub async fn call_attachment_tool<S: RecordStore>(
                     record_id,
                     collection_name,
                     visibility,
-                    replace_old,
+                    replace_old: replace_old && !folder_replace,
                     resize: None,
                 },
             )
@@ -1094,6 +1232,15 @@ pub async fn call_attachment_tool<S: RecordStore>(
                 Ok(r) => r,
                 Err(e) => return map_core_error(e),
             };
+            if folder_replace {
+                super::attachment_manage::remove_folder_copies(
+                    service,
+                    &core_caller,
+                    &row,
+                    &before,
+                )
+                .await;
+            }
             let id = row.get("id").and_then(Value::as_str).unwrap_or("");
             let link = first_link(service, &core_caller, id).await;
             Ok(ok_result(meta(&row, link.as_ref(), true)))
@@ -1302,7 +1449,7 @@ mod tests {
     use crate::schema::{TableRegistry, TableSchema};
 
     #[test]
-    fn tools_absent_when_flag_off_and_six_listed_when_on() {
+    fn tools_absent_when_flag_off_and_ten_listed_when_on() {
         let mut reg = TableRegistry::default();
         reg.register_table(
             TableSchema::new("sp_attachments")
@@ -1316,11 +1463,11 @@ mod tests {
 
         settings.attachments.enabled = true;
         let tools = catalog_tools(&reg, &settings);
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 10);
 
         settings.read_only = true;
         let ro_tools = catalog_tools(&reg, &settings);
-        assert_eq!(ro_tools.len(), 3);
+        assert_eq!(ro_tools.len(), 4);
         assert!(ro_tools.iter().all(|t| !t.changes_data()));
     }
 
@@ -1353,8 +1500,8 @@ mod tests {
         };
 
         assert_eq!(attachments(&["mcp:read", "mcp:write"]), 0);
-        assert_eq!(attachments(&["mcp:read", "attachment:read"]), 3);
-        assert_eq!(attachments(&["mcp:write", "attachment:write"]), 6);
+        assert_eq!(attachments(&["mcp:read", "attachment:read"]), 4);
+        assert_eq!(attachments(&["mcp:write", "attachment:write"]), 10);
     }
 
     #[test]

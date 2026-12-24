@@ -16,11 +16,12 @@ use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
 use sp_api_rust::crud::validation::WriteOptions;
 use sp_api_rust::modules::attachments::security::{UploadTokenClaims, issue_upload_token};
 use sp_api_rust::modules::attachments::storage::{
-    AttachmentStorage, InMemoryStorage, generate_key,
+    AttachmentStorage, InMemoryStorage, StorageFuture, generate_key,
 };
 use sp_api_rust::modules::attachments::{
-    AttachmentRuntime, AttachmentSettings, FakeDirectDriver, SP_ATTACHMENT_LINKS, SP_ATTACHMENTS,
-    attachment_tables,
+    AttachmentAccess, AttachmentAuthorizer, AttachmentRuntime, AttachmentSettings,
+    FakeDirectDriver, ObjectMeta, SP_ATTACHMENT_FOLDERS, SP_ATTACHMENT_LINKS, SP_ATTACHMENTS,
+    TargetAction, attachment_tables, attachment_tables_with,
 };
 use sp_api_rust::modules::mcp::attachment_tools::{decode_bounded, encode_base64};
 use sp_api_rust::modules::mcp::{
@@ -45,6 +46,7 @@ struct VectorEnv {
     tenant: Option<String>,
     principal_scopes: Option<Vec<String>>,
     granted: Vec<Action>,
+    view_own: bool,
     refs: HashMap<String, Value>,
 }
 
@@ -108,10 +110,11 @@ impl VectorEnv {
         tables[0].columns.retain(|name, _| name != "created_by");
         let sp_attachments_schema = tables[0].clone();
 
-        let granted = vec![Action::Read, Action::Create, Action::Update, Action::Delete];
+        let granted = vec![Action::Read, Action::Create, Action::Delete];
         let service = Self::build_service(
             &sp_attachments_schema,
             &granted,
+            false,
             "7",
             InMemoryRecordStore::default(),
         );
@@ -130,6 +133,7 @@ impl VectorEnv {
             tenant: Some("tenant-a".to_owned()),
             principal_scopes: None,
             granted,
+            view_own: false,
             refs: HashMap::new(),
         }
     }
@@ -137,6 +141,7 @@ impl VectorEnv {
     fn build_service(
         att_schema: &TableSchema,
         granted: &[Action],
+        view_own: bool,
         user_id: &str,
         store: InMemoryRecordStore,
     ) -> RecordService<InMemoryRecordStore> {
@@ -149,13 +154,16 @@ impl VectorEnv {
         let perm_store = Arc::new(InMemoryPermissionStore::new());
         for action in granted {
             let perm = match action {
-                Action::Read => "view:sp_attachments",
-                Action::Create => "create:sp_attachments",
-                Action::Update => "update:sp_attachments",
-                Action::Delete => "delete:sp_attachments",
+                Action::Read => "view:attachment",
+                Action::Create => "create:attachment",
+                Action::Update => "update:attachment",
+                Action::Delete => "delete:attachment",
                 _ => continue,
             };
             perm_store.grant("tester", perm);
+        }
+        if view_own {
+            perm_store.grant("tester", "viewOwn:attachment");
         }
         perm_store.assign_role(user_id, "tester");
         let ac = AccessControl::new().with_permission_service(PermissionService::new(perm_store));
@@ -165,7 +173,13 @@ impl VectorEnv {
     fn rebuild_service(&mut self) {
         let store = self.service.store().clone();
         let uid = self.user_id.as_deref().unwrap_or("7");
-        self.service = Self::build_service(&self.sp_attachments_schema, &self.granted, uid, store);
+        self.service = Self::build_service(
+            &self.sp_attachments_schema,
+            &self.granted,
+            self.view_own,
+            uid,
+            store,
+        );
     }
 
     fn make_driver(storage: Arc<InMemoryStorage>, disks: &[String]) -> Arc<FakeDirectDriver> {
@@ -255,6 +269,13 @@ impl VectorEnv {
             {
                 return att_id;
             }
+            if let Some(folder_id) = self.fixture["setup_vocabulary"]["folders"]
+                .get(rest)
+                .and_then(|f| f.get("id"))
+                .cloned()
+            {
+                return folder_id;
+            }
             panic!("Unknown attachment ref: {s}");
         }
         val.clone()
@@ -288,7 +309,39 @@ async fn run_vector(fixture: &Value, name: &str, vector: &Value) {
     if let Some(steps) = vector.get("setup").and_then(Value::as_array) {
         for step_val in steps {
             let step = step_val.as_str().expect("step string");
-            if let Some(att_name) = step.strip_prefix("attachment:") {
+            if let Some(folder) = step.strip_prefix("folder:") {
+                let spec = &fixture["setup_vocabulary"]["folders"][folder];
+                assert!(!spec.is_null(), "Unknown folder: {folder}");
+                let tenant = spec["tenant"].as_str().unwrap();
+                let mut opts = WriteOptions::trusted();
+                opts.tenant_enabled = true;
+                opts.tenant_id = Some(tenant.to_owned());
+                let row = json!({"id": spec["id"], "tenant_id": tenant, "name": spec["name"],
+                    "scope": "internal", "visibility": "private"});
+                env.service
+                    .create(SP_ATTACHMENT_FOLDERS, row, &opts)
+                    .await
+                    .expect("insert folder");
+            } else if step == "permissions:grant:update" {
+                env.granted.push(Action::Update);
+                env.rebuild_service();
+            } else if let Some(rest) = step.strip_prefix("upload:into_folder:") {
+                let parts: Vec<&str> = rest.split(':').collect();
+                let folder = &fixture["setup_vocabulary"]["folders"][parts[0]]["id"];
+                let resp = env
+                    .call_tool(
+                        &att_rt,
+                        "attachment_upload",
+                        json!({"file_name": parts[1], "content_base64": "aGVsbG8=",
+                            "folder_id": folder,
+                            "replace_old": parts.get(2) == Some(&"replace_old")}),
+                    )
+                    .await;
+                assert_eq!(
+                    resp["result"]["structuredContent"]["file_name"], parts[1],
+                    "{name}: setup upload failed: {resp}"
+                );
+            } else if let Some(att_name) = step.strip_prefix("attachment:") {
                 let spec = &fixture["setup_vocabulary"]["attachments"][att_name];
                 assert!(!spec.is_null(), "Unknown attachment: {att_name}");
                 let bytes = VectorEnv::bytes_from_spec(&spec["content"]);
@@ -655,7 +708,7 @@ async fn mcp_attachment_vectors_replay_all_cases() {
             count += 1;
         }
     }
-    assert!(count >= 250, "expected >= 250 vector cases, ran {count}");
+    assert_eq!(count, 317, "vector case count");
 }
 
 #[test]
@@ -706,7 +759,7 @@ async fn tools_list_and_stdio_and_rate_limit_work_for_attachment_tools() {
     let server = McpServer::new(&env.service, &mcp_rt, false);
     let caller = env.caller();
 
-    // tools/list includes all 6 attachment tools when SP_MCP_ATTACHMENTS=true
+    // tools/list includes all 10 attachment tools when SP_MCP_ATTACHMENTS=true
     let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
     let list_out = server
         .handle_body(list_req.to_string().as_bytes(), &caller)
@@ -724,6 +777,10 @@ async fn tools_list_and_stdio_and_rate_limit_work_for_attachment_tools() {
         "attachment_upload",
         "attachment_create_upload_url",
         "attachment_complete_upload",
+        "attachment_folder_list",
+        "attachment_folder_create",
+        "attachment_move",
+        "attachment_delete",
     ] {
         assert!(names.contains(&expected.to_owned()), "missing {expected}");
     }
@@ -836,4 +893,292 @@ async fn attachment_tools_run_in_the_selected_tenant() {
     assert!(own["result"]["isError"].is_null(), "{own}");
     let other = send("attachment_get", json!({"tenantId": "Beta", "id": id})).await;
     assert_eq!(other["result"]["isError"], true, "{other}");
+}
+
+const MINE: &str = "11111111-1111-4111-8111-111111111111";
+const THEIRS: &str = "22222222-2222-4222-8222-222222222222";
+
+/// Two attachments of tenant-a, `MINE` and `THEIRS`, each with a file and a link.
+async fn managed(env: &mut VectorEnv) -> Arc<AttachmentRuntime> {
+    env.granted = vec![Action::Read, Action::Create, Action::Update, Action::Delete];
+    env.rebuild_service();
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    for (id, owner) in [(MINE, "7"), (THEIRS, "8")] {
+        env.storage
+            .put("local", id, Bytes::from_static(b"x"), None)
+            .await
+            .unwrap();
+        let row = json!({"id": id, "tenant_id": "tenant-a", "disk": "local", "path": id,
+            "filename": "a.txt", "mime_type": "text/plain", "size": 1, "visibility": "private"});
+        // `created_by` is stamped from the actor; a table without the column ignores it.
+        opts.actor_id = Some(owner.to_owned());
+        env.service
+            .create(SP_ATTACHMENTS, row, &opts)
+            .await
+            .expect("insert attachment");
+        env.service
+            .create(
+                SP_ATTACHMENT_LINKS,
+                json!({"attachment_id": id, "record_type": "orders", "record_id": owner}),
+                &opts,
+            )
+            .await
+            .expect("insert link");
+    }
+    Arc::new(AttachmentRuntime::new(
+        env.att_settings.clone(),
+        env.storage.clone(),
+    ))
+}
+
+async fn link_count(env: &VectorEnv, attachment: &str) -> usize {
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    env.service
+        .list(
+            SP_ATTACHMENT_LINKS,
+            &[("attachment_id", &format!("eq.{attachment}"))],
+            &opts,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .rows
+        .len()
+}
+
+#[tokio::test]
+async fn attachment_delete_removes_the_links() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    let rt = managed(&mut env).await;
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
+    assert_eq!(link_count(&env, MINE).await, 0);
+    assert_eq!(link_count(&env, THEIRS).await, 1);
+}
+
+#[tokio::test]
+async fn attachment_delete_trashes_with_soft_deletes_and_keeps_links() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    let mut table = attachment_tables_with(Some("tenant_id"), true)[0].clone();
+    table.mcp = Some(true);
+    table.mcp_attachment_tools = None;
+    table.userstamps = false;
+    table.owner_column = None;
+    table.columns.retain(|name, _| name != "created_by");
+    env.sp_attachments_schema = table;
+    let rt = managed(&mut env).await;
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
+    assert_eq!(link_count(&env, MINE).await, 1);
+    let again = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(
+        again["result"]["content"][0]["text"], "Attachment not found",
+        "{again}"
+    );
+}
+
+#[tokio::test]
+async fn attachment_move_and_delete_stay_in_the_callers_own_records() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    let table = attachment_tables(Some("tenant_id"))[0].clone();
+    env.sp_attachments_schema.owner_column = Some("created_by".to_owned());
+    env.sp_attachments_schema
+        .columns
+        .insert("created_by".to_owned(), table.columns["created_by"].clone());
+    env.view_own = true;
+    let rt = managed(&mut env).await;
+    for (tool, args) in [
+        ("attachment_delete", json!({"id": THEIRS})),
+        ("attachment_move", json!({"id": THEIRS, "folder_id": null})),
+    ] {
+        let out = env.call_tool(&rt, tool, args).await;
+        assert_eq!(
+            out["result"]["content"][0]["text"], "Attachment not found",
+            "{tool}: {out}"
+        );
+    }
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
+    assert_eq!(link_count(&env, THEIRS).await, 1);
+}
+
+const FOLDER: &str = "70000000-0000-4000-8000-000000000001";
+const RIVAL: &str = "33333333-3333-4333-8333-333333333333";
+
+/// Storage on which another upload of `a.txt` lands while the caller's file is being stored.
+struct Rival {
+    inner: Arc<InMemoryStorage>,
+    records: InMemoryRecordStore,
+    schema: TableSchema,
+}
+
+impl AttachmentStorage for Rival {
+    fn put<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        data: Bytes,
+        content_type: Option<&'a str>,
+    ) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            let service =
+                VectorEnv::build_service(&self.schema, &[], false, "7", self.records.clone());
+            let mut opts = WriteOptions::trusted();
+            opts.tenant_enabled = true;
+            opts.tenant_id = Some("tenant-a".to_owned());
+            let row = json!({"id": RIVAL, "tenant_id": "tenant-a", "folder_id": FOLDER,
+                "disk": "local", "path": "rival", "filename": "a.txt",
+                "mime_type": "text/plain", "size": 1, "visibility": "private"});
+            service
+                .create(SP_ATTACHMENTS, row, &opts)
+                .await
+                .expect("insert rival");
+            self.inner.put(disk, key, data, content_type).await
+        })
+    }
+    fn get<'a>(&'a self, disk: &'a str, key: &'a str, max: u64) -> StorageFuture<'a, Bytes> {
+        self.inner.get(disk, key, max)
+    }
+    fn read_prefix<'a>(
+        &'a self,
+        disk: &'a str,
+        key: &'a str,
+        n: usize,
+    ) -> StorageFuture<'a, Bytes> {
+        self.inner.read_prefix(disk, key, n)
+    }
+    fn head<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, Option<ObjectMeta>> {
+        self.inner.head(disk, key)
+    }
+    fn delete<'a>(&'a self, disk: &'a str, key: &'a str) -> StorageFuture<'a, ()> {
+        self.inner.delete(disk, key)
+    }
+}
+
+#[tokio::test]
+async fn attachment_folder_replace_keeps_a_copy_stored_meanwhile() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    managed(&mut env).await;
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    env.service
+        .create(
+            SP_ATTACHMENT_FOLDERS,
+            json!({"id": FOLDER, "tenant_id": "tenant-a", "name": "Spec",
+                "scope": "internal", "visibility": "private"}),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let old = "44444444-4444-4444-8444-444444444444";
+    env.service
+        .create(
+            SP_ATTACHMENTS,
+            json!({"id": old, "tenant_id": "tenant-a", "folder_id": FOLDER, "disk": "local",
+                "path": "old", "filename": "a.txt", "mime_type": "text/plain", "size": 1,
+                "visibility": "private"}),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let rt = Arc::new(AttachmentRuntime::new(
+        env.att_settings.clone(),
+        Arc::new(Rival {
+            inner: env.storage.clone(),
+            records: env.service.store().clone(),
+            schema: env.sp_attachments_schema.clone(),
+        }),
+    ));
+    let out = env
+        .call_tool(
+            &rt,
+            "attachment_upload",
+            json!({"file_name": "a.txt", "content_base64": "aGVsbG8=",
+                "folder_id": FOLDER, "replace_old": true}),
+        )
+        .await;
+    assert!(out["result"]["isError"].is_null(), "{out}");
+    let left = env
+        .service
+        .list(
+            SP_ATTACHMENTS,
+            &[("folder_id", &format!("eq.{FOLDER}"))],
+            &opts,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .rows;
+    let ids: Vec<&str> = left.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(
+        !ids.contains(&old),
+        "the older copy must be replaced: {ids:?}"
+    );
+    assert!(
+        ids.contains(&RIVAL),
+        "a copy stored meanwhile must stay: {ids:?}"
+    );
+}
+
+/// Refuses unlinking from the record `locked` while `on`.
+struct Lock {
+    on: std::sync::atomic::AtomicBool,
+}
+
+impl AttachmentAuthorizer for Lock {
+    fn authorize(&self, access: &AttachmentAccess<'_>) -> bool {
+        !(self.on.load(Ordering::SeqCst)
+            && access.action == TargetAction::Unlink
+            && access.record_id == "locked")
+    }
+}
+
+#[tokio::test]
+async fn attachment_delete_needs_unlink_access_to_every_linked_record() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    managed(&mut env).await;
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    env.service
+        .create(
+            SP_ATTACHMENT_LINKS,
+            json!({"attachment_id": MINE, "record_type": "orders", "record_id": "locked"}),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let lock = Arc::new(Lock {
+        on: std::sync::atomic::AtomicBool::new(true),
+    });
+    let rt = Arc::new(
+        AttachmentRuntime::new(env.att_settings.clone(), env.storage.clone())
+            .with_authorizer(lock.clone()),
+    );
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(
+        out["error"]["message"], "Forbidden: no unlink access to a linked record",
+        "{out}"
+    );
+    assert_eq!(link_count(&env, MINE).await, 2);
+    lock.on.store(false, Ordering::SeqCst);
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
 }
