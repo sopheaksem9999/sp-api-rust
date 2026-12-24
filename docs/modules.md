@@ -139,7 +139,7 @@ Folders, move and delete:
 - `attachment_move` takes `id` and `folder_id`; `folder_id` is required and `null` means the root.
 - `attachment_delete` takes `id` and returns `{id, deleted}`. With `SP_ATTACHMENTS_SOFT_DELETES=true` the file is trashed and keeps its bytes and links; **without it the delete is permanent** and the links go too.
 - Move and delete also need `view:attachment`, and another user's file is not found under own-records scoping.
-- `attachment_upload` with `replace_old` and `folder_id` (no record) deletes the other files of that folder with the same file name, except linked ones. It needs `delete:attachment`. A copy that cannot be removed is left in place.
+- `attachment_upload` with `replace_old` and `folder_id` (no record) deletes the other files of that folder with the same file name, except linked ones. It needs `delete:attachment`. A copy that cannot be removed is left in place. The folder must exist. Only files already there when the upload starts are deleted, so parallel uploads of one name can leave two copies.
 
 The built-in `sp_attachments` schema enables the dedicated tools while keeping generic MCP table access disabled. A host schema can set `.mcp_attachment_tools(false)` to disable these tools or use `.mcp_actions(...)` to narrow their available actions. Host schemas without an attachment-specific setting use the existing table exposure rules.
 
