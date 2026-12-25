@@ -23,6 +23,7 @@ use crate::crud::nested::{NestedChildOp, NestedWriteAuthorizer, NestedWritePlan,
 use crate::crud::sanitize::{sanitize_record, sanitize_row};
 use crate::crud::validation::{
     DefaultValidator, RecordPayloadExtractor, RecordValidator, WriteAction, WriteOptions,
+    typed_identifier,
 };
 use crate::error::{HttpErrorCode, SpApiError};
 use crate::helpers::{PaginatedQueryPlan, paginate_query_scoped, parse_relation_surface};
@@ -763,10 +764,14 @@ impl RecordStore for InMemoryRecordStore {
             if schema.soft_deletes {
                 let row = &mut bucket.rows[pos];
                 row.insert("deleted_at".to_owned(), Value::String(now_iso()));
-                if schema.userstamps
+                if let Some(column) = schema.deleter_column()
                     && let Some(actor) = deleted_by
                 {
-                    row.insert("deleted_by".to_owned(), Value::String(actor.to_owned()));
+                    row.insert(
+                        column.to_owned(),
+                        typed_identifier(schema, column, actor)
+                            .unwrap_or_else(|| Value::String(actor.to_owned())),
+                    );
                 }
                 Ok(Some(Value::Object(row.clone())))
             } else {
@@ -797,6 +802,9 @@ impl RecordStore for InMemoryRecordStore {
             };
 
             row.insert("deleted_at".to_owned(), Value::Null);
+            if let Some(column) = &schema.deleted_by_column {
+                row.insert(column.clone(), Value::Null);
+            }
             row.insert("updated_at".to_owned(), Value::String(now_iso()));
             if schema.userstamps
                 && let Some(actor) = updated_by

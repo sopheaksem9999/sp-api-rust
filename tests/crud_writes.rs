@@ -1845,3 +1845,65 @@ async fn host_record_trigger_via_http_validates_payload_and_reads_current_row_an
     assert_eq!(after_bad_patch.json()["data"]["name"], "Starter");
     assert_eq!(after_bad_patch.json()["data"]["max_users"], 5);
 }
+
+#[tokio::test]
+async fn deleted_by_column_records_the_deleter_without_userstamps() {
+    use sp_api_rust::crud::service::{InMemoryRecordStore, RecordService};
+    use sp_api_rust::schema::TableRegistry;
+
+    let mut registry = TableRegistry::default();
+    registry.register_table(
+        TableSchema::new("files")
+            .soft_deletes(true)
+            .column(ColumnDef::new("id", ColumnType::Integer).nullable(false))
+            .column(ColumnDef::new("title", ColumnType::String))
+            .deleted_by_column(ColumnDef::new("deleted_by_id", ColumnType::String).nullable(false)),
+    );
+    let service = RecordService::new(InMemoryRecordStore::new(), registry);
+    let actor = |id: &str| WriteOptions {
+        actor_id: Some(id.to_owned()),
+        ..WriteOptions::trusted()
+    };
+
+    // A client value is ignored, and the column is not required on create.
+    let created = service
+        .create(
+            "files",
+            json!({"title": "a", "deleted_by_id": "forged"}),
+            &actor("creator-1"),
+        )
+        .await
+        .expect("create");
+    assert!(
+        created.get("deleted_by_id").is_none_or(Value::is_null),
+        "{created}"
+    );
+    let id = created["id"].clone();
+    let updated = service
+        .update(
+            "files",
+            &id,
+            json!({"deleted_by_id": "forged"}),
+            &actor("creator-1"),
+            None,
+        )
+        .await
+        .expect("update");
+    assert!(
+        updated.get("deleted_by_id").is_none_or(Value::is_null),
+        "{updated}"
+    );
+
+    let deleted = service
+        .delete("files", &id, &actor("deleter-2"), None)
+        .await
+        .expect("delete");
+    assert_eq!(deleted["deleted_by_id"], "deleter-2");
+    assert!(deleted.get("deleted_by").is_none(), "{deleted}");
+
+    let restored = service
+        .restore("files", &id, &actor("restorer-3"))
+        .await
+        .expect("restore");
+    assert!(restored["deleted_by_id"].is_null(), "{restored}");
+}

@@ -2693,3 +2693,64 @@ async fn audit_module_persists_crud_rows_to_pg_sp_audit_logs() {
     list.assert_ok();
     assert_eq!(list.json()["data"].as_array().unwrap().len(), 4);
 }
+
+#[tokio::test]
+#[ignore = "needs SP_API_TEST_PG_URL, a throwaway PostgreSQL"]
+async fn deleted_by_column_is_written_with_deleted_at_and_cleared_on_restore() {
+    let db = fresh_database().await;
+    let registry = db.registry();
+    let orders = registry
+        .get("store_orders")
+        .unwrap()
+        .clone()
+        .userstamps(false)
+        .deleted_by_column(ColumnDef::new("deleted_by", ColumnType::BigInt));
+    let store = db.store();
+
+    let mut tx = store.begin_tx().await.unwrap();
+    let gone = store
+        .soft_delete(&mut tx, &orders, &json!(2), Some("42"), Some("1"))
+        .await
+        .unwrap()
+        .expect("own order");
+    assert!(gone["deleted_at"].is_string(), "{gone}");
+    assert_eq!(gone["deleted_by"], 42);
+    let back = store
+        .restore(&mut tx, &orders, &json!(2), Some("43"), Some("1"))
+        .await
+        .unwrap()
+        .expect("trashed order");
+    assert_eq!(back["deleted_at"], Value::Null);
+    assert_eq!(back["deleted_by"], Value::Null);
+
+    store.commit(tx).await.unwrap();
+
+    // A uuid column takes the actor id as a uuid.
+    let docs = registry
+        .get("store_docs")
+        .unwrap()
+        .clone()
+        .deleted_by_column(ColumnDef::new("trashed_by", ColumnType::Uuid));
+    raw(&db, "ALTER TABLE store_docs ADD COLUMN trashed_by uuid").await;
+    let mut tx = store.begin_tx().await.unwrap();
+    let id = store
+        .insert(
+            &mut tx,
+            &docs,
+            Map::from_iter([
+                ("tenant_id".to_owned(), json!(UUID_A)),
+                ("title".to_owned(), json!("a")),
+                ("version".to_owned(), json!(1)),
+            ]),
+        )
+        .await
+        .unwrap()["id"]
+        .clone();
+    let gone = store
+        .soft_delete(&mut tx, &docs, &id, Some(UUID_B), Some(UUID_A))
+        .await
+        .unwrap()
+        .expect("doc");
+    assert_eq!(gone["trashed_by"], UUID_B);
+    store.commit(tx).await.unwrap();
+}

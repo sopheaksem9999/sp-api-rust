@@ -313,7 +313,7 @@ fn is_required_on_create(col: &crate::schema::ColumnDef, schema: &TableSchema) -
 /// An identifier that arrives as text (the tenant header, the actor id) in the form its column
 /// holds: a JSON number for an integer column, text otherwise. `None` for text that is not an
 /// integer in an integer column. A column the schema does not declare keeps the text.
-fn typed_identifier(schema: &TableSchema, column: &str, raw: &str) -> Option<Value> {
+pub(crate) fn typed_identifier(schema: &TableSchema, column: &str, raw: &str) -> Option<Value> {
     match schema.columns.get(column).map(|c| c.col_type) {
         Some(ColumnType::Integer | ColumnType::BigInt) => {
             raw.trim().parse::<i64>().ok().map(Value::from)
