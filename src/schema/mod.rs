@@ -166,6 +166,9 @@ pub struct TableSchema {
     pub relations: BTreeMap<String, RelationDef>,
     pub soft_deletes: bool,
     pub userstamps: bool,
+    /// Column a soft delete writes the acting user into, set with
+    /// [`TableSchema::deleted_by_column`].
+    pub deleted_by_column: Option<String>,
     /// `true`: reads require an authenticated caller (`401` / `10002` otherwise).
     /// `false` makes reads public (PHP `isAuthRead`).
     pub auth_read: bool,
@@ -231,6 +234,7 @@ impl TableSchema {
             relations: BTreeMap::new(),
             soft_deletes: false,
             userstamps: false,
+            deleted_by_column: None,
             auth_read: true,
             auth_write: true,
             pms_name: Vec::new(),
@@ -338,6 +342,24 @@ impl TableSchema {
     pub fn userstamps(mut self, enabled: bool) -> Self {
         self.userstamps = enabled;
         self
+    }
+
+    /// The column a soft delete records the actor in: [`Self::deleted_by_column`], else
+    /// `deleted_by` with userstamps on.
+    pub(crate) fn deleter_column(&self) -> Option<&str> {
+        self.deleted_by_column
+            .as_deref()
+            .or_else(|| self.userstamps.then_some("deleted_by"))
+    }
+
+    /// Declares the column a soft delete writes the acting user into, in the same statement as
+    /// `deleted_at`; a restore clears it. It works without [`Self::userstamps`] and takes the
+    /// place of `deleted_by`. Client payloads cannot write it. `column`'s type is the one of
+    /// the database column (the actor id is cast to it). Without soft deletes it is unused,
+    /// and a delete with no actor leaves it as it is.
+    pub fn deleted_by_column(mut self, column: ColumnDef) -> Self {
+        self.deleted_by_column = Some(column.name.clone());
+        self.column(column.read_only(true).nullable(true))
     }
 
     pub fn auth_read(mut self, required: bool) -> Self {

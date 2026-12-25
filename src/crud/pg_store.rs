@@ -1057,11 +1057,11 @@ impl RecordStore for PgRecordStore {
             }
             let mut set = Assignments::default();
             set.raw("deleted_at", "now()".to_owned());
-            if schema.userstamps
+            if let Some(column) = schema.deleter_column()
                 && let Some(actor) = deleted_by
-                && schema.columns.contains_key("deleted_by")
+                && schema.columns.contains_key(column)
             {
-                set.value(schema, "deleted_by", &Value::String(actor.to_owned()))?;
+                set.value(schema, column, &Value::String(actor.to_owned()))?;
             }
             let Some(mut predicate) = row_predicate(schema, id, tenant_id, set.binds.len())? else {
                 return Ok(None);
@@ -1090,6 +1090,9 @@ impl RecordStore for PgRecordStore {
             let mut set = Assignments::default();
             if schema.soft_deletes {
                 set.raw("deleted_at", "NULL".to_owned());
+                if let Some(column) = &schema.deleted_by_column {
+                    set.value(schema, column, &Value::Null)?;
+                }
             }
             if schema.userstamps
                 && let Some(actor) = updated_by
