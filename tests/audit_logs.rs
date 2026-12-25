@@ -1268,7 +1268,7 @@ fn dispatch_works_without_a_tokio_runtime() {
         nested: false,
     };
     use sp_api_rust::modules::audit::AuditObserver;
-    let mut fut = Box::pin(listener.observe(vec![event], AuditContext::default()));
+    let mut fut = std::pin::pin!(listener.observe(vec![event], AuditContext::default()));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
     assert_eq!(queue.jobs().len(), 1);
