@@ -28,7 +28,7 @@ use sp_api_rust::modules::mcp::{
     ExposureMode, McpCaller, McpPrincipal, McpRuntime, McpServer, McpSettings, McpTenant,
 };
 use sp_api_rust::query::datetime::format_instant;
-use sp_api_rust::schema::{TableRegistry, TableSchema};
+use sp_api_rust::schema::{ColumnDef, ColumnType, TableRegistry, TableSchema};
 
 const FIXTURE_JSON: &str = include_str!("fixtures/mcp-attachment-vectors.json");
 
@@ -1181,4 +1181,69 @@ async fn attachment_delete_needs_unlink_access_to_every_linked_record() {
         .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
         .await;
     assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
+}
+
+/// The built-in attachment table as a host overrides it to keep the deleter (SPAPI-184).
+fn trashing_table_with_deleter() -> TableSchema {
+    let mut table = attachment_tables_with(Some("tenant_id"), true)[0]
+        .clone()
+        .deleted_by_column(ColumnDef::new("deleted_by_id", ColumnType::String));
+    table.mcp = Some(true);
+    table.mcp_attachment_tools = None;
+    table.owner_column = None;
+    table.columns.retain(|name, _| name != "created_by");
+    table
+}
+
+async fn trashed_by(env: &VectorEnv, id: &str) -> Value {
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    env.service
+        .show(SP_ATTACHMENTS, &json!(id), &opts, true)
+        .await
+        .unwrap()["deleted_by_id"]
+        .clone()
+}
+
+#[tokio::test]
+async fn attachment_delete_records_who_trashed_the_file() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    env.sp_attachments_schema = trashing_table_with_deleter();
+    let rt = managed(&mut env).await;
+    let out = env
+        .call_tool(&rt, "attachment_delete", json!({"id": MINE}))
+        .await;
+    assert_eq!(out["result"]["structuredContent"]["deleted"], true, "{out}");
+    assert_eq!(trashed_by(&env, MINE).await, "7");
+}
+
+#[tokio::test]
+async fn attachment_folder_replace_old_records_who_trashed_the_copy() {
+    let mut env = VectorEnv::new(serde_json::from_str(FIXTURE_JSON).unwrap());
+    env.sp_attachments_schema = trashing_table_with_deleter();
+    let rt = managed(&mut env).await;
+    let upload = json!({"file_name": "a.txt", "content_base64": "aGVsbG8=",
+        "folder_id": FOLDER, "replace_old": true});
+    let mut opts = WriteOptions::trusted();
+    opts.tenant_enabled = true;
+    opts.tenant_id = Some("tenant-a".to_owned());
+    env.service
+        .create(
+            SP_ATTACHMENT_FOLDERS,
+            json!({"id": FOLDER, "name": "docs", "scope": "internal", "visibility": "private"}),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let first = env
+        .call_tool(&rt, "attachment_upload", upload.clone())
+        .await;
+    let old = first["result"]["structuredContent"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let second = env.call_tool(&rt, "attachment_upload", upload).await;
+    assert!(second["result"]["isError"].is_null(), "{second}");
+    assert_eq!(trashed_by(&env, &old).await, "7");
 }

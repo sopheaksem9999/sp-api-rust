@@ -62,6 +62,8 @@ The arguments are the name, the kind, the target table, the foreign key and the 
 
 Soft-deleted tables also get restore and force-delete routes.
 
+To record who deleted a row, declare the column with its database type: `.deleted_by_column(ColumnDef::new("deleted_by_id", ColumnType::Uuid))`. A soft delete writes the actor into it together with `deleted_at`, a restore clears it, and client payloads cannot set it. It does not need userstamps, and takes the place of `deleted_by` on a table that has them.
+
 ## Cursor columns
 
 Cursor pagination is keyset based. Declare a cursor column `nullable(false)` to get the index-friendly order and keyset. A cursor token with a `null` value on a `NOT NULL` column is rejected with `422`.
