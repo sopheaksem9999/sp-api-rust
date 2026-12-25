@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.0
+
 ### Added
 
 - `TableSchema::deleted_by_column(ColumnDef)`: a soft delete writes the acting user into that column in the same statement as `deleted_at`, and a restore clears it (SPAPI-184). It works without userstamps and covers MCP deletes, including `attachment_delete` and a folder `replace_old`.
